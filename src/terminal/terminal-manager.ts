@@ -70,6 +70,7 @@ interface PaneTerminal {
   search: SearchAddon;
   serialize: SerializeAddon;
   webgl: WebglAddon | null;
+  webglRetry?: number;
   host: HTMLDivElement;
   opened: boolean;
   sessionId?: string;
@@ -98,6 +99,8 @@ interface PaneTerminal {
 }
 
 const MAX_WEBGL_CONTEXTS = 12;
+const WARM_WEBGL_CONTEXTS = 8;
+const IDLE_WEBGL_MS = 15_000;
 const ESCAPE_CHARS = /\x1b|\x9b/g;
 
 function unescapeOsc633(value: string): string {
@@ -124,6 +127,7 @@ export class TerminalManager {
   readonly host = new HostClient();
   private readonly panes = new Map<string, PaneTerminal>();
   private webglCount = 0;
+  private readonly idleWebgl = new Map<PaneTerminal, number>();
   private settings!: LookoutSettings;
   private windowsBuild = 0;
   private hooks!: ManagerHooks;
@@ -845,7 +849,14 @@ export class TerminalManager {
         // ignore
       }
     });
-    this.releaseWebgl(pane);
+    if (pane.opened) pane.term.blur();
+    this.clearWebglTimers(pane);
+    // Terminal.dispose owns its addons. Disposing WebGL first would build a
+    // replacement DOM renderer just to tear it down again.
+    if (pane.webgl) {
+      this.webglCount--;
+      pane.webgl = null;
+    }
     pane.term.dispose();
     pane.host.remove();
     this.panes.delete(paneId);
@@ -895,45 +906,71 @@ export class TerminalManager {
     if (!pane) {
       return;
     }
-    this.releaseWebgl(pane);
+    // Blur *before* removing the host. xterm's WebGL cursor blink timer
+    // otherwise keeps the old renderer and its canvases alive after disposal.
+    pane.term.blur();
     pane.host.remove();
+    this.clearWebglTimers(pane);
+    if (pane.webgl) {
+      this.idleWebgl.set(pane, window.setTimeout(() => this.releaseWebgl(pane), IDLE_WEBGL_MS));
+    }
   }
 
-  private enableWebgl(pane: PaneTerminal): void {
-    if (pane.webgl || !pane.opened || this.settings.terminal.gpuAcceleration === 'off' || this.webglCount >= MAX_WEBGL_CONTEXTS) {
-      return;
-    }
+  private clearWebglTimers(pane: PaneTerminal): void {
+    window.clearTimeout(pane.webglRetry);
+    pane.webglRetry = undefined;
+    window.clearTimeout(this.idleWebgl.get(pane));
+    this.idleWebgl.delete(pane);
+  }
 
+  private enableWebgl(pane: PaneTerminal, immediate = false): void {
+    this.clearWebglTimers(pane);
+    if (pane.webgl || !pane.opened || !pane.host.isConnected || this.settings.terminal.gpuAcceleration === 'off') return;
+    // While cycling through more tabs than fit in the cache, let xterm use
+    // its DOM renderer until the user stops on a pane. Keep visible splits.
+    if (this.webglCount >= WARM_WEBGL_CONTEXTS && this.idleWebgl.size) {
+      if (!immediate) {
+        pane.webglRetry = window.setTimeout(() => this.enableWebgl(pane, true), 120);
+        return;
+      }
+      const oldest = this.idleWebgl.keys().next().value;
+      if (oldest) this.releaseWebgl(oldest);
+    }
+    if (this.webglCount >= MAX_WEBGL_CONTEXTS) return;
+
+    let addon: WebglAddon | undefined;
     try {
-      const addon = new WebglAddon();
+      addon = new WebglAddon();
       addon.onContextLoss(() => {
+        if (pane.webgl !== addon) return;
         this.releaseWebgl(pane);
-        // GPU reset / driver update / sleep: try again shortly.
-        window.setTimeout(() => {
-          if (pane.host.isConnected) {
-            this.enableWebgl(pane);
-          }
-        }, 1500);
+        // GPU reset / driver update / sleep: retry if still visible.
+        if (pane.host.isConnected) {
+          pane.webglRetry = window.setTimeout(() => this.enableWebgl(pane), 1500);
+        }
       });
       pane.term.loadAddon(addon);
       pane.webgl = addon;
-      this.webglCount += 1;
+      this.webglCount++;
     } catch {
-      pane.webgl = null;
+      // xterm registers the addon before activation can fail.
+      addon?.dispose();
     }
   }
 
   private releaseWebgl(pane: PaneTerminal): void {
-    if (!pane.webgl) {
-      return;
-    }
+    this.clearWebglTimers(pane);
+    if (!pane.webgl) return;
+    const focused = pane.term.textarea && pane.term.textarea === document.activeElement;
+    if (focused) pane.term.blur();
     try {
       pane.webgl.dispose();
     } catch {
-      // ignore
+      // The GPU may already be gone.
     }
     pane.webgl = null;
-    this.webglCount = Math.max(0, this.webglCount - 1);
+    this.webglCount--;
+    if (focused) pane.term.focus();
   }
 
   /** Fits the terminal to its container and syncs the pty size (debounced). */

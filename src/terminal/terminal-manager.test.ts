@@ -121,3 +121,107 @@ describe('shell launch ownership', () => {
     expect(getState().runtime.q.status).toBe('exited');
   });
 });
+
+// Keep xterm's real addon manager and event subscriptions. Only replace DOM
+// attachment and GPU activation in this Node test environment.
+function openPane(id: string) {
+  const pane = manager.ensure(id);
+  const events: string[] = [];
+  const container = {
+    appendChild: () => Object.assign(pane.host, { isConnected: true }),
+  } as unknown as HTMLElement;
+  Object.assign(pane.host, {
+    addEventListener: vi.fn(), clientWidth: 0,
+    remove: () => {
+      events.push('remove');
+      Object.assign(pane.host, { isConnected: false });
+    },
+  });
+  vi.spyOn(pane.term, 'open').mockImplementation(() => {});
+  vi.spyOn(pane.term, 'refresh').mockImplementation(() => {});
+  vi.spyOn(pane.term, 'blur').mockImplementation(() => { events.push('blur'); });
+  const load = pane.term.loadAddon.bind(pane.term);
+  vi.spyOn(pane.term, 'loadAddon').mockImplementation((addon) => {
+    vi.spyOn(addon, 'activate').mockImplementation(() => {});
+    load(addon);
+  });
+  manager.attach(id, container);
+  return { pane, container, events };
+}
+
+describe('WebGL lifecycle', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    Object.assign(window, { clearTimeout, setTimeout });
+  });
+
+  afterEach(() => {
+    for (let i = 0; i <= 12; i++) manager.destroy(String(i), false);
+    vi.useRealTimers();
+  });
+
+  it('pauses cursor blink before detaching and reuses recently visible renderers', () => {
+    const { pane, container, events } = openPane('p');
+    const addon = pane.webgl!;
+    const dispose = vi.spyOn(addon, 'dispose');
+    manager.detach('p');
+    expect(events).toEqual(['blur', 'remove']);
+    vi.advanceTimersByTime(1000);
+    manager.attach('p', container);
+    vi.advanceTimersByTime(20_000);
+    expect(pane.webgl).toBe(addon);
+    expect(dispose).not.toHaveBeenCalled();
+    manager.detach('p');
+    vi.advanceTimersByTime(20_000);
+    expect(pane.webgl).toBeNull();
+    expect(dispose).toHaveBeenCalledOnce();
+  });
+
+  it('destroys detached renderers without leaving a pending eviction', () => {
+    const { pane } = openPane('q');
+    const dispose = vi.spyOn(pane.webgl!, 'dispose');
+    manager.detach('q');
+    manager.destroy('q', false);
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('avoids churn when passing quickly through extra tabs, then evicts the oldest idle renderer', () => {
+    const panes = Array.from({ length: 8 }, (_, i) => {
+      const { pane } = openPane(String(i));
+      manager.detach(String(i));
+      return pane;
+    });
+    const skipped = openPane('p');
+    expect(skipped.pane.webgl).toBeNull();
+    manager.detach('p');
+    const visible = openPane('q');
+    vi.advanceTimersByTime(200);
+    expect(visible.pane.webgl).toBeTruthy();
+    expect(skipped.pane.webgl).toBeNull();
+    expect(panes[0].webgl).toBeNull();
+    expect(panes.slice(1).every((pane) => pane.webgl)).toBe(true);
+  });
+
+  it('protects visible splits and falls back to the DOM at the context limit', () => {
+    const panes = Array.from({ length: 13 }, (_, i) => openPane(String(i)).pane);
+    vi.advanceTimersByTime(20_000);
+    expect(panes.slice(0, 12).every((pane) => pane.webgl)).toBe(true);
+    expect(panes[12].webgl).toBeNull();
+  });
+
+  it('disables acceleration for both visible and hidden terminals without reviving either', () => {
+    const visible = openPane('p').pane;
+    const hidden = openPane('q').pane;
+    manager.detach('q');
+    const settings = createDefaultSettings();
+    settings.terminal.gpuAcceleration = 'off';
+    manager.applySettings(settings, () => undefined);
+    vi.advanceTimersByTime(20_000);
+    expect(visible.webgl).toBeNull();
+    expect(hidden.webgl).toBeNull();
+    manager.applySettings(createDefaultSettings(), () => undefined);
+    expect(visible.webgl).toBeTruthy();
+    expect(hidden.webgl).toBeNull();
+  });
+});
