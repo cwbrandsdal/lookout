@@ -1,4 +1,5 @@
 import { build, context } from 'esbuild';
+import { graphemesSource } from './graphemes.mjs';
 
 const watchMode = process.argv.includes('--watch');
 
@@ -14,6 +15,13 @@ const sharedOptions = {
     'conout-worker': 'electron/pty-host/conout-worker.ts',
   },
   external: ['electron', 'node-pty'],
+  plugins: [{
+    name: 'xterm-graphemes',
+    setup(builder) {
+      builder.onLoad({ filter: /[\\/]addon-unicode-graphemes[\\/]lib[\\/]addon-unicode-graphemes\.m?js$/ },
+        () => ({ contents: graphemesSource(), loader: 'js' }));
+    },
+  }],
   format: 'cjs',
   logLevel: 'info',
   minify: !watchMode,

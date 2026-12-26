@@ -129,6 +129,14 @@ describe('ordered headless mirror', () => {
     expect(pty.writes).toEqual(['\x1b[1;5R', '\x1b[1;3R', '\x1b[1;5R']);
   });
 
+  it('uses two cells for supplementary characters and family emoji in the grapheme mirror', async () => {
+    const { session, pty } = setup();
+    session.setUnicodeVersion('graphemes');
+    for (const text of ['😀', '𠀀', '👨‍👩‍👧‍👦']) pty.emitData('\x1b[H' + text + '\x1b[6n');
+    await session.serialize({});
+    expect(pty.writes).toEqual(Array(3).fill('\x1b[1;3R'));
+  });
+
   it('keeps Unicode changes in the attached tail after its snapshot and excludes them from flow credit', async () => {
     const { session, pty, port } = setup();
     session.setUnicodeVersion('graphemes');
