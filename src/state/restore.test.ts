@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionInfo } from '../shared/host-protocol';
 import { terminals } from '../terminal/terminal-manager';
-import { hydrateWindow, moveTabToNewWindow, newTab, restartPane } from './actions';
+import { activateTab, hydrateWindow, moveTabToNewWindow, newTab, restartPane } from './actions';
 import { createRuntime, getState, setState, useApp, type TabRuntime } from './store';
 
 vi.mock('../terminal/terminal-manager', () => ({
@@ -26,8 +26,9 @@ const started = () => vi.mocked(terminals.start).mock.calls.map(([id]) => id);
 
 beforeEach(() => {
   vi.useFakeTimers();
-  vi.stubGlobal('requestAnimationFrame', vi.fn());
-  vi.stubGlobal('window', { setTimeout, lookout: {
+  vi.stubGlobal('requestAnimationFrame', vi.fn().mockReturnValue(1));
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  vi.stubGlobal('window', { setTimeout, clearTimeout, lookout: {
     getRestoredBuffer: vi.fn().mockResolvedValue('history'),
     saveWindow: vi.fn(), moveTabToNewWindow: vi.fn(), closeConfirmed: vi.fn(),
   } });
@@ -115,6 +116,68 @@ describe('tab transfer', () => {
 });
 
 describe('window restore', () => {
+  it('yields one frame after the focused history, then starts background work once', async () => {
+    const tabs = [tab('active'), tab('hidden')];
+    setState({ tabs, activeTabId: 'active', restoredPaneIds: new Set(['active', 'hidden']) });
+    let finish!: () => void;
+    vi.mocked(terminals.start).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await hydrateWindow(tabs, new Map());
+    await vi.advanceTimersByTimeAsync(50);
+    expect(started()).toEqual(['active']);
+    expect(requestAnimationFrame).not.toHaveBeenCalled();
+    finish();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(started()).toEqual(['active']);
+    vi.mocked(requestAnimationFrame).mock.calls[0][0](51);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(started()).toEqual(['active', 'hidden']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('bounds a stalled history restore and ignores its late completion', async () => {
+    const tabs = [tab('active'), tab('hidden')];
+    setState({ tabs, activeTabId: 'active', restoredPaneIds: new Set(['active']) });
+    let finish!: () => void;
+    vi.mocked(terminals.start).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await hydrateWindow(tabs, new Map());
+    await vi.advanceTimersByTimeAsync(255);
+    expect(started()).toEqual(['active', 'hidden']);
+    finish();
+    await vi.runAllTimersAsync();
+    expect(requestAnimationFrame).not.toHaveBeenCalled();
+    expect(started()).toEqual(['active', 'hidden']);
+  });
+
+  it('cancels a paused animation frame and runs the background queue once', async () => {
+    const tabs = [tab('active'), tab('hidden')];
+    setState({ tabs, activeTabId: 'active', restoredPaneIds: new Set(['active']) });
+    await hydrateWindow(tabs, new Map());
+    await vi.advanceTimersByTimeAsync(255);
+    expect(cancelAnimationFrame).toHaveBeenCalledExactlyOnceWith(1);
+    expect(started()).toEqual(['active', 'hidden']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('wakes the six workers on activation without creating extra workers when cycling tabs', async () => {
+    const tabs = Array.from({ length: 22 }, (_, i) => tab('t' + i));
+    setState({ tabs, activeTabId: 't0', restoredPaneIds: new Set(['t0']) });
+    const finish: Array<() => void> = [];
+    vi.mocked(terminals.start).mockImplementation(() => new Promise((resolve) => finish.push(resolve)));
+    await hydrateWindow(tabs, new Map());
+    activateTab('t21');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(started().slice(0, 2)).toEqual(['t0', 't21']);
+    for (const { id } of tabs) activateTab(id);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(finish).toHaveLength(7);
+    while (finish.length) {
+      finish.splice(0).forEach((resolve) => resolve());
+      await vi.runAllTimersAsync();
+    }
+    expect(new Set(started()).size).toBe(22);
+    expect(started()).toHaveLength(22);
+  });
+
   it('publishes one runtime snapshot, starts the focused split first and restores background tabs without activation', async () => {
     const tabs = [tab('a'), tab('b', ['p1', 'p2']), tab('c')];
     setState({ tabs, activeTabId: 'b', restoredPaneIds: new Set(['a']) });

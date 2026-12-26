@@ -22,7 +22,7 @@ import type { ProfileDefinition } from '../shared/settings';
 import { HANDOFF_PROFILE_ID, isRestorableTab, newId, type LayoutNode, type PaneSpec, type TabSpec, type WindowSpec, type WorkspaceTemplate } from '../shared/session';
 import { resolveKeymap, type ResolvedBinding } from '../terminal/keymap';
 import { formatDuration, initRuntime, terminals, type CommandRecord } from '../terminal/terminal-manager';
-import { createRuntime, findTabOfPane, getState, patchRuntime, patchUi, pushToast, selectActiveTab, setState, updateTab, type PaneDropTarget, type PaneRuntime, type TabRuntime } from './store';
+import { createRuntime, findTabOfPane, getState, patchRuntime, patchUi, pushToast, selectActiveTab, setState, updateTab, useApp, type PaneDropTarget, type PaneRuntime, type TabRuntime } from './store';
 
 // ---------------------------------------------------------------------------
 // Profiles & launch specs
@@ -215,15 +215,19 @@ function inheritedCwd(fromPaneId?: string): string | undefined {
   return runtime?.cwd ?? spec?.cwd;
 }
 
+function hasSavedBuffer(paneId: string): boolean {
+  const { settings, restoredPaneIds } = getState();
+  return settings.window.restoreBuffers && restoredPaneIds.has(paneId);
+}
+
 function startPane(spec: PaneSpec, restored = false): Promise<void> {
   if (!getState().runtime[spec.id]) initRuntime(spec.id, 'shell', { cwd: spec.cwd });
   const { launch, profile } = launchSpecFor(spec);
-  const restoreBuffer = restored && getState().settings.window.restoreBuffers && getState().restoredPaneIds.has(spec.id);
   return terminals.start(
     spec.id,
     restored ? { ...launch, restored: true } : launch,
     profile,
-    restoreBuffer ? window.lookout.getRestoredBuffer(spec.id) : undefined,
+    restored && hasSavedBuffer(spec.id) ? window.lookout.getRestoredBuffer(spec.id) : undefined,
   );
 }
 
@@ -264,6 +268,29 @@ async function launchBackground(pending: Set<string>, restore: (pane: PaneSpec) 
   }
 }
 
+// Give the focused pane one frame to show its restored history before
+// background xterms compete for the renderer. A tab change wakes the same
+// bounded workers immediately, even if a disk read or animation frame stalls.
+function afterFocusedRestore(work: Promise<void>, launch: () => void): void {
+  let scheduled = false;
+  let frame: number | undefined;
+  const deadline = window.setTimeout(schedule, 250);
+  const unsubscribe = useApp.subscribe((state, previous) => {
+    if (state.activeTabId !== previous.activeTabId) schedule();
+  });
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    unsubscribe();
+    window.clearTimeout(deadline);
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    window.setTimeout(launch, 0);
+  }
+  void work.then(() => {
+    if (!scheduled) frame = requestAnimationFrame(schedule);
+  }, schedule);
+}
+
 /** Restore the focused pane, then its visible siblings. Reserve hidden
  * sessions immediately, but pace their snapshot and xterm work like launches. */
 export async function hydrateWindow(tabs: TabRuntime[], live: Map<string, SessionInfo>, transferred?: TransferredSessions): Promise<void> {
@@ -285,11 +312,13 @@ export async function hydrateWindow(tabs: TabRuntime[], live: Map<string, Sessio
   }
   setState({ runtime });
 
+  let focusedRestore: Promise<void> | undefined;
   if (active) {
     const visible: Promise<void>[] = [];
     const restoreVisible = (pane: PaneSpec) => {
       const work = restore(pane);
       if (live.has(pane.id) || moved.has(pane.id)) visible.push(work);
+      else if (pane.id === active.focusedPaneId && hasSavedBuffer(pane.id)) focusedRestore = work;
     };
     restoreVisible(active.panes[active.focusedPaneId]);
     for (const pane of Object.values(active.panes)) {
@@ -298,11 +327,12 @@ export async function hydrateWindow(tabs: TabRuntime[], live: Map<string, Sessio
     if (visible.length) await Promise.all(visible);
   }
 
-  if (pending.size) {
-    window.setTimeout(() => {
-      for (let i = 0; i < BACKGROUND_LAUNCHES && pending.size; i++) void launchBackground(pending, restore);
-    }, 0);
-  }
+  if (!pending.size) return;
+  const launch = () => {
+    for (let i = 0; i < BACKGROUND_LAUNCHES && pending.size; i++) void launchBackground(pending, restore);
+  };
+  if (focusedRestore) afterFocusedRestore(focusedRestore, launch);
+  else window.setTimeout(launch, 0);
 }
 
 export interface NewPaneOptions {
