@@ -158,12 +158,28 @@ describe.skipIf(process.platform !== 'win32')('shared ConPTY output relay', () =
     }
   });
 
-  it('uses the original constructor if the worker cannot open a pipe', () => {
+  it('falls back for a missing pipe and accepts the next one on the same worker', async () => {
     const log = vi.fn();
     const pool = new ConoutRelay(entry, log);
     pools.push(pool);
     expect(pool.open(makePipe())).toBeNull();
     expect(pool.activeCount).toBe(0);
     expect(log).toHaveBeenCalledWith('warn', expect.stringContaining('Falling back'));
+    const pipe = makePipe();
+    const server = createServer((socket) => socket.end('ready'));
+    const client = new Socket();
+    try {
+      server.listen(pipe);
+      await once(server, 'listening');
+      const relay = pool.open(pipe);
+      expect(relay).not.toBeNull();
+      const data = once(client, 'data');
+      relay!.connectSocket(client);
+      expect(String((await data)[0])).toBe('ready');
+      await vi.waitFor(() => expect(pool.activeCount).toBe(0));
+    } finally {
+      client.destroy();
+      server.close();
+    }
   });
 });

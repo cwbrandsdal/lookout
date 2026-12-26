@@ -4,8 +4,18 @@ import type { MainToHost } from '../src/shared/host-protocol';
 import { SERIALIZE_TIMEOUT_MS } from '../src/shared/host-protocol';
 import { PtyHostClient } from './pty-host-client';
 
-const fork = vi.hoisted(() => vi.fn());
-vi.mock('electron', () => ({ utilityProcess: { fork } }));
+const { fork, channels } = vi.hoisted(() => ({
+  fork: vi.fn(),
+  channels: [] as { port1: { close: () => void }; port2: { close: () => void } }[],
+}));
+vi.mock('electron', () => ({
+  utilityProcess: { fork },
+  MessageChannelMain: class {
+    port1 = { close: vi.fn() };
+    port2 = { close: vi.fn() };
+    constructor() { channels.push(this); }
+  },
+}));
 vi.mock('./paths', () => ({ paths: { ptyHost: 'fixture' } }));
 
 function setup() {
@@ -20,11 +30,53 @@ function setup() {
 
 beforeEach(() => {
   fork.mockReset();
+  channels.length = 0;
   vi.useFakeTimers();
 });
 afterEach(() => { vi.useRealTimers(); });
 
 describe('PTY host shutdown', () => {
+  it('releases failed transfers and reconnects only surviving windows after an early host loss', async () => {
+    const { client, child } = setup();
+    const contents = { isDestroyed: () => false, postMessage: vi.fn() };
+    child.postMessage.mockImplementation(() => { throw new Error('host gone'); });
+    client.connectWindow('w', contents as unknown as Electron.WebContents);
+    client.connectWindow('gone', contents as unknown as Electron.WebContents);
+    client.assignHandoff('s', 'w');
+    client.transferSessions('gone', 'w', ['s']);
+    client.disconnectWindow('gone', true);
+    client.setScrollback(42);
+    client.setUnicodeVersion('graphemes');
+    expect(await client.list()).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(contents.postMessage).not.toHaveBeenCalled();
+    expect(channels).toHaveLength(2);
+    for (const { port1, port2 } of channels) {
+      expect(port1.close).toHaveBeenCalledOnce();
+      expect(port2.close).toHaveBeenCalledOnce();
+    }
+    const replacement = Object.assign(new EventEmitter(), { kill: vi.fn(), postMessage: vi.fn() });
+    fork.mockReturnValueOnce(replacement);
+    child.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(replacement.postMessage.mock.calls.map(([m]) => m)).toEqual([
+      expect.objectContaining({ type: 'init', scrollback: 42, unicodeVersion: 'graphemes' }),
+      { type: 'connect-window', windowId: 'w' },
+    ]);
+    expect(contents.postMessage).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    client.dispose();
+  });
+
+  it('closes the renderer end only when the host already owns the other port', () => {
+    const { client } = setup();
+    const contents = { isDestroyed: () => false, postMessage: () => { throw new Error('renderer gone'); } };
+    client.connectWindow('w', contents as unknown as Electron.WebContents);
+    expect(channels[0].port1.close).not.toHaveBeenCalled();
+    expect(channels[0].port2.close).toHaveBeenCalledOnce();
+    client.dispose();
+  });
+
   it('posts the final requests in order and still accepts replies during shutdown', async () => {
     const { client, child } = setup();
     client.beginShutdown();

@@ -115,6 +115,8 @@ export type MainToHost =
   | { type: 'init'; shellIntegrationDir: string; handoffPipeName: string | null; windowsBuild: number; scrollback: number; unicodeVersion?: UnicodeVersion }
   /** `ports[0]` of the message event is the window's MessagePort. Replaces any previous port for that window. */
   | { type: 'connect-window'; windowId: string }
+  /** Record the target before it boots so closing it also retires an unclaimed offer. */
+  | { type: 'assign-handoff'; sessionId: string; windowId: string }
   /** The window is gone. `killSessions: false` keeps its sessions alive (e.g. tab moved / app quitting with serialization done). */
   | { type: 'disconnect-window'; windowId: string; killSessions: boolean }
   | { type: 'transfer-sessions'; fromWindowId: string; windowId: string; sessionIds: string[] }

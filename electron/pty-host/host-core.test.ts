@@ -180,6 +180,24 @@ describe('PtyHost create', () => {
 });
 
 describe('PtyHost retirement', () => {
+  it.each(['exit', 'disconnect', 'dispose'])('tracks a retired shell after kill returns until %s', async (end) => {
+    const h = harness();
+    const port = h.connect('w');
+    const { sessionId, pid } = await h.create(port);
+    const session = h.host.getSession(sessionId)!;
+    port.send({ type: 'kill', sessionId });
+    await until(() => h.ptys[0].kills === 1);
+    expect(h.host.sessionIds).toEqual([]);
+    expect(session.attached).toBe(true);
+    if (end === 'exit') h.ptys[0].emitExit(42);
+    if (end === 'disconnect') port.remoteClose();
+    if (end === 'dispose') await h.host.dispose();
+    expect(session.attached).toBe(false);
+    expect(await session.serialize({})).toBeNull();
+    expect(port.ofType('exit').map((m) => m.exitCode)).toEqual(end === 'exit' ? [42] : []);
+    expect(h.killedTrees).toEqual([pid]);
+  });
+
   it('hides a cancelled shell immediately, and waits for tree cleanup even after the shell exits', async () => {
     let finish!: () => void;
     const cleaning = new Promise<void>((resolve) => { finish = resolve; });
@@ -489,6 +507,36 @@ describe('PtyHost headless mirror replies', () => {
     await until(() => port.data().includes(DA1_QUERY));
     await h.mainRequest({ type: 'serialize', scrollbackLines: 10 }, 'serialize-result');
     expect(pty.writes).toEqual([DA1_REPLY, '\x1b[?62;4;9;22c']);
+  });
+
+  it.each(['running', 'exited', 'claimed'])('tracks a %s handoff through target selection and window close', async (state) => {
+    const h = harness();
+    h.host.handleMainMessage({ type: 'init', shellIntegrationDir: '', handoffPipeName: 'fixture' });
+    const pty = new FakePty();
+    h.handoff.onSession?.({ pty, title: 'cmd.exe', cols: 80, rows: 24 });
+    const [sessionId] = h.host.sessionIds;
+    const session = h.host.getSession(sessionId)!;
+    if (state !== 'running') {
+      pty.emitData('short command');
+      pty.emitExit(42);
+    }
+    h.host.handleMainMessage({ type: 'assign-handoff', sessionId, windowId: 'target' });
+    h.host.handleMainMessage({ type: 'assign-handoff', sessionId, windowId: 'other' });
+    expect(session.ownerWindowId).toBe('target');
+    if (state === 'claimed') {
+      const port = h.connect('target');
+      port.send({ type: 'attach', sessionId, paneId: 'p', requestId: 'claim' });
+      await until(() => port.ofType('exit')[0]);
+      expect(port.ofType('attach-result')[0]).toMatchObject({ ok: true, snapshot: 'short command' });
+      expect(port.ofType('exit')[0].exitCode).toBe(42);
+      port.send({ type: 'exit-ack', sessionId, stream: port.ofType('exit')[0].stream });
+      expect(h.host.sessionIds).toEqual([]);
+    }
+    h.host.handleMainMessage({ type: 'disconnect-window', windowId: 'target', killSessions: true });
+    expect(h.host.sessionIds).toEqual([]);
+    if (state === 'running') await until(() => pty.kills === 1);
+    expect(await session.serialize({})).toBeNull();
+    expect(h.killedTrees).toEqual(state === 'running' ? [pty.pid] : []);
   });
 
   it('logs and survives a handoff server that fails to start', () => {

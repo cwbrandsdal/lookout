@@ -180,6 +180,8 @@ export class PtyHost {
   private readonly sessions = new Map<string, Session>();
   private readonly windows = new Map<string, WindowConnection>();
   private readonly pendingKills = new Set<Session>();
+  // Native kill can finish before the output pipe reports the real exit.
+  private readonly awaitingExit = new Set<Session>();
   private readonly pendingShutdownWork = new Set<Promise<void>>();
   private shutdown: Promise<void> | null = null;
   private config: HostConfig = {
@@ -225,6 +227,8 @@ export class PtyHost {
     await Promise.allSettled(pending.map((session) => session.kill()));
     for (const session of pending) session.dispose();
     this.pendingKills.clear();
+    for (const session of this.awaitingExit) session.dispose();
+    this.awaitingExit.clear();
   }
 
   /** @internal For tests and diagnostics. */
@@ -260,6 +264,13 @@ export class PtyHost {
       case 'connect-window':
         this.connectWindow(message, ports);
         return;
+      case 'assign-handoff': {
+        const { sessionId, windowId } = message;
+        if (!isNonEmptyString(sessionId) || !isNonEmptyString(windowId)) break;
+        const session = this.sessions.get(sessionId);
+        if (session?.kind === 'handoff' && session.ownerWindowId === null) session.ownerWindowId = windowId;
+        break;
+      }
       case 'transfer-sessions':
         this.transferSessions(message);
         break;
@@ -731,6 +742,7 @@ export class PtyHost {
     // A successful post can cross a tear-off or reload. Keep a natural exit
     // available for the new owner until a listener acknowledges it. Explicit
     // kills are already retired and have no renderer left to send that ACK.
+    this.awaitingExit.delete(session);
     if (this.sessions.get(session.id) !== session) session.dispose(true);
   }
 
@@ -762,6 +774,7 @@ export class PtyHost {
       } finally {
         this.pendingKills.delete(session);
         if (session.exited || !session.attached) session.dispose(true);
+        else this.awaitingExit.add(session);
       }
     }
   }
@@ -771,9 +784,10 @@ export class PtyHost {
     if (this.windows.get(connection.windowId) === connection) {
       this.windows.delete(connection.windowId);
     }
-    for (const session of [...this.sessions.values()]) {
+    for (const session of [...this.sessions.values(), ...this.pendingKills, ...this.awaitingExit]) {
       if (session.isAttachedTo(connection.port)) {
         session.detach();
+        if (this.awaitingExit.delete(session)) session.dispose(true);
       }
     }
     this.closePort(connection.port);

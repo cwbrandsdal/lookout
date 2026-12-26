@@ -75,7 +75,7 @@ export class PtyHostClient {
       }, delay);
     });
 
-    child.postMessage(this.init);
+    if (!this.post(this.init)) child.kill();
   }
 
   private handleMessage(message: HostToMain): void {
@@ -109,8 +109,15 @@ export class PtyHostClient {
     }
   }
 
-  private post(message: MainToHost, transfer?: Electron.MessagePortMain[]): void {
-    this.child?.postMessage(message, transfer);
+  private post(message: MainToHost, transfer?: Electron.MessagePortMain[]): boolean {
+    if (!this.child) return false;
+    try {
+      this.child.postMessage(message, transfer);
+      return true;
+    } catch {
+      // The child can already be gone before its exit event is delivered.
+      return false;
+    }
   }
 
   private cancelRequests(): void {
@@ -133,10 +140,7 @@ export class PtyHostClient {
         resolve(null);
       }, timeoutMs);
       this.pending.set(requestId, { resolve, timer });
-      try {
-        this.post(build(requestId));
-      } catch {
-        // The child can already be gone before its exit event is delivered.
+      if (!this.post(build(requestId))) {
         clearTimeout(timer);
         this.pending.delete(requestId);
         resolve(null);
@@ -156,8 +160,21 @@ export class PtyHostClient {
     }
 
     const { port1, port2 } = new MessageChannelMain();
-    this.post({ type: 'connect-window', windowId }, [port1]);
-    webContents.postMessage(HOST_PORT_MESSAGE, null, [port2]);
+    if (!this.post({ type: 'connect-window', windowId }, [port1])) {
+      port1.close();
+      port2.close();
+      return; // Keep the window registered for the replacement host.
+    }
+    try {
+      webContents.postMessage(HOST_PORT_MESSAGE, null, [port2]);
+    } catch {
+      // A renderer teardown can race the transfer. The host owns port1.
+      port2.close();
+    }
+  }
+
+  assignHandoff(sessionId: string, windowId: string): void {
+    this.post({ type: 'assign-handoff', sessionId, windowId });
   }
 
   transferSessions(fromWindowId: string, windowId: string, sessionIds: string[]): void {

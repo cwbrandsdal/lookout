@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { Socket } from 'node:net';
 import { Worker } from 'node:worker_threads';
 import type { PtyLike } from '../../src/shared/pty';
-import { CANCELLED, CONNECTING, PENDING, READY, type RelayRequest } from './conout-channel';
+import { CANCELLED, CONNECTING, FAILED, PENDING, READY, type RelayRequest } from './conout-channel';
 import type { PtySpawn } from './host-core';
 import type { Logger } from './session';
 
@@ -137,7 +137,9 @@ export class ConoutRelay {
     }
     try {
       if (!awaitConnection(state)) {
-        this.disable(new Error('Console relay did not start'));
+        // One missing pipe does not mean the shared worker is unhealthy.
+        if (Atomics.load(state, 0) === FAILED) this.log('warn', 'Falling back to node-pty for this console pipe');
+        else this.disable(new Error('Console relay did not start'));
         return null;
       }
     } catch (error) {

@@ -157,6 +157,7 @@ async function bootstrap(): Promise<void> {
   host.onHandoff = (session) => {
     if (quitting) return;
     const target = windows.lastFocusedNormal() ?? openWindow({});
+    host.assignHandoff(session.sessionId, target.id);
     windows.dispatch(target, { type: 'adopt-session', session });
     windows.reveal(target);
   };
