@@ -57,6 +57,7 @@ export function ContextMenu({ menu }: { menu: ContextMenuState }) {
   const accessibility = useApp((state) => state.flags.accessibilitySupport);
   const layerRef = useRef<HTMLDivElement>(null);
   const hoverTimer = useRef<number | null>(null);
+  const keyboard = useRef(false);
   const pointer = useRef<{ x: number; y: number; level: number; index: number } | null>(null);
 
   const levels = useMemo(() => {
@@ -99,11 +100,13 @@ export function ContextMenu({ menu }: { menu: ContextMenuState }) {
     item.run?.();
   }, [updatePath]);
 
-  const hover = useCallback((level: number, index: number, x: number, y: number) => {
+  const hover = useCallback((level: number, index: number, x: number, y: number, entered = false) => {
     // Chromium can dispatch hover events when a keyboard scroll replaces
     // the row under a stationary pointer. Keep the keyboard's selection.
     const last = pointer.current;
-    if (last?.x === x && last.y === y) return;
+    if (keyboard.current && (entered || (last?.x === x && last.y === y))) return;
+    keyboard.current = false;
+    if (last?.x === x && last.y === y && last.level === level && last.index === index) return;
     pointer.current = { x, y, level, index };
     // Moving within one sibling must not restart the submenu grace period.
     if (last?.level === level && last.index === index && hoverTimer.current !== null) return;
@@ -126,6 +129,7 @@ export function ContextMenu({ menu }: { menu: ContextMenuState }) {
     const current = path[level] ?? -1;
     const setActive = (index: number) => updatePath([...path.slice(0, level), index], true);
     cancelHover();
+    keyboard.current = true;
 
     switch (event.key) {
       case 'ArrowDown':
@@ -241,6 +245,7 @@ export function ContextMenu({ menu }: { menu: ContextMenuState }) {
       tabIndex={-1}
       aria-activedescendant={activeIndex >= 0 ? rowId(activeLevel, activeIndex) : undefined}
       onKeyDown={onKeyDown}
+      onWheelCapture={() => { keyboard.current = false; }}
       onContextMenu={(event) => event.preventDefault()}
     >
       {levels.map((items, level) => (
@@ -269,7 +274,7 @@ interface MenuPanelProps {
   expanded: number;
   scrollTick: number;
   onEnterPanel: () => void;
-  onHover: (level: number, index: number, x: number, y: number) => void;
+  onHover: (level: number, index: number, x: number, y: number, entered?: boolean) => void;
   onActivate: (level: number, index: number) => void;
 }
 
@@ -387,7 +392,7 @@ interface MenuRowProps {
   expanded: boolean;
   posInSet?: number;
   setSize?: number;
-  onHover: (level: number, index: number, x: number, y: number) => void;
+  onHover: (level: number, index: number, x: number, y: number, entered?: boolean) => void;
   onActivate: (level: number, index: number) => void;
 }
 
@@ -405,6 +410,7 @@ const MenuRow = memo(function MenuRow({ item, level, index, active, expanded, po
       aria-setsize={setSize}
       data-index={index}
       className={cx('ov-menu__item', active && 'is-active', item.disabled && 'is-disabled', item.danger && 'is-danger')}
+      onMouseEnter={(event) => onHover(level, index, event.clientX, event.clientY, true)}
       onMouseMove={(event) => onHover(level, index, event.clientX, event.clientY)}
       onClick={() => onActivate(level, index)}
     >
