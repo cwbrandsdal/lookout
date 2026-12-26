@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionInfo } from '../shared/host-protocol';
 import { terminals } from '../terminal/terminal-manager';
-import { activateTab, hydrateWindow, moveTabToNewWindow, newTab, restartPane } from './actions';
+import { activateTab, closePane, hydrateWindow, isPaneBusy, moveTabToNewWindow, newTab, restartPane } from './actions';
 import { createRuntime, getState, setState, useApp, type TabRuntime } from './store';
 
 vi.mock('../terminal/terminal-manager', () => ({
@@ -45,6 +45,50 @@ afterEach(() => {
 });
 
 describe('tab transfer', () => {
+  it('retains an explicit stop when a hidden transfer moves again before restoration', async () => {
+    const tabs = [tab('front'), tab('queued', ['stopped', 'never-started'])];
+    tabs[1].panes.stopped.startupCommand = 'run-once';
+    setState({ tabs, activeTabId: 'front' });
+    const reservations = new Map<string, string | null>();
+    vi.mocked(terminals.reserve).mockImplementation((id, sid) => { reservations.set(id, sid); });
+    vi.mocked(terminals.sessionIdOf).mockImplementation((id) => reservations.get(id));
+    await hydrateWindow(tabs, new Map(), { stopped: null });
+    moveTabToNewWindow('queued');
+    expect(window.lookout.moveTabToNewWindow).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: 'queued' }), { stopped: null }, undefined,
+    );
+    await vi.runAllTimersAsync();
+    expect(started()).toEqual(['front']);
+  });
+
+  it('uses only matching, live sessions to protect busy panes during queued and in-flight attaches', async () => {
+    const tabs = [tab('front'), tab('bg', ['remote', 'old', 'done', 'stopped'])];
+    const live = new Map(['remote', 'old', 'done', 'stopped'].map((id) => [id, {
+      sessionId: 's-' + id, kind: 'shell', shellKind: 'ssh', integrated: false, exited: id === 'done',
+    } as SessionInfo]));
+    setState({ tabs, activeTabId: 'front' });
+    let finish!: (result: 'attached') => void;
+    vi.mocked(terminals.adopt).mockImplementation(async (id) => id === 'remote'
+      ? await new Promise<'attached'>((done) => { finish = done; }) : 'attached');
+    await hydrateWindow(tabs, live, { old: 'new-id', stopped: null });
+    expect(isPaneBusy('remote')).toBe(true);
+    for (const id of ['old', 'done', 'stopped']) expect(isPaneBusy(id)).toBe(false);
+    await vi.runAllTimersAsync();
+    expect(isPaneBusy('remote')).toBe(true);
+    closePane('remote');
+    expect(getState().ui.dialog?.kind).toBe('confirm');
+    expect(terminals.destroy).not.toHaveBeenCalled();
+    finish('attached');
+  });
+
+  it('keeps the window alive for queued launches when the last shell exits during bootstrap', () => {
+    setState({ windowId: 'w', ready: false, tabs: [tab('p')], activeTabId: 'p', runtime: { p: createRuntime() } });
+    closePane('p', { force: true });
+    expect(getState().tabs).toHaveLength(0);
+    expect(window.lookout.closeConfirmed).not.toHaveBeenCalled();
+    expect(window.lookout.saveWindow).not.toHaveBeenCalled();
+  });
+
   it('publishes the empty source and transfers ownership before closing the only tab', () => {
     setState({ tabs: [tab('moved')], activeTabId: 'moved' });
     vi.mocked(terminals.sessionIdOf).mockReturnValue('original');

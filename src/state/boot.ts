@@ -189,6 +189,13 @@ export async function boot(): Promise<void> {
   }
 
   if (!getState().tabs.length) {
+    // The last resumed session may have exited gracefully while the
+    // finishResume reply was in flight. Don't open a replacement shell.
+    if (tabs.length && payload.windowKind !== 'quake') {
+      bridge.saveWindow(snapshotWindow());
+      bridge.closeConfirmed();
+      return;
+    }
     newTab();
   }
 

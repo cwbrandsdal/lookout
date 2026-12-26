@@ -301,12 +301,22 @@ export async function hydrateWindow(tabs: TabRuntime[], live: Map<string, Sessio
   const pending = new Set<string>();
   for (const tab of tabs) {
     for (const pane of Object.values(tab.panes)) {
-      const session = live.get(pane.id);
-      runtime[pane.id] = { ...createRuntime(session?.kind), cwd: pane.cwd ?? session?.cwd };
+      const listed = live.get(pane.id);
+      const sessionId = moved.has(pane.id) ? moved.get(pane.id) : listed?.sessionId;
+      const session = listed?.sessionId === sessionId ? listed : undefined;
+      const initial = createRuntime(session?.kind);
+      initial.cwd = pane.cwd ?? session?.cwd;
+      // A close can kill a reserved session before its snapshot arrives.
+      // Use the live listing for the same busy checks as an attached pane.
+      if (session && !session.exited) {
+        initial.sessionId = session.sessionId;
+        initial.shellKind = session.shellKind;
+        initial.integrated = session.integrated;
+      }
+      runtime[pane.id] = initial;
       if (tab !== active) {
         pending.add(pane.id);
-        const sessionId = moved.has(pane.id) ? moved.get(pane.id) : session?.sessionId;
-        if (sessionId) terminals.reserve(pane.id, sessionId);
+        if (sessionId !== undefined) terminals.reserve(pane.id, sessionId);
       }
     }
   }
@@ -547,6 +557,9 @@ function removeTab(tabId: string, transfer?: { tab: TabSpec; sessions: Transferr
   });
 
   const state = getState();
+  // During a resume, an ordered exit may arrive before main's pending
+  // launch actions. Boot decides whether the window is empty after delivery.
+  if (!state.tabs.length && !state.ready && state.windowId && !transfer) return;
   // Publish the source layout before main creates the destination. A pane
   // id must never belong to both state-store windows, even for one save.
   if (transfer || (!state.tabs.length && state.windowKind !== 'quake')) window.lookout.saveWindow(snapshotWindow());
@@ -871,7 +884,7 @@ export function moveTabToNewWindow(tabId?: string, screenPoint?: { x: number; y:
   for (const paneId of Object.keys(tab.panes)) {
     const sessionId = terminals.sessionIdOf(paneId);
     const status = runtimeOf(paneId)?.status;
-    if (sessionId) sessions[paneId] = sessionId;
+    if (sessionId !== undefined) sessions[paneId] = sessionId;
     else if (status === 'exited' || status === 'error') sessions[paneId] = null;
   }
   const spec = snapshotTab(tab);

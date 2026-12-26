@@ -137,7 +137,7 @@ export class TerminalManager {
   readonly host = new HostClient();
   private readonly panes = new Map<string, PaneTerminal>();
   private readonly fileLinks: FileLinkCache = new Map();
-  private readonly reserved = new Map<string, string>();
+  private readonly reserved = new Map<string, string | null>();
   private webglCount = 0;
   private readonly idleWebgl = new Map<PaneTerminal, number>();
   private settings!: LookoutSettings;
@@ -155,8 +155,8 @@ export class TerminalManager {
     return this.panes.has(paneId);
   }
 
-  /** Keep a session movable and closable without a live input listener. */
-  reserve(paneId: string, sessionId: string): void {
+  /** Null marks an already stopped transfer. Undefined means never started. */
+  reserve(paneId: string, sessionId: string | null): void {
     this.reserved.set(paneId, sessionId);
   }
 
@@ -717,7 +717,7 @@ export class TerminalManager {
     const generation = ++pane.generation;
     pane.profile = profile;
     pane.exited = false;
-    patchRuntime(paneId, { status: 'starting', error: undefined, exitCode: undefined, commandRunning: false, inputSincePrompt: false });
+    patchRuntime(paneId, { status: 'starting', sessionId: undefined, error: undefined, exitCode: undefined, commandRunning: false, inputSincePrompt: false });
 
     // Register the launch before the first await. A close or restart while
     // reading scrollback must never recreate a removed pane or start two PTYs.
@@ -950,7 +950,7 @@ export class TerminalManager {
     this.panes.delete(paneId);
   }
 
-  sessionIdOf(paneId: string): string | undefined {
+  sessionIdOf(paneId: string): string | null | undefined {
     const pane = this.panes.get(paneId);
     return pane?.sessionId ?? pane?.adopting ?? this.reserved.get(paneId);
   }
