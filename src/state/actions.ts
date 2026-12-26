@@ -226,7 +226,19 @@ function startPane(spec: PaneSpec, restored = false): Promise<void> {
 // creation. Do not wait for activation: commands in hidden tabs must still run.
 const BACKGROUND_LAUNCHES = 6;
 
-async function launchBackground(pending: Set<string>): Promise<void> {
+async function restorePane(pane: PaneSpec, session?: SessionInfo): Promise<void> {
+  if (session) {
+    const result = await terminals.adopt(pane.id, session.sessionId, findProfile(pane.profileId), session);
+    if (result !== 'missing') return;
+  }
+  if (pane.profileId === HANDOFF_PROFILE_ID) {
+    dropPane(pane.id, false);
+    return;
+  }
+  await startPane(pane, true);
+}
+
+async function launchBackground(pending: Set<string>, live: Map<string, SessionInfo>): Promise<void> {
   while (pending.size) {
     const focused = getFocusedPaneId();
     const id = focused && pending.has(focused) ? focused : pending.values().next().value!;
@@ -234,51 +246,48 @@ async function launchBackground(pending: Set<string>): Promise<void> {
     // The pane may have moved, closed, or been restarted while waiting.
     const spec = tabOfPane(id)?.panes[id];
     if (spec && runtimeOf(id)?.status === 'starting' && !terminals.hasStarted(id)) {
-      await startPane(spec, true);
+      await restorePane(spec, live.get(id));
     }
   }
 }
 
-/** Restore the focused pane first. A renderer reload must also claim live
- * sessions immediately so they can be moved or closed while snapshots arrive. */
+/** Restore the focused pane, then its visible siblings. Reserve hidden
+ * sessions immediately, but pace their snapshot and xterm work like launches. */
 export async function hydrateWindow(tabs: TabRuntime[], live: Map<string, SessionInfo>): Promise<void> {
   const active = getActiveTab();
   const runtime: Record<string, PaneRuntime> = {};
+  const pending = new Set<string>();
   for (const tab of tabs) {
     for (const pane of Object.values(tab.panes)) {
       const session = live.get(pane.id);
       runtime[pane.id] = { ...createRuntime(session?.kind), cwd: pane.cwd ?? session?.cwd };
+      if (tab !== active) {
+        pending.add(pane.id);
+        if (session) terminals.reserve(pane.id, session.sessionId);
+      }
     }
   }
   setState({ runtime });
 
-  const pending = new Set<string>();
-  const visible: Promise<void>[] = [];
-  const restore = (pane: PaneSpec, foreground: boolean) => {
-    const session = live.get(pane.id);
-    if (session) {
-      const adopted = terminals.adopt(pane.id, session.sessionId, findProfile(pane.profileId)).then((result) => {
-        if (result === 'missing') void startPane(pane, true);
-      });
-      if (foreground) visible.push(adopted);
-    } else if (foreground) {
-      void startPane(pane, true);
-    } else {
-      pending.add(pane.id);
+  if (active) {
+    const visible: Promise<void>[] = [];
+    const restore = (pane: PaneSpec) => {
+      const session = live.get(pane.id);
+      const work = restorePane(pane, session);
+      if (session) visible.push(work);
+    };
+    restore(active.panes[active.focusedPaneId]);
+    for (const pane of Object.values(active.panes)) {
+      if (pane.id !== active.focusedPaneId) restore(pane);
     }
-  };
-  if (active) restore(active.panes[active.focusedPaneId], true);
-  for (const tab of tabs) {
-    for (const pane of Object.values(tab.panes)) {
-      if (pane.id !== active?.focusedPaneId) restore(pane, tab === active);
-    }
+    if (visible.length) await Promise.all(visible);
   }
+
   if (pending.size) {
     window.setTimeout(() => {
-      for (let i = 0; i < BACKGROUND_LAUNCHES && pending.size; i++) void launchBackground(pending);
+      for (let i = 0; i < BACKGROUND_LAUNCHES && pending.size; i++) void launchBackground(pending, live);
     }, 0);
   }
-  if (visible.length) await Promise.all(visible);
 }
 
 export interface NewPaneOptions {

@@ -8,7 +8,10 @@ export interface SessionListener {
   onExit(exitCode: number): void;
 }
 
-type Pending = (message: HostToRenderer) => void;
+interface Pending {
+  resolve: (message: HostToRenderer) => void;
+  list: boolean;
+}
 
 const REQUEST_TIMEOUT_MS = 15_000;
 
@@ -38,7 +41,9 @@ export class HostClient {
       this.port.close();
     }
     this.port = port;
-    port.onmessage = (event: MessageEvent<HostToRenderer>) => this.handle(event.data);
+    port.onmessage = (event: MessageEvent<HostToRenderer>) => {
+      if (this.port === port) this.handle(event.data);
+    };
     port.start();
 
     const isReconnect = this.connectedOnce;
@@ -49,11 +54,16 @@ export class HostClient {
       this.unacked.clear();
       if (this.ackTimer !== null) window.clearTimeout(this.ackTimer);
       this.ackTimer = null;
-      // Requests that were in flight on the old port will never be answered.
-      for (const [requestId, resolve] of this.pending) {
-        resolve({ type: 'create-result', requestId, ok: false, error: 'The terminal host restarted.' });
+      // Only listing is read-only and safe to replay. Keep its original
+      // timeout across restarts. Never retry a launch or an attach blindly.
+      for (const [requestId, pending] of this.pending) {
+        if (pending.list) {
+          port.postMessage({ type: 'list', requestId });
+        } else {
+          this.pending.delete(requestId);
+          pending.resolve({ type: 'create-result', requestId, ok: false, error: 'The terminal host restarted.' });
+        }
       }
-      this.pending.clear();
     }
 
     for (const message of this.queue) {
@@ -78,11 +88,15 @@ export class HostClient {
         this.pending.delete(requestId);
         resolve({ type: 'create-result', requestId, ok: false, error: 'The terminal host did not respond.' } as T);
       }, REQUEST_TIMEOUT_MS);
-      this.pending.set(requestId, (message) => {
-        window.clearTimeout(timer);
-        resolve(message as T);
+      const request = build(requestId);
+      this.pending.set(requestId, {
+        list: request.type === 'list',
+        resolve: (message) => {
+          window.clearTimeout(timer);
+          resolve(message as T);
+        },
       });
-      this.send(build(requestId));
+      this.send(request);
     });
   }
 
@@ -113,10 +127,10 @@ export class HostClient {
       case 'create-result':
       case 'attach-result':
       case 'list-result': {
-        const resolve = this.pending.get(message.requestId);
-        if (resolve) {
+        const pending = this.pending.get(message.requestId);
+        if (pending) {
           this.pending.delete(message.requestId);
-          resolve(message);
+          pending.resolve(message);
         } else if (message.type === 'create-result' && message.ok && !this.listeners.has(message.session.sessionId)) {
           // A slow spawn can outlive its request timeout. No view can bind this
           // new child now. Never do this for an attach (a transferred session).

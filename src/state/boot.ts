@@ -116,7 +116,7 @@ export async function boot(): Promise<void> {
   });
 
   terminals.host.onConnected = (isReconnect) => {
-    if (!isReconnect) {
+    if (!isReconnect || !Object.keys(getState().runtime).length) {
       return;
     }
     terminals.hostRestarted();

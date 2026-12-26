@@ -8,7 +8,7 @@ import { getState, setState, useApp, type TabRuntime } from './store';
 vi.mock('../terminal/terminal-manager', () => ({
   terminals: {
     start: vi.fn(), adopt: vi.fn(), hasStarted: vi.fn(),
-    pendingCreate: vi.fn(), sessionIdOf: vi.fn(), destroy: vi.fn(),
+    pendingCreate: vi.fn(), sessionIdOf: vi.fn(), destroy: vi.fn(), reserve: vi.fn(),
   },
 }));
 
@@ -133,15 +133,49 @@ describe('window restore', () => {
     expect(started()).toEqual(['live', 'moving']);
   });
 
-  it('claims live shells in parallel, avoiding fallback creation for a cancelled attach', async () => {
+  it('reserves hidden live sessions and starts only the visible splits before their first reply', async () => {
+    const tabs = [...Array.from({ length: 18 }, (_, i) => tab('t' + i)), tab('visible', ['one', 'two', 'three'])];
+    setState({ tabs, activeTabId: 'visible' });
+    const live = new Map(tabs.flatMap((tab) => Object.keys(tab.panes)).map((id) => [id, {
+      sessionId: 's-' + id, kind: 'shell', cols: 92, rows: 32,
+    } as SessionInfo]));
+    const finish: Array<() => void> = [];
+    vi.mocked(terminals.adopt).mockImplementation(() =>
+      new Promise((resolve) => finish.push(() => resolve('attached'))));
+    const boot = hydrateWindow(tabs, live);
+    const adopted = () => vi.mocked(terminals.adopt).mock.calls.map(([id]) => id);
+    expect(adopted()).toEqual(['three', 'one', 'two']);
+    expect(terminals.reserve).toHaveBeenCalledTimes(18);
+    expect(terminals.reserve).toHaveBeenCalledWith('t1', 's-t1');
+    await vi.runAllTimersAsync();
+    expect(finish).toHaveLength(3);
+    finish.splice(0).forEach((done) => done());
+    await boot;
+    await vi.runAllTimersAsync();
+    expect(finish.length).toBe(6);
+    setState({ activeTabId: 't16' });
+    finish.shift()!();
+    await vi.runAllTimersAsync();
+    expect(adopted().at(-1)).toBe('t16');
+    while (finish.length) {
+      finish.splice(0).forEach((done) => done());
+      await vi.runAllTimersAsync();
+    }
+    expect(adopted().length).toBe(live.size);
+    expect(new Set(adopted()).size).toBe(live.size);
+    expect(terminals.start).not.toHaveBeenCalled();
+  });
+
+  it('claims visible shells in parallel, avoiding fallback creation for a cancelled attach', async () => {
     const tabs = [tab('a'), tab('b', ['p1', 'p2'])];
     setState({ tabs, activeTabId: 'b' });
     const live = new Map(['a', 'p1', 'p2'].map((id) => [id, { sessionId: id, kind: 'shell' } as SessionInfo]));
     vi.mocked(terminals.adopt).mockImplementation(async (id) => id === 'a' ? 'cancelled' : id === 'p2' ? 'missing' : 'attached');
     const boot = hydrateWindow(tabs, live);
-    expect(vi.mocked(terminals.adopt).mock.calls.map(([id]) => id)).toEqual(['p2', 'a', 'p1']);
+    expect(vi.mocked(terminals.adopt).mock.calls.map(([id]) => id)).toEqual(['p2', 'p1']);
     await boot;
     await vi.runAllTimersAsync();
+    expect(vi.mocked(terminals.adopt).mock.calls.map(([id]) => id)).toEqual(['p2', 'p1', 'a']);
     expect(started()).toEqual(['p2']);
   });
 });

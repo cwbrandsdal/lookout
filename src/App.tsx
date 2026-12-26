@@ -121,6 +121,11 @@ function BootScreen({ message, error = false }: { message: string; error?: boole
     <div className="boot drag">
       <img alt="" className="boot__logo" src={lookoutLogo} />
       <span className={error ? 'boot__error' : 'boot__message'}>{message}</span>
+      {error && (
+        <button className="btn no-drag" onClick={() => window.location.reload()} type="button">
+          Retry loading window
+        </button>
+      )}
     </div>
   );
 }

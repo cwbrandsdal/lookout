@@ -47,6 +47,32 @@ describe('HostClient', () => {
     expect(await valid).toMatchObject({ ok: true, session });
   });
 
+  it('replays just the outstanding list if the host changes during bootstrap', async () => {
+    const first = openPort();
+    const list = client.list();
+    const creating = client.create('other', launch, 80, 24);
+    const second = openPort();
+    expect(first.closed).toHaveBeenCalledOnce();
+    expect(second.sent).toEqual([{ type: 'list', requestId: 'r1' }]);
+    first.send({ type: 'list-result', requestId: 'r1', sessions: [] });
+    second.send({ type: 'list-result', requestId: 'r1', sessions: [session] });
+    expect(await list).toEqual([session]);
+    expect(await creating).toMatchObject({ ok: false });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('bounds the original list timeout across repeated port replacements', async () => {
+    openPort();
+    const list = client.list();
+    vi.advanceTimersByTime(8_000);
+    openPort();
+    vi.advanceTimersByTime(6_500);
+    openPort();
+    vi.advanceTimersByTime(600);
+    await expect(list).rejects.toThrow('did not respond');
+    expect(openPort().sent).toEqual([]);
+  });
+
   it('does not confuse an unresponsive host with an empty session list', async () => {
     const port = openPort();
     const list = client.list();

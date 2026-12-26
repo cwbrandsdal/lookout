@@ -118,6 +118,7 @@ function fileUrlToPath(url: string): string | null {
 export class TerminalManager {
   readonly host = new HostClient();
   private readonly panes = new Map<string, PaneTerminal>();
+  private readonly reserved = new Map<string, string>();
   private webglCount = 0;
   private readonly idleWebgl = new Map<PaneTerminal, number>();
   private settings!: LookoutSettings;
@@ -133,6 +134,11 @@ export class TerminalManager {
 
   has(paneId: string): boolean {
     return this.panes.has(paneId);
+  }
+
+  /** Keep hidden live shells movable and closable without constructing xterm. */
+  reserve(paneId: string, sessionId: string): void {
+    this.reserved.set(paneId, sessionId);
   }
 
   pendingCreate(paneId: string): Promise<unknown> | undefined {
@@ -667,12 +673,20 @@ export class TerminalManager {
   }
 
   /** Attaches an existing host session (renderer reload, moved tab, handoff). */
-  async adopt(paneId: string, sessionId: string, profile?: ProfileDefinition): Promise<'attached' | 'missing' | 'cancelled'> {
+  async adopt(
+    paneId: string,
+    sessionId: string,
+    profile?: ProfileDefinition,
+    previousSize?: { cols: number; rows: number },
+  ): Promise<'attached' | 'missing' | 'cancelled'> {
+    this.reserved.delete(paneId);
     const pane = this.ensure(paneId, profile);
     const generation = ++pane.generation;
     pane.adopting = sessionId;
     pane.profile = profile;
-    const size = this.currentSize(pane);
+    // Do not reflow hidden scrollback to an arbitrary default size. The
+    // first mounted view will fit it to the real container.
+    const size = !pane.opened && previousSize ? previousSize : this.currentSize(pane);
     const result = await this.host.attach(sessionId, paneId, size.cols, size.rows);
     if (!this.current(pane, generation)) return 'cancelled';
     if (!result.ok && result.unconfirmed) {
@@ -755,13 +769,20 @@ export class TerminalManager {
       };
       changed = true;
     }
+    for (const id of this.reserved.keys()) {
+      if (!runtime[id]) continue;
+      runtime[id] = { ...runtime[id], status: 'exited', exitCode: -1, sessionId: undefined };
+      changed = true;
+    }
+    this.reserved.clear();
     if (changed) setState({ runtime });
   }
 
   async restart(paneId: string, launch: LaunchSpec, profile?: ProfileDefinition): Promise<void> {
     const pane = this.ensure(paneId, profile);
     const generation = ++pane.generation;
-    const sessionId = pane.sessionId ?? pane.adopting;
+    const sessionId = this.sessionIdOf(paneId);
+    this.reserved.delete(paneId);
     pane.stopListening?.();
     pane.stopListening = undefined;
     pane.sessionId = pane.adopting = undefined;
@@ -783,13 +804,11 @@ export class TerminalManager {
 
   /** Kills the pane's session and disposes its terminal. */
   destroy(paneId: string, killSession = true): void {
-    const pane = this.panes.get(paneId);
-    if (!pane) {
-      return;
-    }
-
-    const sessionId = pane.sessionId ?? pane.adopting;
+    const sessionId = this.sessionIdOf(paneId);
+    this.reserved.delete(paneId);
     if (killSession && sessionId) this.host.kill(sessionId);
+    const pane = this.panes.get(paneId);
+    if (!pane) return;
     if (pane.resizeTimer !== null) window.clearTimeout(pane.resizeTimer);
     if (pane.copyOnSelectTimer !== null) window.clearTimeout(pane.copyOnSelectTimer);
     pane.stopListening?.();
@@ -816,7 +835,7 @@ export class TerminalManager {
 
   sessionIdOf(paneId: string): string | undefined {
     const pane = this.panes.get(paneId);
-    return pane?.sessionId ?? pane?.adopting;
+    return pane?.sessionId ?? pane?.adopting ?? this.reserved.get(paneId);
   }
 
   // ---------------------------------------------------------------------------

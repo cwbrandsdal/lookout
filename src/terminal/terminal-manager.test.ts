@@ -121,6 +121,42 @@ describe('shell launch ownership', () => {
     expect(manager.sessionIdOf('p')).toBeUndefined();
   });
 
+  it('can close or move a reserved shell without constructing a terminal or killing a transferred shell', () => {
+    manager.reserve('p', 'live-p');
+    manager.reserve('q', 'live-q');
+    expect(manager.has('p')).toBe(false);
+    expect(manager.sessionIdOf('q')).toBe('live-q');
+    manager.destroy('p', true);
+    manager.destroy('q', false);
+    expect(manager.sessionIdOf('p')).toBeUndefined();
+    expect(manager.sessionIdOf('q')).toBeUndefined();
+    expect(manager.host.kill).toHaveBeenCalledExactlyOnceWith('live-p');
+  });
+
+  it('restarts a reserved shell exactly once and forgets other reservations after host loss', async () => {
+    manager.reserve('p', 'live-p');
+    manager.reserve('q', 'live-q');
+    await manager.restart('p', launch);
+    expect(manager.host.kill).toHaveBeenCalledExactlyOnceWith('live-p');
+    expect(manager.host.create).toHaveBeenCalledOnce();
+    expect(manager.sessionIdOf('p')).toBe('new');
+    manager.hostRestarted();
+    expect(manager.sessionIdOf('q')).toBeUndefined();
+    expect(getState().runtime.q.status).toBe('exited');
+    manager.destroy('q');
+    expect(manager.host.kill).toHaveBeenCalledOnce();
+  });
+
+  it('preserves the previous dimensions during hidden reattachment', async () => {
+    manager.reserve('p', 'existing');
+    const listed = { ...session('existing'), cols: 88, rows: 25 };
+    vi.spyOn(manager.host, 'attach').mockResolvedValue({ ok: true, session: listed, snapshot: 'same layout' });
+    expect(await manager.adopt('p', 'existing', undefined, listed)).toBe('attached');
+    expect(manager.host.attach).toHaveBeenCalledExactlyOnceWith('existing', 'p', 88, 25);
+    manager.destroy('p');
+    expect(manager.host.kill).toHaveBeenCalledExactlyOnceWith('existing');
+  });
+
   it('only requests a replacement on confirmed attach failure', async () => {
     vi.spyOn(manager.host, 'attach')
       .mockResolvedValueOnce({ ok: false, error: 'gone' })

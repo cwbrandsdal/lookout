@@ -292,6 +292,13 @@ try {
   const sessions = await page.evaluate(() => Object.values(window.__lookoutDebug.state().runtime).map((pane) => pane.sessionId).sort());
   const started = performance.now();
   await page.reload();
+  await page.waitForFunction(() => {
+    const state = window.__lookoutDebug?.state();
+    const active = state?.tabs.find((tab) => tab.id === state.activeTabId);
+    return state?.ready && active && document.querySelector('.xterm')
+      && Object.keys(active.panes).every((id) => state.runtime[id]?.status === 'running');
+  });
+  result.visibleReattachMs = round(performance.now() - started);
   await page.waitForFunction((count) => {
     const debug = window.__lookoutDebug;
     return debug?.state().ready && Object.values(debug.state().runtime).filter((p) => p.status === 'running').length === count;
@@ -299,6 +306,7 @@ try {
   result.reattachMs = round(performance.now() - started);
   assert.deepEqual(await page.evaluate(() => Object.values(window.__lookoutDebug.state().runtime).map((pane) => pane.sessionId).sort()), sessions);
   await page.waitForFunction((ids) => ids.every((id) => window.__lookoutDebug.bufferText(id).includes('PERF-END')), [...written], { polling: 100 });
+  result.historyReattachMs = round(performance.now() - started);
   result.quitMs = await quit();
   const files = await readdir(path.join(userData, 'buffers'));
   assert.equal(files.filter((file) => file.endsWith('.vt')).length, total);
