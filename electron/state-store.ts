@@ -130,13 +130,13 @@ function sanitizeBounds(value: unknown): WindowBounds | undefined {
   return { x, y, width, height };
 }
 
-/** Pane ids must be unique across live tabs (buffers/<paneId>.vt). Duplicates get new ids. */
+/** Pane ids name files on a case-insensitive volume. Duplicates get new ids. */
 function dedupePaneIds(tab: TabSpec, used: Set<string>): TabSpec {
   let map: Map<string, string> | undefined;
   for (const id of Object.keys(tab.panes)) {
-    const next = used.has(id) ? newId() : id;
+    const next = used.has(id.toLowerCase()) ? newId() : id;
     if (next !== id) (map ??= new Map()).set(id, next);
-    used.add(next);
+    used.add(next.toLowerCase());
   }
   if (!map) return tab;
 
@@ -406,6 +406,9 @@ export class StateStore {
     // A no-op layout update after recovery must still recreate the primary.
     // Leave an inaccessible primary alone until there is an actual change.
     if (read.source === 'backup' && (!read.error || read.corruptPath)) store.dirty = true;
+    // Persist repaired layouts before writing buffers under newly assigned ids.
+    if (read.source === 'primary' && isObj(read.value) && Array.isArray(read.value.windows)
+      && !isDeepStrictEqual(read.value.windows, state.windows)) store.dirty = true;
     if (migratedNow) {
       store.dirty = true;
       if (!await store.flush()) {
@@ -454,7 +457,7 @@ export class StateStore {
     const used = new Set<string>();
     for (const other of this.state.windows) {
       if (other.id === targetId) continue;
-      for (const tab of other.tabs) for (const paneId of Object.keys(tab.panes)) used.add(paneId);
+      for (const tab of other.tabs) for (const paneId of Object.keys(tab.panes)) used.add(paneId.toLowerCase());
     }
     const window = sanitizeWindow(spec, used);
     if (!window) return null;
@@ -626,7 +629,9 @@ export class StateStore {
     let existingFiles: string[];
     try {
       existingFiles = await readdir(this.buffersDir);
-    } catch {
+    } catch (error) {
+      if (errorCode(error) !== 'ENOENT') throw error;
+      if (!validEntries.length) return;
       await mkdir(this.buffersDir, { recursive: true });
       existingFiles = [];
     }

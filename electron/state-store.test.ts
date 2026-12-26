@@ -157,6 +157,22 @@ describe('StateStore', () => {
     expect(reopened.getLoadWarnings()).toEqual([]);
   });
 
+  it.each(['dup', 'DUP'])('retains history under the repaired pane id after a collision with %s', async (other) => {
+    const win = windowSpec('w1', [tab('t1', ['dup']), tab('t2', [other])]);
+    await writeFile(join(dir, 'state.json'), JSON.stringify({ version: 2, windows: [win], firstRunComplete: true }));
+    const store = await open();
+    const fixed = store.get().windows[0];
+    const id = fixed.tabs[1].focusedPaneId;
+    expect(id.toLowerCase()).not.toBe('dup');
+    expect(store.setWindow(structuredClone(fixed))).toBe(fixed);
+    expect(await store.flush()).toBe(true);
+    await store.saveBuffers([{ paneId: 'dup', data: 'one' }, { paneId: id, data: 'two' }]);
+    const reopened = await open();
+    expect(reopened.get().windows[0].tabs[1].focusedPaneId).toBe(id);
+    expect(await reopened.readBuffer('dup')).toBe('one');
+    expect(await reopened.readBuffer(id)).toBe('two');
+  });
+
   it('debounces writes', async () => {
     const store = await open();
     for (let index = 0; index < 5; index += 1) store.addRecentDirectory(`D:\\dir${index}`);

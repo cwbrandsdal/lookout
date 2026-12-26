@@ -20,7 +20,6 @@ type Snapshot = { paneId: string; data: string }[] | null;
 
 interface ClosingWindow {
   spec: WindowSpec;
-  captured: Promise<Snapshot>;
   saved: Promise<void>;
 }
 
@@ -55,13 +54,14 @@ export class SessionPersistence {
     }
 
     // A reopened window cannot connect until bootstrap has awaited pendingClose.
-    // If it closes first, update its layout without touching the old host twice.
-    const captured = previous?.captured ?? this.capture(retain ? [spec] : [])
+    // If it closes first, prune after the already queued capture without
+    // touching the old host twice. Discarded windows can still own old files.
+    const captured = previous ? Promise.resolve([]) : this.capture(retain ? [spec] : [])
       .finally(() => this.host.disconnectWindow(spec.id, true));
-    const saved = this.save(captured, retain && !previous).finally(() => {
+    const saved = this.save(captured).finally(() => {
       if (this.closing.get(spec.id)?.saved === saved) this.closing.delete(spec.id);
     });
-    this.closing.set(spec.id, { spec, captured, saved });
+    this.closing.set(spec.id, { spec, saved });
     return saved;
   }
 
@@ -83,17 +83,17 @@ export class SessionPersistence {
     await Promise.all([saved, this.host.killAll()]);
   }
 
-  private save(captured: Promise<Snapshot>, writeBuffers = true): Promise<void> {
+  private save(captured: Promise<Snapshot>): Promise<void> {
     // Flush immediately, in parallel with host serialization. Queue buffer
     // commits in request order even if a later snapshot completes first.
-    const keep = writeBuffers && this.settings().window.restoreBuffers ? paneIds(this.state.get().windows) : [];
+    const keep = this.settings().window.restoreBuffers ? paneIds(this.state.get().windows) : [];
     this.saving = Promise.all([this.saving, this.state.flush(), captured])
       .then(async ([, committed, entries]) => {
         if (!committed) {
           console.warn('[lookout] layout save failed, retaining previous terminal buffers');
           return;
         }
-        if (writeBuffers && entries) await this.state.saveBuffers(entries, keep);
+        if (entries) await this.state.saveBuffers(entries, keep);
       })
       .catch((error: unknown) => console.warn('[lookout] session save failed', error));
     return this.saving;

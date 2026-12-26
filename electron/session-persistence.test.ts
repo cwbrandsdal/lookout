@@ -141,12 +141,24 @@ describe('session persistence', () => {
 
   it('closes an ordinary secondary window without snapshotting and honors disabled restore', async () => {
     state.setWindow(b);
+    await state.saveBuffers([first, second]);
     await sessions.close(a, false);
     expect(state.get().windows.map((spec) => spec.id)).toEqual(['b']);
     expect(state.get().closedTabs[0].id).toBe('a');
+    expect(await state.readBuffer('p1')).toBeNull();
+    expect(await state.readBuffer('p2')).toBe('second');
     settings.window.restoreBuffers = false;
     await sessions.shutdown([b]);
+    expect(await state.readBuffer('p2')).toBeNull();
     expect(host.serialize).not.toHaveBeenCalled();
+  });
+
+  it.each(['empty', 'disabled'])('prunes history after an %s last window leaves the app in the tray', async (mode) => {
+    await state.saveBuffers([first]);
+    if (mode === 'disabled') settings.window.restoreSession = false;
+    await sessions.close(mode === 'empty' ? { ...a, tabs: [], activeTabId: null } : a, true);
+    expect(host.serialize).not.toHaveBeenCalled();
+    expect(await state.readBuffer('p1')).toBeNull();
   });
 
   it('only accepts a pane from its own window when both owners are requested', async () => {
