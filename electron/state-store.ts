@@ -403,6 +403,9 @@ export class StateStore {
     }
 
     const store = new StateStore(userDataDir, state, migration, warnings, options);
+    // A no-op layout update after recovery must still recreate the primary.
+    // Leave an inaccessible primary alone until there is an actual change.
+    if (read.source === 'backup' && (!read.error || read.corruptPath)) store.dirty = true;
     if (migratedNow) {
       store.dirty = true;
       if (!await store.flush()) {

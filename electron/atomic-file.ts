@@ -117,17 +117,10 @@ export async function writeFileAtomic(path: string, data: string | Uint8Array, o
   const backup = options.backup ?? true;
   const isGood = backup ? (options.isGood ?? defaultIsGood(path)) : undefined;
   await enqueueForPath(pathKey(path), async () => {
-    const tmpPromise = writeTempFile(path, data);
-    const bakPromise = isGood ? prepareBackup(path, isGood) : Promise.resolve(null);
-    const [tmpResult, bakResult] = await Promise.allSettled([tmpPromise, bakPromise]);
-    const bakTmp = bakResult.status === 'fulfilled' ? bakResult.value : null;
-
-    if (tmpResult.status === 'rejected') {
-      if (bakTmp) await unlink(bakTmp).catch(() => undefined);
-      throw tmpResult.reason;
-    }
-
-    const tmp = tmpResult.value;
+    const tmp = await writeTempFile(path, data);
+    // An editor can replace settings.json while the temp file is syncing.
+    // Back up the version on disk after that potentially long wait.
+    const bakTmp = isGood ? await prepareBackup(path, isGood) : null;
     if (bakTmp) {
       await withRetry(() => rename(bakTmp, `${path}.bak`)).catch(() => unlink(bakTmp).catch(() => undefined));
     }

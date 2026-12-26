@@ -1,7 +1,7 @@
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { readJsonWithBackup, writeFileAtomic } from './atomic-file';
 import { parseJsonc } from './profiles/jsonc';
@@ -31,6 +31,28 @@ describe('writeFileAtomic', () => {
     expect(await readFile(path, 'utf8')).toBe('{"v":2}');
     expect(await readFile(`${path}.bak`, 'utf8')).toBe('{"v":1}');
     expect((await readdir(dir)).sort()).toEqual(['state.json', 'state.json.bak']);
+  });
+
+  it('backs up an editor replacement completed while the new temp file syncs', async () => {
+    const path = join(dir, 'settings.json');
+    const edit = join(dir, 'editor.tmp');
+    await writeFile(path, '{"v":1}');
+    await writeFile(edit, '{"v":2}');
+    const handle = await open(path, 'r');
+    const prototype = Object.getPrototypeOf(handle) as FileHandle;
+    await handle.close();
+    const sync = prototype.sync;
+    const hook = vi.spyOn(prototype, 'sync').mockImplementationOnce(async function (this: FileHandle) {
+      await sync.call(this);
+      await rename(edit, path);
+    });
+    try {
+      await writeFileAtomic(path, '{"v":3}');
+    } finally {
+      hook.mockRestore();
+    }
+    expect(await readFile(path, 'utf8')).toBe('{"v":3}');
+    expect(await readFile(path + '.bak', 'utf8')).toBe('{"v":2}');
   });
 
   it('never replaces a good backup with a corrupt current file', async () => {

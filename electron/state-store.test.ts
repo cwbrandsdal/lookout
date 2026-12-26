@@ -141,6 +141,22 @@ describe('StateStore', () => {
     expect(reopened.get().recentDirectories).toEqual(['D:\\Work']);
   });
 
+  it.each(['missing', 'corrupt'])('repairs a %s primary on flush even if the layout is unchanged', async (condition) => {
+    const win = windowSpec('w1', [tab('t1', ['p1'])]);
+    const saved = JSON.stringify({ version: 2, windows: [win], firstRunComplete: true, workspaces: [], recentDirectories: [], closedTabs: [] });
+    await writeFile(join(dir, 'state.json.bak'), saved);
+    if (condition === 'corrupt') await writeFile(join(dir, 'state.json'), '{"windows":');
+    const store = await open();
+    expect(store.getLoadWarnings().some((warning) => warning.includes('state.json.bak'))).toBe(true);
+    const recovered = store.get().windows[0];
+    expect(store.setWindow(structuredClone(recovered))).toBe(recovered);
+    expect(await store.flush()).toBe(true);
+    expect((await readState()).windows).toEqual([recovered]);
+    expect(await readFile(join(dir, 'state.json.bak'), 'utf8')).toBe(saved);
+    const reopened = await open();
+    expect(reopened.getLoadWarnings()).toEqual([]);
+  });
+
   it('debounces writes', async () => {
     const store = await open();
     for (let index = 0; index < 5; index += 1) store.addRecentDirectory(`D:\\dir${index}`);
