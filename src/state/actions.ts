@@ -219,7 +219,12 @@ function startPane(spec: PaneSpec, restored = false): Promise<void> {
   if (!getState().runtime[spec.id]) initRuntime(spec.id, 'shell', { cwd: spec.cwd });
   const { launch, profile } = launchSpecFor(spec);
   const restoreBuffer = restored && getState().settings.window.restoreBuffers && getState().restoredPaneIds.has(spec.id);
-  return terminals.start(spec.id, launch, profile, restoreBuffer ? window.lookout.getRestoredBuffer(spec.id) : undefined);
+  return terminals.start(
+    spec.id,
+    restored ? { ...launch, restored: true } : launch,
+    profile,
+    restoreBuffer ? window.lookout.getRestoredBuffer(spec.id) : undefined,
+  );
 }
 
 // Limit concurrent background buffer reads, xterm construction and ConPTY

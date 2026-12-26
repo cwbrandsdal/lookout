@@ -48,7 +48,7 @@ export interface PtyHostDeps {
   buildLaunch?: (input: ShellLaunchInput) => ShellLaunch;
   startHandoff?: StartHandoff;
   /** Fresh system/user environment. Defaults to a copy of `process.env`. */
-  readEnvironment?: () => Promise<Record<string, string>>;
+  readEnvironment?: (restored?: boolean) => Promise<Record<string, string>>;
   killTree?: (pid: number) => Promise<void>;
   /** Defaults to posting `log` messages to main. */
   log?: (level: LogLevel, message: string) => void;
@@ -156,6 +156,7 @@ function parseLaunch(value: unknown): LaunchSpec {
     shellIntegration: value.shellIntegration === true,
     ...(value.inheritCursor === true ? { inheritCursor: true } : {}),
     ...(typeof value.restoredBuffer === 'string' && value.restoredBuffer ? { restoredBuffer: value.restoredBuffer } : {}),
+    ...(value.restored === true ? { restored: true } : {}),
   };
 }
 
@@ -187,7 +188,7 @@ export class PtyHost {
   private runningHandoffPipe: string | null = null;
   private readonly deps: PtyHostDeps;
   private readonly killTree: (pid: number) => Promise<void>;
-  private readonly readEnvironment: () => Promise<Record<string, string>>;
+  private readonly readEnvironment: (restored?: boolean) => Promise<Record<string, string>>;
 
   constructor(deps: PtyHostDeps) {
     this.deps = deps;
@@ -510,7 +511,7 @@ export class PtyHost {
       }
       const sessionId = randomUUID();
 
-      const fresh = await this.readEnvironment().catch((error: unknown) => {
+      const fresh = await this.readEnvironment(launch.restored).catch((error: unknown) => {
         this.log('warn', `Using the process environment: ${describeError(error)}`);
         return processEnvironment();
       });

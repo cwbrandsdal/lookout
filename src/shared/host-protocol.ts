@@ -37,6 +37,8 @@ export interface LaunchSpec {
   inheritCursor?: boolean;
   /** Restored scrollback the renderer already shows; written to the host's mirror so later snapshots include it. */
   restoredBuffer?: string;
+  /** Part of paced session restoration; allows reusing a recent fallback registry read without caching interactive launches. */
+  restored?: boolean;
 }
 
 export interface SessionInfo {

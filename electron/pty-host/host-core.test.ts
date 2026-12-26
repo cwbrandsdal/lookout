@@ -32,7 +32,12 @@ afterEach(async () => {
   await Promise.all(hosts.splice(0).map((host) => host.dispose()));
 });
 
-function harness(options: { failBundledConpty?: boolean; startHandoff?: StartHandoff; killTree?: (pid: number) => Promise<void> } = {}): Harness {
+function harness(options: {
+  failBundledConpty?: boolean;
+  startHandoff?: StartHandoff;
+  killTree?: (pid: number) => Promise<void>;
+  readEnvironment?: (restored?: boolean) => Promise<Record<string, string>>;
+} = {}): Harness {
   const main: HostToMain[] = [];
   const ptys: FakePty[] = [];
   const spawns: Harness['spawns'] = [];
@@ -53,7 +58,7 @@ function harness(options: { failBundledConpty?: boolean; startHandoff?: StartHan
       launches.push(input);
       return { file: 'C:\\Windows\\System32\\cmd.exe', args: ['/d'], env: input.env, shellKind: 'cmd', integrated: false };
     },
-    readEnvironment: async () => ({ Path: 'C:\\Windows', USERPROFILE: os.homedir(), LOOKOUT_PANE_ID: 'stale-parent-pane' }),
+    readEnvironment: options.readEnvironment ?? (async () => ({ Path: 'C:\\Windows', USERPROFILE: os.homedir(), LOOKOUT_PANE_ID: 'stale-parent-pane' })),
     killTree: async (pid) => {
       killedTrees.push(pid);
       await options.killTree?.(pid);
@@ -132,6 +137,18 @@ describe('PtyHost create', () => {
     port.send({ type: 'create', requestId: 'bad', paneId: 'p', cols: 80, rows: 24, launch: { commandline: '' } });
     const reply = await until(() => port.ofType('create-result')[0]);
     expect(reply).toMatchObject({ ok: false, error: expect.stringMatching(/command line/i) });
+  });
+
+  it('forwards launch.restored to readEnvironment only when explicitly true', async () => {
+    const readEnvironment = vi.fn(async () => ({ USERPROFILE: os.homedir() }));
+    const h = harness({ readEnvironment });
+    const port = h.connect('w1');
+    for (const restored of [true, undefined, false, 'yes']) {
+      await h.create(port, {
+        launch: { profileId: 'cmd', commandline: 'cmd.exe /d', shellIntegration: false, restored },
+      });
+    }
+    expect(readEnvironment.mock.calls).toEqual([[true], [undefined], [undefined], [undefined]]);
   });
 });
 

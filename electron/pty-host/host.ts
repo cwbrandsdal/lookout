@@ -58,7 +58,7 @@ function adaptPort(port: MessagePortMain): WindowPort {
   };
 }
 
-const readRegistry = loadEnvironmentReader(path.resolve(__dirname, '..'));
+const readRegistry = loadEnvironmentReader(path.resolve(__dirname, '..'), log);
 const environment = new FreshEnvironment({ log, readRegistry });
 // Only the slower command-line fallback needs an early read.
 if (!readRegistry) environment.prime();
@@ -68,7 +68,7 @@ const host = new PtyHost({
   spawn: withConoutRelay(nodePty.spawn, path.join(__dirname, 'conout-worker.cjs'), log),
   buildLaunch: buildShellLaunch,
   startHandoff: startHandoffServer,
-  readEnvironment: () => environment.get(),
+  readEnvironment: (restored) => environment.get({ reuseFallback: restored }),
   killTree: killProcessTree,
   log,
 });

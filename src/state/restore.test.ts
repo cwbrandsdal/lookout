@@ -2,12 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionInfo } from '../shared/host-protocol';
 import { terminals } from '../terminal/terminal-manager';
-import { hydrateWindow, moveTabToNewWindow } from './actions';
+import { hydrateWindow, moveTabToNewWindow, newTab, restartPane } from './actions';
 import { getState, setState, useApp, type TabRuntime } from './store';
 
 vi.mock('../terminal/terminal-manager', () => ({
+  initRuntime: vi.fn(),
   terminals: {
-    start: vi.fn(), adopt: vi.fn(), hasStarted: vi.fn(),
+    start: vi.fn(), restart: vi.fn(), adopt: vi.fn(), hasStarted: vi.fn(),
     pendingCreate: vi.fn(), sessionIdOf: vi.fn(), destroy: vi.fn(), reserve: vi.fn(),
   },
 }));
@@ -177,5 +178,29 @@ describe('window restore', () => {
     await vi.runAllTimersAsync();
     expect(vi.mocked(terminals.adopt).mock.calls.map(([id]) => id)).toEqual(['p2', 'p1', 'a']);
     expect(started()).toEqual(['p2']);
+  });
+
+  it('tags restored launches with restored: true while leaving interactive new tabs untagged', async () => {
+    const tabs = [tab('bg'), tab('active')];
+    setState({ tabs, activeTabId: 'active' });
+    await hydrateWindow(tabs, new Map());
+    await vi.runAllTimersAsync();
+
+    const restoreCalls = vi.mocked(terminals.start).mock.calls;
+    expect(restoreCalls.map(([id, launch]) => [id, launch.restored])).toEqual([
+      ['active', true],
+      ['bg', true],
+    ]);
+
+    vi.mocked(terminals.start).mockClear();
+    newTab();
+    const interactiveCalls = vi.mocked(terminals.start).mock.calls;
+    expect(interactiveCalls).toHaveLength(1);
+    expect(interactiveCalls[0][1].restored).toBeUndefined();
+
+    restartPane('active');
+    const restartCalls = vi.mocked(terminals.restart).mock.calls;
+    expect(restartCalls).toHaveLength(1);
+    expect(restartCalls[0][1].restored).toBeUndefined();
   });
 });

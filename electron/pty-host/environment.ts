@@ -35,6 +35,7 @@ const LOGON_VARIABLES = new Set([
 ]);
 
 const PREFETCH_TTL_MS = 2_000;
+const FALLBACK_RESTORE_TTL_MS = 10_000;
 const DEFAULT_READ_TIMEOUT_MS = 1_500;
 const REG_TIMEOUT_MS = 5_000;
 
@@ -47,18 +48,29 @@ export interface RegistryValue {
 type RegistryReader = () => Promise<{ system: RegistryValue[]; user: RegistryValue[] }>;
 
 /** Optional for development builds. Never search PATH or the current shell directory for native code. */
-export function loadEnvironmentReader(appRoot: string): RegistryReader | undefined {
+export function loadEnvironmentReader(
+  appRoot: string,
+  log?: EnvironmentLog,
+  resourcesPath: string | undefined = process.resourcesPath,
+): RegistryReader | undefined {
   if (process.platform !== 'win32') return undefined;
-  const directory = path.basename(appRoot) === 'app.asar'
-    ? path.join(process.resourcesPath, 'native')
+  const packaged = path.basename(appRoot).toLowerCase() === 'app.asar';
+  if (packaged && !resourcesPath) {
+    log?.('warn', 'Native environment reader could not be located, using reg.exe fallback');
+    return undefined;
+  }
+  const directory = packaged
+    ? path.join(resourcesPath!, 'native')
     : path.join(appRoot, 'native', 'environment', 'build', 'Release');
   const file = path.join(directory, 'lookout_environment.node');
   try {
     const addon = createRequire(file)(file) as { readEnvironment?: RegistryReader };
-    return typeof addon.readEnvironment === 'function' ? addon.readEnvironment : undefined;
+    if (typeof addon.readEnvironment === 'function') return addon.readEnvironment;
   } catch {
-    return undefined;
+    // Loader errors may include local paths and underlying OS messages.
   }
+  if (packaged) log?.('warn', 'Native environment reader unavailable, using reg.exe fallback');
+  return undefined;
 }
 
 // `    Name    REG_TYPE    value` (the value part is absent for empty strings).
@@ -246,6 +258,8 @@ export interface FreshEnvironmentOptions {
   readRegistry?: RegistryReader;
   /** Optional cache age. By default only concurrent requests share a read. */
   ttlMs?: number;
+  /** Optional cache age for slow reg.exe fallback reads during opt-in session restore bursts. */
+  fallbackRestoreTtlMs?: number;
   /** How long a spawn may wait for a registry read before it falls back to the last good environment. */
   readTimeoutMs?: number;
   /** Returns `reg.exe query` output for a key (injectable for tests). */
@@ -254,6 +268,16 @@ export interface FreshEnvironmentOptions {
   baseEnvironment?: () => Record<string, string | undefined>;
   log?: EnvironmentLog;
   now?: () => number;
+}
+
+export interface FreshEnvironmentGetOptions {
+  /**
+   * Session restoration launches many staggered panes in sequence. When the
+   * fast native reader is unavailable or fails, allow reusing a recent
+   * `reg.exe` fallback snapshot across that restore burst. Interactive spawns
+   * must omit this so they always observe immediate PATH updates on the first try.
+   */
+  reuseFallback?: boolean;
 }
 
 /**
@@ -265,21 +289,24 @@ export interface FreshEnvironmentOptions {
  * slow read is still running do not wait on it again.
  */
 export class FreshEnvironment {
-  private cache: { env: Environment; at: number; unclaimed: boolean } | null = null;
+  private cache: { env: Environment; at: number; unclaimed: boolean; fallback: boolean } | null = null;
   private readonly readRegistry?: RegistryReader;
   private inflight: Promise<Environment | null> | null = null;
   /** `inflight` raced against `readTimeoutMs`, shared by every spawn waiting on that read. */
   private bounded: Promise<Environment | null> | null = null;
   private readonly ttlMs: number;
+  private readonly fallbackRestoreTtlMs: number;
   private readonly readTimeoutMs: number;
   private readonly query: (key: string) => Promise<string>;
   private readonly baseEnvironment: () => Record<string, string | undefined>;
   private readonly log: EnvironmentLog;
   private readonly now: () => number;
+  private loggedNativeFallback = false;
 
   constructor(options: FreshEnvironmentOptions = {}) {
     this.readRegistry = options.readRegistry;
     this.ttlMs = options.ttlMs ?? 0;
+    this.fallbackRestoreTtlMs = options.fallbackRestoreTtlMs ?? FALLBACK_RESTORE_TTL_MS;
     this.readTimeoutMs = options.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
     this.query = options.query ?? ((key) => queryRegistryKey(key));
     this.baseEnvironment = options.baseEnvironment ?? processEnvironment;
@@ -292,13 +319,19 @@ export class FreshEnvironment {
     void this.refresh();
   }
 
-  async get(): Promise<Environment> {
+  async get(options?: FreshEnvironmentGetOptions): Promise<Environment> {
     // Use a completed prefetch (or a late read after timeout) once. A new
     // sequential launch, even within the same millisecond, reads current PATH.
+    // Paced session restore may opt in to reusing a recent slow reg.exe
+    // fallback read; native reads and interactive launches stay fresh.
     const cache = this.cache;
     if (cache) {
-      const ageLimit = this.ttlMs || (cache.unclaimed ? PREFETCH_TTL_MS : 0);
-      if (ageLimit > 0 && this.now() - cache.at <= ageLimit) {
+      const ageLimit = Math.max(
+        this.ttlMs || (cache.unclaimed ? PREFETCH_TTL_MS : 0),
+        options?.reuseFallback && cache.fallback ? this.fallbackRestoreTtlMs : 0,
+      );
+      const age = this.now() - cache.at;
+      if (ageLimit > 0 && age >= 0 && age <= ageLimit) {
         cache.unclaimed = false;
         return { ...cache.env };
       }
@@ -336,8 +369,8 @@ export class FreshEnvironment {
   private refresh(): Promise<Environment | null> {
     if (!this.inflight) {
       this.inflight = this.read()
-        .then((env) => {
-          this.cache = { env, at: this.now(), unclaimed: true };
+        .then(({ env, fallback }) => {
+          this.cache = { env, at: this.now(), unclaimed: true, fallback };
           return env;
         }, (error: unknown) => {
           this.log('warn', `Could not read the system environment: ${error instanceof Error ? error.message : String(error)}`);
@@ -350,13 +383,20 @@ export class FreshEnvironment {
     return this.inflight;
   }
 
-  private async read(): Promise<Environment> {
+  private async read(): Promise<{ env: Environment; fallback: boolean }> {
     if (this.readRegistry) {
       try {
         const { system, user } = await this.readRegistry();
-        if (system.length) return mergeEnvironment(this.baseEnvironment(), system, user);
+        if (system.length) {
+          this.loggedNativeFallback = false;
+          return { env: mergeEnvironment(this.baseEnvironment(), system, user), fallback: false };
+        }
       } catch {
-        // Fall through to the existing UTF-8 reg.exe path without logging values.
+        // Never include registry data or exception messages in the log.
+      }
+      if (!this.loggedNativeFallback) {
+        this.loggedNativeFallback = true;
+        this.log('warn', 'Native environment read failed, using reg.exe fallback');
       }
     }
     const [systemOutput, userOutput] = await Promise.all([
@@ -371,6 +411,6 @@ export class FreshEnvironment {
     if (!system.length) {
       throw new Error('The system environment key returned no values');
     }
-    return mergeEnvironment(this.baseEnvironment(), system, parseRegQuery(userOutput));
+    return { env: mergeEnvironment(this.baseEnvironment(), system, parseRegQuery(userOutput)), fallback: true };
   }
 }
