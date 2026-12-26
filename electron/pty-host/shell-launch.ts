@@ -6,52 +6,70 @@ import {
   detectShellKind,
   expandEnvVars,
   getEnv,
-  joinCommandLine,
   splitCommandLine,
 } from '../../src/shared/commandline';
 import type { ShellLaunch, ShellLaunchInput } from '../../src/shared/pty';
 
 function isFile(file: string): boolean {
   try {
-    return statSync(file).isFile();
+    return statSync(file, { throwIfNoEntry: false })?.isFile() ?? false;
   } catch {
     // Store AppExecLink aliases cannot be followed by Node's stat, but Windows
     // CreateProcess can execute them. This includes the Store pwsh.exe alias.
     try {
-      return lstatSync(file).isSymbolicLink();
+      return lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
     } catch {
       return false;
     }
   }
 }
 
-/** Resolve against the launch environment, without starting where.exe on every spawn. */
+function missingDirectory(directory: string): boolean {
+  try {
+    return !statSync(directory, { throwIfNoEntry: false })?.isDirectory();
+  } catch {
+    // The directory itself can be inaccessible even if a file is executable.
+    return false;
+  }
+}
+
+/** Preserve search order and recheck the filesystem on every new launch. */
 function resolveExecutable(file: string, input: ShellLaunchInput): string {
-  const extensions = path.extname(file) ? [''] : ['', ...(getEnv(input.env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').split(';')];
-  const directories = /[\\/]/.test(file) || path.isAbsolute(file)
-    ? ['']
-    : [input.cwd, ...(getEnv(input.env, 'PATH') ?? '').split(path.delimiter)];
+  const extensions = path.extname(file) ? [''] : [...new Set(['', ...(getEnv(input.env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').split(';')])];
+  const explicit = /[\\/]/.test(file) || path.isAbsolute(file);
+  const directories = explicit ? [''] : ['', ...(getEnv(input.env, 'PATH') ?? '').split(path.delimiter)];
+  const seen = new Set<string>();
   for (const directory of directories) {
     const candidate = path.resolve(input.cwd, directory.replace(/^"|"$/g, ''), file);
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    // Skip all PATHEXT probes for missing directories on long Windows PATHs.
+    if (!explicit && extensions.length > 1 && missingDirectory(path.dirname(candidate))) continue;
     for (const extension of extensions) {
-      if (isFile(candidate + extension)) {
-        return candidate + extension;
-      }
+      const target = candidate + extension;
+      if (isFile(target)) return target;
     }
   }
   return file;
 }
 
-function setEnv(env: Record<string, string>, name: string, value?: string): void {
-  // node-pty receives an ordinary object; eliminate Windows case-insensitive duplicates.
+const MANAGED_KEYS = new Set([
+  'term', 'colorterm', 'term_program', 'lookout_nonce', 'lookout_shell_integration',
+  'lookout_shell_login', 'lookout_startup_command',
+]);
+
+function prepareEnvironment(input: ShellLaunchInput, replacePrompt: boolean): Record<string, string> {
+  const env = { ...input.env };
+  // Remove Windows case variants in a single pass before adding our overrides.
   for (const key of Object.keys(env)) {
-    if (key.toLowerCase() === name.toLowerCase()) {
-      delete env[key];
-    }
+    const lower = key.toLowerCase();
+    if (MANAGED_KEYS.has(lower) || (replacePrompt && lower === 'prompt')) delete env[key];
   }
-  if (value !== undefined) {
-    env[name] = value;
-  }
+  env.TERM = 'xterm-256color';
+  env.COLORTERM = 'truecolor';
+  env.TERM_PROGRAM = 'Lookout';
+  env.LOOKOUT_NONCE = randomBytes(16).toString('hex');
+  return env;
 }
 
 function hasPowerShellCommand(args: string[]): boolean {
@@ -73,20 +91,14 @@ function bashPath(file: string): string {
 
 /** Build raw argv: node-pty's Windows argsToCommandLine performs the CRT quoting itself. */
 export function buildShellLaunch(input: ShellLaunchInput): ShellLaunch {
-  const [executable, ...args] = splitCommandLine(expandEnvVars(input.commandline.trim(), input.env));
+  const command = input.commandline.trim();
+  const [executable, ...args] = splitCommandLine(command.includes('%') || command.startsWith('~') ? expandEnvVars(command, input.env) : command);
   if (!executable) {
     throw new Error('A shell executable is required');
   }
   const file = resolveExecutable(executable, input);
   const shellKind = detectShellKind(file);
-  const env = { ...input.env };
-  setEnv(env, 'TERM', 'xterm-256color');
-  setEnv(env, 'COLORTERM', 'truecolor');
-  setEnv(env, 'TERM_PROGRAM', 'Lookout');
-  setEnv(env, 'LOOKOUT_NONCE', randomBytes(16).toString('hex'));
-  setEnv(env, 'LOOKOUT_SHELL_INTEGRATION');
-  setEnv(env, 'LOOKOUT_SHELL_LOGIN');
-  setEnv(env, 'LOOKOUT_STARTUP_COMMAND');
+  const env = prepareEnvironment(input, shellKind === 'cmd' && input.shellIntegration);
   let integrated = false;
 
   if (shellKind === 'pwsh' || shellKind === 'powershell') {
@@ -99,7 +111,7 @@ export function buildShellLaunch(input: ShellLaunchInput): ShellLaunch {
         args.push('-NoExit', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64'));
         integrated = true;
         if (input.startupCommand) {
-          setEnv(env, 'LOOKOUT_STARTUP_COMMAND', input.startupCommand);
+          env.LOOKOUT_STARTUP_COMMAND = input.startupCommand;
         }
       } else if (input.startupCommand) {
         args.push('-NoExit', '-EncodedCommand', Buffer.from(input.startupCommand, 'utf16le').toString('base64'));
@@ -109,15 +121,15 @@ export function buildShellLaunch(input: ShellLaunchInput): ShellLaunch {
     // or changing its source changes user semantics, so a startup command is dropped.
   } else if (shellKind === 'cmd') {
     if (input.shellIntegration) {
-      const prompt = getEnv(env, 'PROMPT') ?? '$P$G';
+      const prompt = getEnv(input.env, 'PROMPT') ?? '$P$G';
       // CMD PROMPT supports $e (ESC), but not BEL: consistently use ST ($e\).
-      setEnv(env, 'PROMPT', `$e]633;D$e\\$e]633;A$e\\$e]633;P;Cwd=$P$e\\${prompt}$e]633;B$e\\`);
+      env.PROMPT = `$e]633;D$e\\$e]633;A$e\\$e]633;P;Cwd=$P$e\\${prompt}$e]633;B$e\\`;
       integrated = true;
     }
     if (input.startupCommand && !args.some((arg) => /^\/[ck]/i.test(arg))) {
       // Expand through CMD itself so node-pty cannot backslash-escape embedded CMD
       // quotes. CALL also expands %variables% inside the startup source.
-      setEnv(env, 'LOOKOUT_STARTUP_COMMAND', input.startupCommand);
+      env.LOOKOUT_STARTUP_COMMAND = input.startupCommand;
       args.push('/k', 'call', '%LOOKOUT_STARTUP_COMMAND%');
     }
   } else if (shellKind === 'bash' && /^bash(?:\.exe)?$/i.test(path.win32.basename(file))) {
@@ -128,7 +140,7 @@ export function buildShellLaunch(input: ShellLaunchInput): ShellLaunch {
       const bashArgs: string[] = [];
       for (const arg of args) {
         if (arg === '--login' || /^-[il]+$/.test(arg) && arg.includes('l')) {
-          setEnv(env, 'LOOKOUT_SHELL_LOGIN', '1');
+          env.LOOKOUT_SHELL_LOGIN = '1';
           if (arg !== '--login' && arg.includes('i')) {
             bashArgs.push('-i');
           }
@@ -140,19 +152,17 @@ export function buildShellLaunch(input: ShellLaunchInput): ShellLaunch {
       args.splice(0, args.length, '--init-file', bashPath(path.join(input.shellIntegrationDir, 'lookout.bash')), ...bashArgs);
       integrated = true;
       if (input.startupCommand) {
-        setEnv(env, 'LOOKOUT_STARTUP_COMMAND', input.startupCommand);
+        env.LOOKOUT_STARTUP_COMMAND = input.startupCommand;
       }
     }
   }
   // WSL, SSH and unknown interpreters have incompatible remote/argument semantics;
   // do not append startup source or forward the integration startup variable to them.
-  // joinCommandLine is for display/round trips only, never pre-quote the returned argv.
-  // Validate the composed Windows command line without pre-quoting the returned argv.
-  if (joinCommandLine([file, ...args]).includes('\0')) {
+  if (file.includes('\0') || args.some((arg) => arg.includes('\0'))) {
     throw new Error('Shell command line contains a NUL character');
   }
   if (integrated) {
-    setEnv(env, 'LOOKOUT_SHELL_INTEGRATION', '1');
+    env.LOOKOUT_SHELL_INTEGRATION = '1';
   }
   return { file, args, env, shellKind, integrated };
 }

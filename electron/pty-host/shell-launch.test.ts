@@ -150,4 +150,153 @@ describe('buildShellLaunch', () => {
     expect(result.integrated).toBe(false);
     expect(result.env.PROMPT).toBeUndefined();
   });
+
+  it('reflects fresh PATH, PATHEXT, PROMPT and newly installed binaries on the same tick', () => {
+    const firstDir = path.resolve('first-bin');
+    const secondDir = path.resolve('second-bin');
+    const firstExe = path.join(firstDir, 'pwsh.EXE');
+    const secondExe = path.join(secondDir, 'pwsh.EXE');
+    const existingFiles = new Set<string>([secondExe]);
+    const existingDirs = new Set<string>([input.cwd, firstDir, secondDir]);
+
+    vi.mocked(statSync).mockImplementation((candidate) => {
+      const target = String(candidate);
+      if (existingFiles.has(target)) {
+        return { isFile: () => true, isDirectory: () => false } as ReturnType<typeof statSync>;
+      }
+      if (existingDirs.has(target)) {
+        return { isFile: () => false, isDirectory: () => true } as ReturnType<typeof statSync>;
+      }
+      return undefined as unknown as ReturnType<typeof statSync>;
+    });
+
+    // Launch 1 finds pwsh.EXE in secondDir.
+    const pathValue = `${firstDir}${path.delimiter}${secondDir}`;
+    expect(launch({ commandline: 'pwsh', env: { PATH: pathValue, PATHEXT: '.COM;.EXE' } }).file).toBe(secondExe);
+
+    // Same tick: an installer places pwsh.EXE in firstDir (same PATH!). Must resolve immediately without stale caching.
+    existingFiles.add(firstExe);
+    expect(launch({ commandline: 'pwsh', env: { PATH: pathValue, PATHEXT: '.COM;.EXE' } }).file).toBe(firstExe);
+
+    // Same tick: a fresh env changes PATH order, PATHEXT and PROMPT.
+    const thirdDir = path.resolve('third-bin');
+    const thirdCmd = path.join(thirdDir, 'pwsh.CMD');
+    existingDirs.add(thirdDir);
+    existingFiles.add(thirdCmd);
+    expect(launch({ commandline: 'pwsh', env: { PATH: `${thirdDir}${path.delimiter}${firstDir}`, PATHEXT: '.CMD;.EXE' } }).file).toBe(thirdCmd);
+
+    const cmd1 = launch({ commandline: 'cmd.exe', env: { Prompt: '$P$G' } });
+    const cmd2 = launch({ commandline: 'cmd.exe', env: { Prompt: '$T $P$G' } });
+    expect(cmd1.env.PROMPT).toContain('$P$G');
+    expect(cmd2.env.PROMPT).toContain('$T $P$G');
+    expect(cmd2.env.Prompt).toBeUndefined();
+  });
+
+  it('avoids lstatSync fallback on ENOENT, skips missing PATH directories, and deduplicates PATH/PATHEXT', () => {
+    const missingDir = path.resolve('missing-bin');
+    const existingDir = path.resolve('real-bin');
+    const targetExe = path.join(existingDir, 'pwsh.EXE');
+
+    vi.mocked(statSync).mockImplementation((candidate) => {
+      const target = String(candidate);
+      if (target === targetExe) {
+        return { isFile: () => true, isDirectory: () => false } as ReturnType<typeof statSync>;
+      }
+      if (target === input.cwd || target === existingDir) {
+        return { isFile: () => false, isDirectory: () => true } as ReturnType<typeof statSync>;
+      }
+      return undefined as unknown as ReturnType<typeof statSync>;
+    });
+
+    const dupPath = [
+      '',
+      input.cwd,
+      `"${missingDir}"`,
+      missingDir,
+      existingDir,
+      existingDir,
+    ].join(path.delimiter);
+    const result = launch({
+      commandline: 'pwsh',
+      env: { PATH: dupPath, PATHEXT: '.COM;.COM;.EXE;;.BAT;.BAT' },
+    });
+
+    expect(result.file).toBe(targetExe);
+    // Missing files return undefined from statSync({ throwIfNoEntry: false }) without calling lstatSync.
+    expect(vi.mocked(lstatSync)).not.toHaveBeenCalled();
+
+    const probed = vi.mocked(statSync).mock.calls.map(([candidate]) => String(candidate));
+    // Missing directory is checked once and none of its extension candidates are probed.
+    expect(probed.filter((candidate) => candidate.toLowerCase() === missingDir.toLowerCase())).toHaveLength(1);
+    expect(probed.some((candidate) => candidate.toLowerCase().startsWith(`${missingDir.toLowerCase()}${path.sep}`))).toBe(false);
+    // cwd and duplicated extensions are never probed twice.
+    expect(probed.filter((candidate) => candidate === path.join(input.cwd, 'pwsh.EXE'))).toHaveLength(1);
+  });
+
+  it('resolves Store AppExecLink when statSync throws EACCES with throwIfNoEntry: false', () => {
+    const winApps = path.resolve('WindowsApps');
+    const alias = path.join(winApps, 'pwsh.EXE');
+    vi.mocked(statSync).mockImplementation((candidate) => {
+      const target = String(candidate);
+      if (target === alias) {
+        throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      }
+      if (target === input.cwd || target === winApps) {
+        return { isFile: () => false, isDirectory: () => true } as ReturnType<typeof statSync>;
+      }
+      return undefined as unknown as ReturnType<typeof statSync>;
+    });
+    vi.mocked(lstatSync).mockImplementation((candidate) => {
+      if (String(candidate) === alias) {
+        return { isSymbolicLink: () => true } as ReturnType<typeof lstatSync>;
+      }
+      return undefined as unknown as ReturnType<typeof lstatSync>;
+    });
+
+    expect(launch({ commandline: 'pwsh', env: { PATH: winApps, PATHEXT: '.COM;.EXE' } }).file).toBe(alias);
+    // lstatSync was ONLY called for the single EACCES AppExecLink, never for ENOENT misses.
+    expect(vi.mocked(lstatSync)).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects NUL bytes in executable or arguments and generates unique nonces across bursts', () => {
+    expect(() => launch({ commandline: 'pwsh.exe "bad\0arg"' })).toThrow(/NUL/);
+    expect(() => launch({ commandline: 'pwsh\0.exe' })).toThrow(/NUL/);
+
+    const nonces = new Set<string>();
+    const encoded = new Set<string>();
+    for (let i = 0; i < 20; i += 1) {
+      const result = launch({ commandline: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' });
+      nonces.add(result.env.LOOKOUT_NONCE);
+      encoded.add(result.args[result.args.indexOf('-EncodedCommand') + 1]);
+    }
+    expect(nonces.size).toBe(20);
+    expect(encoded.size).toBe(1);
+  });
+
+  it('bypasses PATH scanning for absolute paths and preserves exact-case env precedence', () => {
+    const absolute = path.resolve('Tools', 'my-shell.exe');
+    vi.mocked(statSync).mockImplementation((candidate) => {
+      if (String(candidate) === absolute) {
+        return { isFile: () => true, isDirectory: () => false } as ReturnType<typeof statSync>;
+      }
+      return undefined as unknown as ReturnType<typeof statSync>;
+    });
+
+    const result = launch({
+      commandline: `"${absolute}"`,
+      env: { Path: path.resolve('a'), PATH: path.resolve('b'), prompt: 'lower', PROMPT: 'UPPER' },
+    });
+    expect(result.file).toBe(absolute);
+    // Only 1 statSync call for the absolute path itself (no PATH directory probes).
+    expect(vi.mocked(statSync)).toHaveBeenCalledTimes(1);
+    expect(result.env.PROMPT).toBe('UPPER');
+    expect(result.env.prompt).toBe('lower');
+
+    const cmd = launch({
+      commandline: 'cmd.exe',
+      env: { prompt: 'lower', PROMPT: 'UPPER' },
+    });
+    expect(cmd.env.PROMPT).toContain('UPPER');
+    expect(cmd.env.prompt).toBeUndefined();
+  });
 });
