@@ -16,8 +16,12 @@ export interface ManagedWindow {
   closeConfirmed: boolean;
   lastFocusedAt: number;
   rendererReady: boolean;
-  /** Only for the destination's first connection. Never persist session ids. */
+  rendererGeneration: number;
+  resuming: boolean;
+  /** Until the destination has reclaimed its sessions, even across Retry. */
   transferredSessions?: TransferredSessions;
+  /** Retain the no-relaunch rule for later reloads, without pinning a session id. */
+  movedPaneIds?: string[];
 }
 
 export interface WindowManagerDeps {
@@ -137,6 +141,8 @@ export class WindowManager {
       closeConfirmed: false,
       lastFocusedAt: ++this.focusCounter,
       rendererReady: false,
+      rendererGeneration: 0,
+      resuming: false,
     };
     this.windows.set(managed.id, managed);
 
@@ -224,6 +230,8 @@ export class WindowManager {
     });
     const detachRenderer = (reason: 'navigation' | 'gone') => {
       managed.rendererReady = false;
+      managed.resuming = false;
+      managed.rendererGeneration++;
       this.deps.onRendererDetached(managed, reason);
     };
     webContents.on('did-start-navigation', (event) => {
@@ -273,7 +281,7 @@ export class WindowManager {
       }
 
       event.preventDefault();
-      if (!managed.rendererReady || webContents.isCrashed()) {
+      if ((!managed.rendererReady && !managed.resuming) || webContents.isCrashed()) {
         managed.closeConfirmed = true;
         win.close();
         return;
@@ -298,7 +306,20 @@ export class WindowManager {
   }
 
   markReady(managed: ManagedWindow): void {
+    managed.resuming = false;
     managed.rendererReady = true;
+  }
+
+  finishResume(managed: ManagedWindow, generation: number): WindowAction[] {
+    if (!managed.resuming || managed.rendererGeneration !== generation) {
+      throw new Error('Window changed during restore');
+    }
+    if (managed.transferredSessions) {
+      managed.movedPaneIds = Object.keys(managed.transferredSessions);
+      managed.transferredSessions = undefined;
+    }
+    this.markReady(managed);
+    return this.takePendingActions(managed);
   }
 
   sendFlags(managed: ManagedWindow): void {

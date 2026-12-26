@@ -633,11 +633,19 @@ function registerIpc(): void {
 
     // A quick tray reopen can reuse the closing window's id. Wait until
     // its old sessions are disconnected and the buffer files are ready.
+    const generation = managed.rendererGeneration;
     const saving = sessions.pendingClose(managed.id);
-    if (saving) {
-      await saving;
-      if (windows.get(managed.id) !== managed) throw new Error('Window closed during startup');
+    if (saving) await saving;
+    const ids = settings().window.restoreBuffers && managed.spec.tabs.length ? await listRestoredPaneIds() : [];
+    if (quitting || windows.get(managed.id) !== managed || managed.rendererGeneration !== generation || managed.rendererReady || managed.resuming) {
+      throw new Error('Window changed during startup');
     }
+
+    // The renderer has installed its listeners. Post one port alongside the
+    // reply, and read mutable settings and workspaces after the disk waits.
+    const resuming = managed.spec.tabs.length > 0 && (host.hasWindow(managed.id) || managed.transferredSessions !== undefined);
+    host.connectWindow(managed.id, event.sender);
+    managed.resuming = resuming;
     const state = stateStore.get();
     const payload: BootstrapPayload = {
       windowId: managed.id,
@@ -653,23 +661,24 @@ function registerIpc(): void {
       elevated,
       isPackaged: app.isPackaged,
       homeDir: os.homedir(),
-      reconnecting: host.hasWindow(managed.id) || managed.transferredSessions !== undefined,
+      resumeGeneration: resuming ? generation : undefined,
+      movedPaneIds: managed.movedPaneIds,
       transferredSessions: managed.transferredSessions,
-      restoredPaneIds: settings().window.restoreBuffers && managed.spec.tabs.length ? await listRestoredPaneIds() : [],
-      pendingActions: windows.takePendingActions(managed),
+      restoredPaneIds: settings().window.restoreBuffers ? ids : [],
+      pendingActions: resuming ? [] : windows.takePendingActions(managed),
       notices,
     };
     notices = [];
-    windows.markReady(managed);
+    if (!resuming) windows.markReady(managed);
     return payload;
   });
 
-  ipcMain.on('lookout:request-host-port', (event) => {
+  ipcMain.handle('lookout:finish-resume', (event, generation: number) => {
     const managed = senderWindow(event);
-    if (managed && (!quitting || finalSnapshots.size)) {
-      host.connectWindow(managed.id, event.sender);
-      managed.transferredSessions = undefined;
+    if (!managed || (quitting && !finalSnapshots.has(managed))) {
+      throw new Error('Window closed during restore');
     }
+    return windows.finishResume(managed, generation);
   });
 
   // Window controls
@@ -1050,7 +1059,9 @@ async function shutdownWindows(): Promise<void> {
   // every responsive renderer one round trip, with a shared crash deadline.
   const replies: Promise<void>[] = [];
   for (const managed of open) {
-    if (!managed.rendererReady || managed.win.isDestroyed() || managed.win.webContents.isCrashed()) continue;
+    // A resuming renderer drains the queued save after its session listing
+    // and earlier actions. It shares the same deadline as ready renderers.
+    if ((!managed.rendererReady && !managed.resuming) || managed.win.isDestroyed() || managed.win.webContents.isCrashed()) continue;
     replies.push(new Promise<void>((resolve) => {
       finalSnapshots.set(managed, resolve);
       try {

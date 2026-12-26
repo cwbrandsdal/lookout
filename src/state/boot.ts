@@ -60,7 +60,11 @@ export async function boot(): Promise<void> {
       }
     }
   });
-  bridge.onCloseRequested(() => requestWindowClose());
+  bridge.onCloseRequested(() => {
+    // Until the bootstrap reply, only main has a valid window snapshot.
+    if (!getState().windowId || getState().bootError) bridge.closeConfirmed();
+    else requestWindowClose();
+  });
   bridge.onUpdateState((update) => {
     const blockedBefore = getState().update.phase === 'downloaded' ? getState().update.error : undefined;
     setState({ update });
@@ -70,6 +74,15 @@ export async function boot(): Promise<void> {
     }
   });
 
+  // The host port can arrive before the bootstrap reply.
+  const connected = new Promise<void>((resolve) => {
+    terminals.host.onConnected = (isReconnect) => {
+      resolve();
+      if (!isReconnect || !Object.keys(getState().runtime).length) return;
+      terminals.hostRestarted();
+      pushToast({ tone: 'error', title: 'The terminal host restarted', body: 'Press Enter in a pane to start a new shell.' });
+    };
+  });
   let payload;
   try {
     payload = await bridge.bootstrap();
@@ -115,30 +128,27 @@ export async function boot(): Promise<void> {
     },
   });
 
-  const connected = new Promise<void>((resolve) => {
-    terminals.host.onConnected = (isReconnect) => {
-      resolve();
-      if (!isReconnect || !Object.keys(getState().runtime).length) return;
-      terminals.hostRestarted();
-      pushToast({ tone: 'error', title: 'The terminal host restarted', body: 'Press Enter in a pane to start a new shell.' });
-    };
-  });
-  bridge.requestHostPort();
-
-  // Renderer reload: reattach to sessions that are still alive.
+  // Keep transfer ownership and queued actions in main until this renderer
+  // has successfully reclaimed its sessions. Retry can then list them again.
   const live = new Map<string, SessionInfo>();
-  if (tabs.length && payload.reconnecting) {
+  let pendingActions = payload.pendingActions;
+  if (payload.resumeGeneration !== undefined) {
     try {
       for (const session of await terminals.host.list()) {
         if (session.paneId) live.set(session.paneId, session);
       }
+      const moved = { ...payload.transferredSessions };
+      for (const id of payload.movedPaneIds ?? []) moved[id] = live.get(id)?.sessionId ?? null;
+      await hydrateWindow(tabs, live, moved);
+      pendingActions = await bridge.finishResume(payload.resumeGeneration);
     } catch (error) {
       // A timeout does not mean the user's original shells have gone away.
       setState({ bootError: error instanceof Error ? error.message : String(error) });
       return;
     }
+  } else if (tabs.length) {
+    await hydrateWindow(tabs, live);
   }
-  if (tabs.length) await hydrateWindow(tabs, live, payload.transferredSessions);
 
   installKeyboard();
   installWindowEffects(bridge);
@@ -156,7 +166,7 @@ export async function boot(): Promise<void> {
 
   setState({ ready: true });
   actionsReady = true;
-  for (const action of [...payload.pendingActions, ...queuedActions.splice(0)]) {
+  for (const action of [...pendingActions, ...queuedActions.splice(0)]) {
     handleWindowAction(action);
   }
 

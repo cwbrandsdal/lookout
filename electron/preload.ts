@@ -39,7 +39,7 @@ const bridge: LookoutBridge = {
   reportKeyboardLayout: (backquoteKey) => ipcRenderer.send('lookout:keyboard-layout', backquoteKey),
   quit: () => ipcRenderer.send('lookout:quit'),
   onAction: (listener) => subscribe('lookout:action', listener),
-  requestHostPort: () => ipcRenderer.send('lookout:request-host-port'),
+  finishResume: (generation) => ipcRenderer.invoke('lookout:finish-resume', generation),
 
   setSettings: (next) => ipcRenderer.invoke('lookout:set-settings', next),
   onSettings: (listener) => subscribe('lookout:settings', listener),

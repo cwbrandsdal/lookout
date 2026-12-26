@@ -79,8 +79,10 @@ export interface BootstrapPayload {
   elevated: boolean;
   isPackaged: boolean;
   homeDir: string;
-  /** Reclaim sessions after renderer reload or a move from another window. */
-  reconnecting: boolean;
+  /** Claim pending actions only once this renderer has reclaimed its sessions. */
+  resumeGeneration?: number;
+  /** After a transfer, a missing session must not silently rerun its command. */
+  movedPaneIds?: string[];
   transferredSessions?: TransferredSessions;
   /** Pane ids that have a serialized buffer from the previous run. */
   restoredPaneIds: string[];
@@ -145,8 +147,7 @@ export interface LookoutBridge {
   reportKeyboardLayout(backquoteKey: string): void;
   quit(): void;
   onAction(listener: (action: WindowAction) => void): Unsubscribe;
-  /** Ask main for a fresh pty-host port (e.g. after the host restarted). */
-  requestHostPort(): void;
+  finishResume(generation: number): Promise<WindowAction[]>;
 
   // Settings
   setSettings(next: LookoutSettings): Promise<{ settings: LookoutSettings; warnings: string[] }>;
