@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -279,6 +279,153 @@ describe('StateStore', () => {
     await store.deleteBuffer('p2');
     expect(await readdir(store.buffersDir)).toEqual([]);
   });
+
+  it('skips no-op setWindow and pushClosedTab commits without disk writes or backup churn', async () => {
+    const store = await open();
+    const changes: StateChange[] = [];
+    store.onChange((change) => changes.push(change));
+
+    const t1 = tab('t1', ['a', 'b'], { title: 'One' });
+    const t2 = tab('t2', ['c'], { title: 'Two' });
+    const w1 = { ...windowSpec('w1', [t1, t2]), bounds: { x: 0, y: 20, width: 1200, height: 800 } };
+
+    const stored1 = store.setWindow(w1)!;
+    await store.flush();
+    const stat1 = await stat(store.path, { bigint: true });
+    expect(changes).toHaveLength(1);
+    // Persisted state is compact single-line JSON.
+    const rawState = await readFile(store.path, 'utf8');
+    expect(rawState.trim().includes('\n')).toBe(false);
+
+    // Exact clone, unnormalized layout sizes, whitespace padding, and -0 bounds must all be no-ops.
+    expect(store.setWindow(structuredClone(w1))).toBe(stored1);
+    const equivalent = structuredClone(w1);
+    equivalent.id = ' w1 ';
+    equivalent.bounds = { x: -0.2, y: 20.1, width: 1200, height: 800 };
+    if (equivalent.tabs[0].layout.type === 'split') equivalent.tabs[0].layout.sizes = [10, 10];
+    expect(store.setWindow(equivalent)).toBe(stored1);
+    expect(changes).toHaveLength(1);
+    await store.flush();
+    expect((await stat(store.path, { bigint: true })).ino).toBe(stat1.ino);
+    expect((await readdir(dir)).includes('state.json.bak')).toBe(false);
+
+    // Real change updates snapshot while isolating caller input.
+    const switched = { ...structuredClone(w1), activeTabId: 't2' };
+    const stored2 = store.setWindow(switched)!;
+    expect(stored2.activeTabId).toBe('t2');
+    expect(changes).toHaveLength(2);
+    switched.tabs[0].title = 'mutated';
+    expect(store.get().windows[0].tabs[0].title).toBe('One');
+
+    // Duplicate tab/pane IDs inside a window are still deduplicated.
+    const dupes = store.setWindow(windowSpec('w1', [structuredClone(t1), structuredClone(t1)]))!;
+    expect(dupes.tabs[0].id).not.toBe(dupes.tabs[1].id);
+    expect(new Set(dupes.tabs.flatMap((entry) => Object.keys(entry.panes))).size).toBe(4);
+
+    // Identical consecutive pushClosedTab is a no-op.
+    const beforeClosed = changes.length;
+    store.pushClosedTab(t1);
+    store.pushClosedTab(structuredClone(t1));
+    expect(changes).toHaveLength(beforeClosed + 1);
+  });
+
+  it('supports keepPaneIds, skips identical buffers, detects corruption, and coordinates overlapping saves/deletes', async () => {
+    const store = await open();
+    await store.saveBuffers([
+      { paneId: 'p1', data: 'alpha' },
+      { paneId: 'p2', data: 'bravo' },
+      { paneId: 'stale', data: 'old' },
+    ]);
+    const p1StatBefore = await stat(join(store.buffersDir, 'p1.vt'), { bigint: true });
+    const p2StatBefore = await stat(join(store.buffersDir, 'p2.vt'), { bigint: true });
+    await writeFile(join(store.buffersDir, 'orphan.vt.tmp-deadbeef1234'), 'partial', 'utf8');
+    await writeFile(join(store.buffersDir, 'notes.txt'), 'keep me', 'utf8');
+
+    // Update p1 (identical -> skipped), preserve p2 via keepPaneIds, ignore unsafe/missing ids, prune stale & orphan.
+    function* keepIds() {
+      yield 'p2';
+      yield 'nonexistent';
+      yield '../evil';
+      yield 'x'.repeat(129);
+      yield null as unknown as string;
+    }
+    await store.saveBuffers([{ paneId: 'p1', data: 'alpha' }], keepIds());
+    expect((await readdir(store.buffersDir)).sort()).toEqual(['notes.txt', 'p1.vt', 'p2.vt']);
+    expect((await stat(join(store.buffersDir, 'p1.vt'), { bigint: true })).ino).toBe(p1StatBefore.ino);
+    expect((await stat(join(store.buffersDir, 'p2.vt'), { bigint: true })).ino).toBe(p2StatBefore.ino);
+    expect(await store.readBuffer('p2')).toBe('bravo');
+
+    // Empty entries with keepPaneIds preserves retained files while pruning stale ones.
+    await writeFile(join(store.buffersDir, 'stale2.vt'), 'bye', 'utf8');
+    await store.saveBuffers([], new Set(['p1', 'p2']));
+    expect((await readdir(store.buffersDir)).sort()).toEqual(['notes.txt', 'p1.vt', 'p2.vt']);
+
+    // External same-size corruption on p1.vt must be detected and overwritten.
+    await writeFile(join(store.buffersDir, 'p1.vt'), 'XXXXX', 'utf8');
+    await store.saveBuffers([{ paneId: 'p1', data: 'alpha' }], ['p2']);
+    expect(await store.readBuffer('p1')).toBe('alpha');
+
+    // Duplicate pane IDs deterministically keep the last valid entry; mutating caller inputs after call cannot race.
+    const mutableEntries = [
+      { paneId: 'p1', data: 'first' },
+      { paneId: 'p1', data: 'second' },
+    ];
+    const mutableKeep = new Set(['p2']);
+    const pendingSave = store.saveBuffers(mutableEntries, mutableKeep);
+    mutableEntries.length = 0;
+    mutableKeep.clear();
+    await pendingSave;
+    expect(await store.readBuffer('p1')).toBe('second');
+    expect(await store.readBuffer('p2')).toBe('bravo');
+
+    // Overlapping save1 -> save2 -> deleteBuffer -> save3 must preserve FIFO order without deadlocking.
+    const save1 = store.saveBuffers([{ paneId: 'a1', data: '1'.repeat(64 * 1024) }]);
+    const save2 = store.saveBuffers([
+      { paneId: 'a1', data: '2'.repeat(64 * 1024) },
+      { paneId: 'a2', data: 'keep-a2' },
+    ]);
+    const delA1 = store.deleteBuffer('a1');
+    const save3 = store.saveBuffers([{ paneId: 'b1', data: 'final-b1' }], ['a1', 'a2']);
+    await Promise.all([save1, save2, delA1, save3]);
+    expect((await readdir(store.buffersDir)).sort()).toEqual(['a2.vt', 'b1.vt', 'notes.txt']);
+    expect(await store.readBuffer('a1')).toBeNull();
+    expect(await store.readBuffer('a2')).toBe('keep-a2');
+    expect(await store.readBuffer('b1')).toBe('final-b1');
+
+    // Non-string pane IDs are rejected safely by readBuffer and deleteBuffer.
+    expect(await store.readBuffer(undefined as unknown as string)).toBeNull();
+    await expect(store.deleteBuffer(null as unknown as string)).resolves.toBeUndefined();
+
+    // A partial buffer write failure reports the failing pane while keeping valid entries and subsequent saves healthy.
+    await mkdir(join(store.buffersDir, 'blocked.vt', 'nested'), { recursive: true });
+    await expect(store.saveBuffers([
+      { paneId: 'blocked', data: 'cannot-replace-dir' },
+      { paneId: 'good', data: 'ok' },
+    ], ['a2'])).rejects.toThrow('blocked');
+    expect(await store.readBuffer('good')).toBe('ok');
+    expect(await store.readBuffer('a2')).toBe('keep-a2');
+    expect(await store.readBuffer('b1')).toBeNull();
+    await rm(join(store.buffersDir, 'blocked.vt'), { recursive: true, force: true });
+    await store.saveBuffers([{ paneId: 'blocked', data: 'recovered' }], ['good']);
+    expect(await store.readBuffer('blocked')).toBe('recovered');
+    expect(await store.readBuffer('good')).toBe('ok');
+  });
+
+  it('recovers from throwing error listeners and retries dirty saves', async () => {
+    const store = await open();
+    const seen: Error[] = [];
+    store.onError(() => { throw new Error('listener boom'); });
+    store.onError((error) => seen.push(error));
+
+    await mkdir(join(store.path, 'blocker'), { recursive: true });
+    store.addRecentDirectory('D:\\retry');
+    await store.flush();
+    expect(seen).toHaveLength(1);
+
+    await rm(store.path, { recursive: true, force: true });
+    await store.flush();
+    expect((await readState()).recentDirectories).toEqual(['D:\\retry']);
+  });
 });
 
 describe('administrator workspaces', () => {
@@ -316,5 +463,31 @@ describe('administrator workspaces', () => {
     const later = { ...original, name: 'Infra v2', updatedAt: new Date(Date.parse(local.updatedAt) + 1000).toISOString() };
     expect(store.importWorkspaces([later, workspace('b', 'Notes')])).toBe(true);
     expect(store.get().workspaces.map((entry) => entry.name)).toEqual(['Infra v2', 'Notes']);
+  });
+
+  it('reads workspaces read-only from backup without quarantining a corrupt primary file', async () => {
+    const store = await open();
+    store.upsertWorkspace({ ...workspace('a', 'Infra'), elevate: true });
+    await store.flush();
+    store.upsertWorkspace(workspace('b', 'Later'));
+    await store.flush();
+    await store.dispose();
+
+    await writeFile(join(dir, 'state.json'), '{"workspaces": [', 'utf8');
+    const found = await readWorkspaces(dir);
+    expect(found.map((entry) => [entry.id, entry.name, entry.elevate ?? false])).toEqual([['a', 'Infra', true]]);
+    const files = await readdir(dir);
+    expect(files).toContain('state.json');
+    expect(files.some((file) => file.includes('.corrupt-'))).toBe(false);
+  });
+
+  it('merges duplicate incoming workspace IDs cleanly without mutating previous snapshots', async () => {
+    const store = await open();
+    const older = { ...workspace('a', 'Old'), updatedAt: '2026-02-01T00:00:00.000Z' };
+    const newer = { ...workspace('a', 'New'), updatedAt: '2026-03-01T00:00:00.000Z' };
+    const before = store.get().workspaces;
+    expect(store.importWorkspaces([older, newer, older])).toBe(true);
+    expect(before).toEqual([]);
+    expect(store.get().workspaces).toMatchObject([{ id: 'a', name: 'New', updatedAt: newer.updatedAt }]);
   });
 });

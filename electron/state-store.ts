@@ -2,8 +2,9 @@
 // scrollback). State is treated immutably: every mutation produces a new
 // snapshot, so a value returned by get() is never changed under the caller.
 
-import { mkdir, readdir, readFile, rename, unlink } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { join, win32 } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import { buildGrid, sanitizeLayout } from '../src/shared/layout';
 import { createEmptyState, newId } from '../src/shared/session';
@@ -20,6 +21,8 @@ export const MAX_CLOSED_TABS = 10;
 
 const BUFFER_EXTENSION = '.vt';
 const SAFE_PANE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+/** Bounded concurrency for `.vt` saves/prunes (keeps libuv pipelined without NTFS/AV storms). */
+const BUFFER_IO_CONCURRENCY = 8;
 
 export type StateChangeKind = 'windows' | 'workspaces' | 'recentDirectories' | 'closedTabs' | 'firstRunComplete';
 
@@ -42,7 +45,9 @@ function isObj(value: unknown): value is Obj {
 }
 
 function text(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
 }
 
 function stringRecord(value: unknown): Record<string, string> | undefined {
@@ -66,12 +71,21 @@ function sanitizePane(value: unknown, key: string): PaneSpec | null {
   return pane;
 }
 
-function listLeafIds(node: LayoutNode): string[] {
-  return node.type === 'pane' ? [node.paneId] : node.children.flatMap(listLeafIds);
+function collectLayoutPanes(node: LayoutNode, panes: Map<string, PaneSpec>, record: Record<string, PaneSpec>): string {
+  if (node.type === 'pane') {
+    record[node.paneId] = panes.get(node.paneId)!;
+    return node.paneId;
+  }
+  let first = '';
+  for (const child of node.children) {
+    const leaf = collectLayoutPanes(child, panes, record);
+    if (!first) first = leaf;
+  }
+  return first;
 }
 
 /** Validated layout + panes; panes missing from the layout are dropped. Null when nothing is usable. */
-function sanitizePaneSet(layoutInput: unknown, panesInput: unknown): { layout: LayoutNode; panes: Record<string, PaneSpec> } | null {
+function sanitizePaneSet(layoutInput: unknown, panesInput: unknown): { layout: LayoutNode; panes: Record<string, PaneSpec>; firstPaneId: string } | null {
   const panes = new Map<string, PaneSpec>();
   if (isObj(panesInput)) {
     for (const [key, value] of Object.entries(panesInput)) {
@@ -85,21 +99,19 @@ function sanitizePaneSet(layoutInput: unknown, panesInput: unknown): { layout: L
   const layout = sanitizeLayout(layoutInput, new Set(panes.keys()))
     ?? buildGrid([...panes.keys()], Math.ceil(Math.sqrt(panes.size)));
   const record: Record<string, PaneSpec> = {};
-  for (const id of listLeafIds(layout)) record[id] = panes.get(id)!;
-  return { layout, panes: record };
+  return { layout, panes: record, firstPaneId: collectLayoutPanes(layout, panes, record) };
 }
 
 function sanitizeTab(value: unknown): TabSpec | null {
   if (!isObj(value)) return null;
   const set = sanitizePaneSet(value.layout, value.panes);
   if (!set) return null;
-  const ids = Object.keys(set.panes);
   const focused = text(value.focusedPaneId);
   const tab: TabSpec = {
     id: text(value.id) ?? newId(),
     layout: set.layout,
     panes: set.panes,
-    focusedPaneId: focused && ids.includes(focused) ? focused : ids[0],
+    focusedPaneId: focused && Object.hasOwn(set.panes, focused) ? focused : set.firstPaneId,
   };
   const title = text(value.title);
   if (title) tab.title = title;
@@ -113,29 +125,31 @@ function sanitizeTab(value: unknown): TabSpec | null {
 function sanitizeBounds(value: unknown): WindowBounds | undefined {
   if (!isObj(value)) return undefined;
   const [x, y, width, height] = [value.x, value.y, value.width, value.height].map((entry) =>
-    typeof entry === 'number' && Number.isFinite(entry) ? Math.round(entry) : NaN);
+    typeof entry === 'number' && Number.isFinite(entry) ? (Math.round(entry) || 0) : NaN);
   if ([x, y, width, height].some(Number.isNaN) || width < 100 || height < 100) return undefined;
   return { x, y, width, height };
 }
 
 /** Pane ids must be unique across live tabs (buffers/<paneId>.vt). Duplicates get new ids. */
 function dedupePaneIds(tab: TabSpec, used: Set<string>): TabSpec {
-  const map = new Map<string, string>();
+  let map: Map<string, string> | undefined;
   for (const id of Object.keys(tab.panes)) {
-    if (used.has(id)) map.set(id, newId());
-    used.add(map.get(id) ?? id);
+    const next = used.has(id) ? newId() : id;
+    if (next !== id) (map ??= new Map()).set(id, next);
+    used.add(next);
   }
-  if (!map.size) return tab;
+  if (!map) return tab;
 
-  const remap = (node: LayoutNode): LayoutNode => node.type === 'pane'
-    ? { type: 'pane', paneId: map.get(node.paneId) ?? node.paneId }
-    : { ...node, children: node.children.map(remap) };
+  const remapped = map;
+  const remap = (node: LayoutNode): LayoutNode => (node.type === 'pane'
+    ? { type: 'pane', paneId: remapped.get(node.paneId) ?? node.paneId }
+    : { ...node, children: node.children.map(remap) });
   const panes: Record<string, PaneSpec> = {};
   for (const [id, pane] of Object.entries(tab.panes)) {
-    const next = map.get(id) ?? id;
+    const next = remapped.get(id) ?? id;
     panes[next] = { ...pane, id: next };
   }
-  return { ...tab, layout: remap(tab.layout), panes, focusedPaneId: map.get(tab.focusedPaneId) ?? tab.focusedPaneId };
+  return { ...tab, layout: remap(tab.layout), panes, focusedPaneId: remapped.get(tab.focusedPaneId) ?? tab.focusedPaneId };
 }
 
 export function sanitizeWindow(value: unknown, usedPaneIds = new Set<string>()): WindowSpec | null {
@@ -167,22 +181,38 @@ export function sanitizeWindow(value: unknown, usedPaneIds = new Set<string>()):
   return window;
 }
 
-export function sanitizeWorkspace(value: unknown, now = new Date().toISOString()): WorkspaceTemplate | null {
+export function sanitizeWorkspace(value: unknown, now?: string): WorkspaceTemplate | null {
   if (!isObj(value)) return null;
   const set = sanitizePaneSet(value.layout, value.panes);
   if (!set) return null;
   const rootPath = text(value.rootPath);
+  const createdAt = text(value.createdAt);
+  const updatedAt = text(value.updatedAt);
+  const fallbackNow = createdAt && updatedAt ? '' : (now ?? new Date().toISOString());
   const workspace: WorkspaceTemplate = {
     id: text(value.id) ?? newId(),
     name: text(value.name) ?? (rootPath ? win32.basename(rootPath) || rootPath : 'Workspace'),
     layout: set.layout,
     panes: set.panes,
-    createdAt: text(value.createdAt) ?? now,
-    updatedAt: text(value.updatedAt) ?? now,
+    createdAt: createdAt ?? fallbackNow,
+    updatedAt: updatedAt ?? fallbackNow,
   };
   if (rootPath) workspace.rootPath = rootPath;
   if (value.elevate === true) workspace.elevate = true;
   return workspace;
+}
+
+function sanitizeWorkspaces(rawInput: unknown): { workspaces: WorkspaceTemplate[]; dropped: number } {
+  const rawWorkspaces = Array.isArray(rawInput) ? rawInput : [];
+  const workspaces: WorkspaceTemplate[] = [];
+  const workspaceIds = new Set<string>();
+  for (const rawWorkspace of rawWorkspaces) {
+    const workspace = sanitizeWorkspace(rawWorkspace);
+    if (!workspace || workspaceIds.has(workspace.id)) continue;
+    workspaceIds.add(workspace.id);
+    workspaces.push(workspace);
+  }
+  return { workspaces, dropped: rawWorkspaces.length - workspaces.length };
 }
 
 /**
@@ -191,8 +221,9 @@ export function sanitizeWorkspace(value: unknown, now = new Date().toISOString()
  */
 export async function readWorkspaces(userDataDir: string): Promise<WorkspaceTemplate[]> {
   try {
-    const read = await readJsonWithBackup(join(userDataDir, STATE_FILE_NAME));
-    return read.source === 'none' ? [] : sanitizeState(read.value).state.workspaces;
+    const read = await readJsonWithBackup(join(userDataDir, STATE_FILE_NAME), { quarantineCorrupt: false });
+    if (read.source === 'none' || !isObj(read.value)) return [];
+    return sanitizeWorkspaces(read.value.workspaces).workspaces;
   } catch {
     return [];
   }
@@ -203,11 +234,14 @@ function dedupeDirectories(values: unknown[]): string[] {
   const seen = new Set<string>();
   for (const value of values) {
     const directory = text(value);
-    if (!directory || seen.has(directoryKey(directory))) continue;
-    seen.add(directoryKey(directory));
+    if (!directory) continue;
+    const key = directoryKey(directory);
+    if (seen.has(key)) continue;
+    seen.add(key);
     result.push(directory);
+    if (result.length >= MAX_RECENT_DIRECTORIES) break;
   }
-  return result.slice(0, MAX_RECENT_DIRECTORIES);
+  return result;
 }
 
 /** Validates untrusted state. Tabs and workspaces without a usable pane are dropped; so are windows without tabs. */
@@ -235,21 +269,20 @@ export function sanitizeState(input: unknown): { state: PersistedState; warnings
   }
   if (droppedTabs > 0) warnings.push(`${droppedTabs} saved tab(s) had no usable panes and were dropped.`);
 
-  const workspaceIds = new Set<string>();
-  const rawWorkspaces = Array.isArray(input.workspaces) ? input.workspaces : [];
-  for (const rawWorkspace of rawWorkspaces) {
-    const workspace = sanitizeWorkspace(rawWorkspace);
-    if (!workspace || workspaceIds.has(workspace.id)) continue;
-    workspaceIds.add(workspace.id);
-    state.workspaces.push(workspace);
-  }
-  if (state.workspaces.length < rawWorkspaces.length) {
-    warnings.push(`${rawWorkspaces.length - state.workspaces.length} saved workspace(s) were invalid and were dropped.`);
+  const sanitizedWorkspaces = sanitizeWorkspaces(input.workspaces);
+  state.workspaces = sanitizedWorkspaces.workspaces;
+  if (sanitizedWorkspaces.dropped > 0) {
+    warnings.push(`${sanitizedWorkspaces.dropped} saved workspace(s) were invalid and were dropped.`);
   }
 
   state.recentDirectories = dedupeDirectories(Array.isArray(input.recentDirectories) ? input.recentDirectories : []);
-  state.closedTabs = (Array.isArray(input.closedTabs) ? input.closedTabs : [])
-    .map(sanitizeTab).filter((tab): tab is TabSpec => tab !== null).slice(0, MAX_CLOSED_TABS);
+  if (Array.isArray(input.closedTabs)) {
+    for (const rawTab of input.closedTabs) {
+      if (state.closedTabs.length >= MAX_CLOSED_TABS) break;
+      const tab = sanitizeTab(rawTab);
+      if (tab) state.closedTabs.push(tab);
+    }
+  }
   state.firstRunComplete = input.firstRunComplete === true;
   return { state, warnings };
 }
@@ -262,6 +295,28 @@ function errorCode(error: unknown): string | undefined {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+async function runBounded<T>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
+  if (!items.length) return;
+  let nextIndex = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      await worker(items[index]);
+    }
+  }));
+}
+
+async function isIdenticalFile(filePath: string, expected: Buffer): Promise<boolean> {
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile() || info.size !== expected.length) return false;
+    return (await readFile(filePath)).equals(expected);
+  } catch {
+    return false;
+  }
 }
 
 function stateFromMigration(migration: V1Migration): PersistedState {
@@ -287,7 +342,10 @@ export class StateStore {
   private readonly errorListeners = new Set<(error: Error) => void>();
   private saveTimer: NodeJS.Timeout | null = null;
   private dirty = false;
+  private savePending = false;
   private saving: Promise<void> = Promise.resolve();
+  private lastBufferSave: Promise<void> = Promise.resolve();
+  private pendingBufferDeletes = new Set<Promise<void>>();
   private disposed = false;
 
   private constructor(userDataDir: string, state: PersistedState, v1Migration: V1Migration | null, warnings: string[], options: StateStoreOptions) {
@@ -385,11 +443,17 @@ export class StateStore {
 
   /** Inserts or replaces a window (sanitized). Returns the stored spec, or null if invalid. */
   setWindow(spec: WindowSpec): WindowSpec | null {
-    const used = new Set(this.state.windows.filter((window) => window.id !== spec?.id)
-      .flatMap((window) => window.tabs.flatMap((tab) => Object.keys(tab.panes))));
+    if (!isObj(spec)) return null;
+    const targetId = text(spec.id);
+    const used = new Set<string>();
+    for (const other of this.state.windows) {
+      if (other.id === targetId) continue;
+      for (const tab of other.tabs) for (const paneId of Object.keys(tab.panes)) used.add(paneId);
+    }
     const window = sanitizeWindow(spec, used);
     if (!window) return null;
     const index = this.state.windows.findIndex((entry) => entry.id === window.id);
+    if (index >= 0 && isDeepStrictEqual(this.state.windows[index], window)) return this.state.windows[index];
     const windows = [...this.state.windows];
     if (index >= 0) windows[index] = window;
     else windows.push(window);
@@ -422,16 +486,26 @@ export class StateStore {
    * Returns true when anything changed.
    */
   importWorkspaces(incoming: readonly WorkspaceTemplate[]): boolean {
-    let workspaces = this.state.workspaces;
+    if (!incoming.length) return false;
+    const indexById = new Map(this.state.workspaces.map((entry, index) => [entry.id, index] as const));
+    let nextWorkspaces: WorkspaceTemplate[] | null = null;
     for (const candidate of incoming) {
       const workspace = sanitizeWorkspace(candidate);
       if (!workspace) continue;
-      const existing = workspaces.find((entry) => entry.id === workspace.id);
-      if (existing && !(Date.parse(workspace.updatedAt) > Date.parse(existing.updatedAt))) continue;
-      workspaces = existing ? workspaces.map((entry) => (entry.id === workspace.id ? workspace : entry)) : [...workspaces, workspace];
+      const list = nextWorkspaces ?? this.state.workspaces;
+      const existingIndex = indexById.get(workspace.id);
+      if (existingIndex !== undefined) {
+        if (!(Date.parse(workspace.updatedAt) > Date.parse(list[existingIndex].updatedAt))) continue;
+        nextWorkspaces ??= [...this.state.workspaces];
+        nextWorkspaces[existingIndex] = workspace;
+      } else {
+        nextWorkspaces ??= [...this.state.workspaces];
+        indexById.set(workspace.id, nextWorkspaces.length);
+        nextWorkspaces.push(workspace);
+      }
     }
-    if (workspaces === this.state.workspaces) return false;
-    this.commit({ ...this.state, workspaces }, 'workspaces');
+    if (!nextWorkspaces) return false;
+    this.commit({ ...this.state, workspaces: nextWorkspaces }, 'workspaces');
     return true;
   }
 
@@ -444,9 +518,9 @@ export class StateStore {
   /** Most recent first; case- and trailing-slash-insensitive dedupe; at most 20. */
   addRecentDirectory(directory: string): void {
     const trimmed = typeof directory === 'string' ? directory.trim() : '';
-    if (!trimmed) return;
+    if (!trimmed || this.state.recentDirectories[0] === trimmed) return;
     const recentDirectories = dedupeDirectories([trimmed, ...this.state.recentDirectories]);
-    if (recentDirectories.join('\n') === this.state.recentDirectories.join('\n')) return;
+    if (isDeepStrictEqual(recentDirectories, this.state.recentDirectories)) return;
     this.commit({ ...this.state, recentDirectories }, 'recentDirectories');
   }
 
@@ -454,6 +528,7 @@ export class StateStore {
   pushClosedTab(tab: TabSpec): void {
     const sanitized = sanitizeTab(tab);
     if (!sanitized) return;
+    if (this.state.closedTabs.length > 0 && isDeepStrictEqual(this.state.closedTabs[0], sanitized)) return;
     const closedTabs = [sanitized, ...this.state.closedTabs.filter((entry) => entry.id !== sanitized.id)].slice(0, MAX_CLOSED_TABS);
     this.commit({ ...this.state, closedTabs }, 'closedTabs');
   }
@@ -484,6 +559,14 @@ export class StateStore {
   async dispose(): Promise<void> {
     await this.flush();
     this.disposed = true;
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    await this.lastBufferSave;
+    if (this.pendingBufferDeletes.size > 0) {
+      await Promise.all([...this.pendingBufferDeletes]);
+    }
     this.changeListeners.clear();
     this.errorListeners.clear();
   }
@@ -491,34 +574,78 @@ export class StateStore {
   // ---- Buffers ----------------------------------------------------------------
 
   private bufferPath(paneId: string): string | null {
-    return SAFE_PANE_ID.test(paneId) ? join(this.buffersDir, `${paneId}${BUFFER_EXTENSION}`) : null;
+    return typeof paneId === 'string' && SAFE_PANE_ID.test(paneId) ? join(this.buffersDir, `${paneId}${BUFFER_EXTENSION}`) : null;
   }
 
-  /** Writes one `.vt` file per pane and deletes every other buffer file. */
-  async saveBuffers(entries: { paneId: string; data: string }[]): Promise<void> {
-    await mkdir(this.buffersDir, { recursive: true });
+  /**
+   * Writes one `.vt` file per valid entry and prunes other buffer files, preserving
+   * any existing files whose pane id is listed in `keepPaneIds`.
+   */
+  saveBuffers(entries: readonly { paneId: string; data: string }[], keepPaneIds?: Iterable<string>): Promise<void> {
     const keep = new Set<string>();
+    if (keepPaneIds) {
+      for (const paneId of keepPaneIds) {
+        if (this.bufferPath(paneId)) keep.add(`${paneId}${BUFFER_EXTENSION}`.toLowerCase());
+      }
+    }
+
+    // Validate and deduplicate eagerly (last valid entry wins) so later caller mutations cannot race.
+    const deduped = new Map<string, { paneId: string; fileNameLower: string; path: string; data: string }>();
+    for (const entry of entries) {
+      if (!entry || typeof entry.data !== 'string') continue;
+      const filePath = this.bufferPath(entry.paneId);
+      if (!filePath) continue;
+      const fileNameLower = `${entry.paneId}${BUFFER_EXTENSION}`.toLowerCase();
+      keep.add(fileNameLower);
+      deduped.set(fileNameLower, { paneId: entry.paneId, fileNameLower, path: filePath, data: entry.data });
+    }
+    const validEntries = [...deduped.values()];
+
+    const prevSave = this.lastBufferSave;
+    const prevDeletes = this.pendingBufferDeletes;
+    this.pendingBufferDeletes = new Set();
+    const task = (async () => {
+      await prevSave;
+      if (prevDeletes.size > 0) await Promise.all([...prevDeletes]);
+      await this.saveBuffersExclusive(validEntries, keep);
+    })();
+    this.lastBufferSave = task.then(() => undefined, () => undefined);
+    return task;
+  }
+
+  private async saveBuffersExclusive(
+    validEntries: readonly { paneId: string; fileNameLower: string; path: string; data: string }[],
+    keep: ReadonlySet<string>,
+  ): Promise<void> {
+    let existingFiles: string[];
+    try {
+      existingFiles = await readdir(this.buffersDir);
+    } catch {
+      await mkdir(this.buffersDir, { recursive: true });
+      existingFiles = [];
+    }
+
+    const existingLower = new Set(existingFiles.map((file) => file.toLowerCase()));
     const failures: string[] = [];
-    await Promise.all(entries.map(async (entry) => {
-      const path = this.bufferPath(entry.paneId);
-      if (!path || typeof entry.data !== 'string') return;
-      keep.add(`${entry.paneId}${BUFFER_EXTENSION}`.toLowerCase());
+    await runBounded(validEntries, BUFFER_IO_CONCURRENCY, async (entry) => {
       try {
-        await writeFileAtomic(path, entry.data, { backup: false });
+        const payload = Buffer.from(entry.data, 'utf8');
+        if (existingLower.has(entry.fileNameLower) && await isIdenticalFile(entry.path, payload)) return;
+        await writeFileAtomic(entry.path, payload, { backup: false });
       } catch (error) {
         failures.push(`${entry.paneId}: ${errorMessage(error)}`);
       }
-    }));
+    });
 
-    let files: string[] = [];
-    try {
-      files = await readdir(this.buffersDir);
-    } catch {
-      files = [];
+    const staleFiles = existingFiles.filter((file) => {
+      const lower = file.toLowerCase();
+      return !keep.has(lower) && (lower.endsWith(BUFFER_EXTENSION) || lower.includes(`${BUFFER_EXTENSION}.tmp-`));
+    });
+    if (staleFiles.length > 0) {
+      await runBounded(staleFiles, BUFFER_IO_CONCURRENCY, async (file) => {
+        await unlink(join(this.buffersDir, file)).catch(() => undefined);
+      });
     }
-    await Promise.all(files
-      .filter((file) => !keep.has(file.toLowerCase()) && (file.endsWith(BUFFER_EXTENSION) || file.includes(`${BUFFER_EXTENSION}.tmp-`)))
-      .map((file) => unlink(join(this.buffersDir, file)).catch(() => undefined)));
 
     if (failures.length) throw new Error(`Some terminal buffers could not be saved: ${failures.join('; ')}`);
   }
@@ -533,14 +660,22 @@ export class StateStore {
     }
   }
 
-  async deleteBuffer(paneId: string): Promise<void> {
-    const path = this.bufferPath(paneId);
-    if (!path) return;
-    try {
-      await unlink(path);
-    } catch (error) {
-      if (errorCode(error) !== 'ENOENT') throw error;
-    }
+  deleteBuffer(paneId: string): Promise<void> {
+    const filePath = this.bufferPath(paneId);
+    if (!filePath) return Promise.resolve();
+    const afterSave = this.lastBufferSave;
+    const bucket = this.pendingBufferDeletes;
+    const task = afterSave.then(async () => {
+      try {
+        await unlink(filePath);
+      } catch (error) {
+        if (errorCode(error) !== 'ENOENT') throw error;
+      }
+    });
+    const settled = task.then(() => undefined, () => undefined);
+    bucket.add(settled);
+    void settled.finally(() => bucket.delete(settled));
+    return task;
   }
 
   // ---- Internals --------------------------------------------------------------
@@ -568,16 +703,25 @@ export class StateStore {
   }
 
   private queueSave(): void {
+    if (this.savePending) return;
+    this.savePending = true;
     this.saving = this.saving.then(async () => {
+      this.savePending = false;
       if (!this.dirty) return;
       this.dirty = false;
       const snapshot = this.state;
       try {
-        await writeFileAtomic(this.path, `${JSON.stringify(snapshot, null, 2)}\n`);
+        await writeFileAtomic(this.path, `${JSON.stringify(snapshot)}\n`);
       } catch (error) {
         this.dirty = true;
         const failure = error instanceof Error ? error : new Error(String(error));
-        for (const listener of [...this.errorListeners]) listener(failure);
+        for (const listener of [...this.errorListeners]) {
+          try {
+            listener(failure);
+          } catch {
+            // A failing error listener must not break future saves.
+          }
+        }
       }
     });
   }

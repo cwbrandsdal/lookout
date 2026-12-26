@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -69,10 +69,53 @@ describe('writeFileAtomic', () => {
     expect((await readdir(dir)).filter((name) => name.includes('.tmp-'))).toEqual([]);
   });
 
-  it('handles concurrent writes to the same file', async () => {
+  it('handles concurrent writes to the same file in FIFO order', async () => {
     const path = join(dir, 'state.json');
-    await Promise.all(Array.from({ length: 10 }, (_, index) => writeFileAtomic(path, JSON.stringify({ index }))));
-    expect(JSON.parse(await readFile(path, 'utf8'))).toHaveProperty('index');
+    await Promise.all(Array.from({ length: 15 }, (_, index) => writeFileAtomic(path, JSON.stringify({ index }))));
+    expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({ index: 14 });
+    expect(JSON.parse(await readFile(`${path}.bak`, 'utf8'))).toEqual({ index: 13 });
+    expect((await readdir(dir)).filter((name) => name.includes('.tmp-'))).toEqual([]);
+  });
+
+  it('keeps primary and .bak on independent inodes and resists same-size corruption', async () => {
+    const path = join(dir, 'state.json');
+    await writeFileAtomic(path, '{"v":1}');
+    await writeFileAtomic(path, '{"v":2}');
+
+    const primaryStat = await stat(path, { bigint: true });
+    const backupStat = await stat(`${path}.bak`, { bigint: true });
+    expect(primaryStat.ino).not.toBe(backupStat.ino);
+    expect(primaryStat.nlink).toBe(1n);
+    expect(backupStat.nlink).toBe(1n);
+
+    // Same 7-byte in-place corruption must never overwrite the good backup.
+    await writeFile(path, '{"v":!!', 'utf8');
+    await writeFileAtomic(path, '{"v":3}');
+    expect(await readFile(path, 'utf8')).toBe('{"v":3}');
+    expect(await readFile(`${path}.bak`, 'utf8')).toBe('{"v":1}');
+  });
+
+  it('honors stateful isGood predicates, BOM/blank checks, and leaves .bak untouched on write failure', async () => {
+    const path = join(dir, 'custom.json');
+    let allow = true;
+    const isGood = () => allow;
+    await writeFileAtomic(path, '{"v":1}', { isGood });
+    await writeFileAtomic(path, '{"v":2}', { isGood });
+    expect(await readFile(`${path}.bak`, 'utf8')).toBe('{"v":1}');
+
+    allow = false;
+    await writeFileAtomic(path, '{"v":3}', { isGood });
+    expect(await readFile(`${path}.bak`, 'utf8')).toBe('{"v":1}');
+
+    // Blank BOM-only file must not replace a good backup.
+    await writeFile(path, '\uFEFF   \r\n', 'utf8');
+    await writeFileAtomic(path, '{"v":4}');
+    expect(await readFile(`${path}.bak`, 'utf8')).toBe('{"v":1}');
+
+    // A failing write before rename must leave primary, backup, and temp files clean.
+    await expect(writeFileAtomic(path, null as unknown as string)).rejects.toThrow();
+    expect(await readFile(path, 'utf8')).toBe('{"v":4}');
+    expect(await readFile(`${path}.bak`, 'utf8')).toBe('{"v":1}');
     expect((await readdir(dir)).filter((name) => name.includes('.tmp-'))).toEqual([]);
   });
 });
@@ -134,5 +177,20 @@ describe('readJsonWithBackup', () => {
     const path = join(dir, 'settings.json');
     await writeFile(path, '{ // hi\n "a": [1,], }');
     expect((await readJsonWithBackup(path, { parse: parseJsonc })).value).toEqual({ a: [1] });
+  });
+
+  it('falls back to .bak without quarantining primary when quarantineCorrupt is false', async () => {
+    const path = join(dir, 'state.json');
+    await writeFileAtomic(path, '{"v":1}');
+    await writeFileAtomic(path, '{"v":2}');
+    await writeFile(path, '{"v":', 'utf8');
+
+    const result = await readJsonWithBackup(path, { now, quarantineCorrupt: false });
+    expect(result.source).toBe('backup');
+    expect(result.value).toEqual({ v: 1 });
+    expect(result.corruptPath).toBeUndefined();
+    expect(result.error).toContain('could not be parsed');
+    expect(await readFile(path, 'utf8')).toBe('{"v":');
+    expect((await readdir(dir)).some((file) => file.includes('.corrupt-'))).toBe(false);
   });
 });
