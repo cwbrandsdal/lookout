@@ -259,7 +259,10 @@ export class TerminalManager {
       new ClipboardAddon(undefined, {
         // OSC 52: programs may write the clipboard (tmux, vim, ssh sessions) but never read it.
         readText: () => '',
-        writeText: (_selection, text) => navigator.clipboard.writeText(text).catch(() => undefined),
+        writeText: (_selection, text) => {
+          if (pane.pendingDrains || pane.exited || this.panes.get(paneId) !== pane) return;
+          return navigator.clipboard.writeText(text).catch(() => undefined);
+        },
       }),
     );
     let sixel = false;
@@ -626,6 +629,16 @@ export class TerminalManager {
     });
   }
 
+  private resetTerminal(pane: PaneTerminal): void {
+    this.clearPendingPresentation(pane);
+    pane.tracker.clear();
+    this.clearFind(pane.paneId);
+    pane.term.reset();
+    this.updateSticky(pane);
+    pane.win32 = false;
+    pane.encoder.releaseAll();
+  }
+
   private clearPendingPresentation(pane: PaneTerminal): void {
     pane.pendingPresentation = undefined;
     pane.stickyDirty = false;
@@ -852,11 +865,7 @@ export class TerminalManager {
     if (reused) {
       await new Promise<void>((resolve) => this.drainWrites(pane, resolve));
       if (!this.current(pane, generation)) return;
-      this.clearPendingPresentation(pane);
-      pane.tracker.clear();
-      this.updateSticky(pane);
-      pane.win32 = false;
-      pane.encoder.releaseAll();
+      this.resetTerminal(pane);
     }
     await this.startSession(pane, generation, launch, profile, buffer);
   }
@@ -946,15 +955,10 @@ export class TerminalManager {
     pane.replay = replay;
     const reset = () => {
       if (!this.current(pane, generation)) return;
-      this.clearPendingPresentation(pane);
-      pane.tracker.clear();
-      this.clearFind(paneId);
-      pane.term.reset();
-      this.updateSticky(pane);
+      this.resetTerminal(pane);
       pane.term.resize(session.cols, session.rows);
       if (session.unicodeVersion) this.loadUnicode(pane.term, session.unicodeVersion);
       pane.win32 = !pane.exited && Boolean(session.win32Input);
-      pane.encoder.releaseAll();
     };
     // Reset after any writes still queued on a reused xterm. Bind immediately
     // so the ordered tail cannot arrive while the listener is absent.
@@ -1122,13 +1126,7 @@ export class TerminalManager {
     // old scrollback and control sequences cannot bleed into the new session.
     await new Promise<void>((resolve) => this.drainWrites(pane, resolve));
     if (!this.current(pane, generation)) return;
-    this.clearPendingPresentation(pane);
-    pane.tracker.clear();
-    this.clearFind(paneId);
-    pane.term.reset();
-    this.updateSticky(pane);
-    pane.win32 = false;
-    pane.encoder.releaseAll();
+    this.resetTerminal(pane);
     await this.startSession(pane, generation, launch, profile);
   }
 

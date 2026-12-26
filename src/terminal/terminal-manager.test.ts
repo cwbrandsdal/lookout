@@ -49,6 +49,28 @@ afterEach(() => {
 });
 
 describe('terminal clipboard', () => {
+  it.each(['restart', 'host loss'])('discards stale OSC 52 on %s and accepts fresh writes', async (mode) => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const listen = vi.spyOn(manager.host, 'listen');
+    await manager.start('p', launch);
+    const pane = manager.ensure('p');
+    const done = vi.fn();
+    listen.mock.calls[0][1].onData('\x1b[?1049h\x1b[?2004h\x1b]52;c;b2xk\x07', done);
+    if (mode === 'host loss') {
+      manager.hostRestarted();
+      await manager.start('p', launch);
+    } else {
+      await manager.restart('p', launch);
+    }
+    expect(done).toHaveBeenCalledOnce();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(pane.term.buffer.active.type).toBe('normal');
+    expect(pane.term.modes.bracketedPasteMode).toBe(false);
+    await new Promise<void>((resolve) => listen.mock.calls[1][1].onData('\x1b]52;c;bmV3\x07', resolve));
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('new');
+  });
+
   it('normalizes mixed line endings, preserving empty rows, internal tabs and standalone CR', () => {
     const text = 'a  \tb \t \r\nc   \n \n🧪 \rtest\r\n\r\nlast \t';
     expect(formatCopiedText(text, true)).toBe('a  \tb\r\nc\r\n\r\n🧪 \rtest\r\n\r\nlast');
