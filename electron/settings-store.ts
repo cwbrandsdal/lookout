@@ -2,9 +2,13 @@
 // written atomically, and watched for external edits. Settings objects are
 // treated immutably: every change produces a new object.
 
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { watch, type FSWatcher } from 'node:fs';
-import { mkdir, readFile, rename } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import type { LookoutSettings } from '../src/shared/settings';
 import { createDefaultSettings, sanitizeSettings, sanitizeSettingsPatch } from '../src/shared/settings-defaults';
@@ -50,6 +54,33 @@ function errorMessage(error: unknown): string {
 
 const settingsFile = jsonObjectFile(parseJsonc);
 
+// Normal and administrator instances have independent queues but share this file.
+// Windows grants only one first pipe instance for a given name and releases it
+// on process exit. The pipe is just a lock. No settings travel through it.
+async function withSettingsLock<T>(path: string, operation: () => Promise<T>): Promise<T> {
+  if (process.platform !== 'win32') return operation();
+  const key = createHash('sha256').update(resolve(path).toLowerCase()).digest('hex');
+  const name = `\\\\.\\pipe\\lookout-settings-${key}`;
+  const deadline = Date.now() + 5_000;
+  for (let wait = 5; ; wait = Math.min(wait * 2, 100)) {
+    const lock = createServer((client) => client.destroy());
+    try {
+      lock.listen({ path: name, exclusive: true });
+      await once(lock, 'listening');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code !== 'EADDRINUSE' && code !== 'EACCES') || Date.now() >= deadline) throw error;
+      await delay(wait);
+      continue;
+    }
+    try {
+      return await operation();
+    } finally {
+      lock.close();
+    }
+  }
+}
+
 export class SettingsStore {
   readonly path: string;
   private readonly dir: string;
@@ -84,7 +115,9 @@ export class SettingsStore {
     await mkdir(dir, { recursive: true });
     const path = join(dir, SETTINGS_FILE_NAME);
     const warnings: string[] = [];
-    const read = await readJsonWithBackup(path, settingsFile);
+    // Recovery may move a corrupt primary aside. Don't hold the lock over
+    // potentially slow first-run shell detection, though.
+    const read = await withSettingsLock(path, () => readJsonWithBackup(path, settingsFile));
 
     let settings: LookoutSettings;
     let bytesToWrite: Buffer | null = null;
@@ -119,10 +152,15 @@ export class SettingsStore {
     if (bytesToWrite !== null) {
       store.canonical = bytesToWrite;
       try {
-        await writeFileAtomic(path, bytesToWrite, settingsFile);
+        await withSettingsLock(path, () => writeFileAtomic(path, bytesToWrite, { expected: null }));
         store.diskBytes = bytesToWrite;
       } catch (error) {
-        warnings.push(`Could not write ${path} (${errorMessage(error)}).`);
+        if (error instanceof FileChangedError) {
+          // Another instance or an editor created the file during detection.
+          await store.reloadFromDisk();
+        } else {
+          warnings.push(`Could not write ${path} (${errorMessage(error)}).`);
+        }
       }
     } else if (diskText !== undefined) {
       store.diskBytes = Buffer.from(diskText);
@@ -153,6 +191,8 @@ export class SettingsStore {
    */
   update(mutator: (draft: LookoutSettings) => void): Promise<LookoutSettings> {
     return this.enqueue(async () => {
+      // Imports and detection can start before a save in the other instance.
+      await this.reloadFromDisk();
       const draft = structuredClone(this.settings);
       mutator(draft);
       const { settings, warnings } = sanitizeSettings(draft);
@@ -164,6 +204,7 @@ export class SettingsStore {
   /** Full IPC snapshots already arrive as independent objects. Validate once inside the write queue. */
   replace(input: unknown): Promise<ReturnType<typeof sanitizeSettings>> {
     return this.enqueue(async () => {
+      await this.reloadFromDisk();
       const { settings, warnings } = sanitizeSettings(input, this.settings);
       await this.persist(settings, warnings);
       return { settings: this.settings, warnings };
@@ -190,10 +231,10 @@ export class SettingsStore {
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
-    const run = () => {
+    const run = () => withSettingsLock(this.path, () => {
       if (this.disposed) throw new Error('SettingsStore is disposed.');
       return operation();
-    };
+    });
     const result = this.queue.then(run, run);
     this.queue = result.catch(() => undefined);
     return result;
@@ -207,10 +248,10 @@ export class SettingsStore {
 
     // Reuse validation only for the exact bytes we previously read or wrote.
     // Editors may replace the file before the watcher gets its turn.
-    const expectedGood = this.diskBroken ? null : this.diskBytes;
-    if (this.diskBroken) await this.preserveBrokenFile();
+    const expected = this.diskBytes;
     try {
-      await writeFileAtomic(this.path, bytes, delta ? { expectedGood } : settingsFile);
+      if (this.diskBroken && expected) await this.preserveBrokenFile(expected);
+      await writeFileAtomic(this.path, bytes, { expected, backup: !this.diskBroken });
     } catch (error) {
       if (error instanceof FileChangedError) throw error;
       this.emitError({ kind: 'io', message: `Could not save ${this.path}: ${errorMessage(error)}` });
@@ -271,7 +312,7 @@ export class SettingsStore {
     if (this.reloadTimer) clearTimeout(this.reloadTimer);
     this.reloadTimer = setTimeout(() => {
       this.reloadTimer = null;
-      this.queue = this.queue.then(() => this.reloadFromDisk()).catch(() => undefined);
+      void this.enqueue(() => this.reloadFromDisk());
     }, this.debounceMs);
   }
 
@@ -313,15 +354,11 @@ export class SettingsStore {
     this.apply(settings, 'external', warnings);
   }
 
-  /** Before overwriting an external edit that does not parse, move it aside so it is not lost. */
-  private async preserveBrokenFile(): Promise<void> {
+  /** Keep the bytes that failed to parse. The user may already have repaired the live file. */
+  private async preserveBrokenFile(bytes: Buffer): Promise<void> {
     const target = `${this.path}${corruptFileSuffix(new Date())}`;
-    try {
-      await rename(this.path, target);
-      this.emitError({ kind: 'parse', message: `settings.json did not parse; your edited copy was saved as ${target}.` });
-    } catch (error) {
-      this.emitError({ kind: 'io', message: `Could not keep a copy of the unparseable settings.json: ${errorMessage(error)}` });
-    }
+    await writeFileAtomic(target, bytes, { backup: false });
+    this.emitError({ kind: 'parse', message: `settings.json did not parse; your edited copy was saved as ${target}.` });
   }
 
   private apply(settings: LookoutSettings, source: SettingsChange['source'], warnings: string[], bytes = serialize(settings), delta?: SettingsDelta): void {

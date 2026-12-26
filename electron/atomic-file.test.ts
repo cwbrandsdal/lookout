@@ -59,12 +59,12 @@ describe('writeFileAtomic', () => {
     const path = join(dir, 'settings.json');
     await writeFile(path, '{"v":1}');
     await writeFileAtomic(path, '{"v":2}');
-    await expect(writeFileAtomic(path, '{"v":3}', { expectedGood: Buffer.from('{"v":1}') })).rejects.toThrow(FileChangedError);
-    await expect(writeFileAtomic(path, '{"v":3}', { expectedGood: null })).rejects.toThrow(FileChangedError);
+    await expect(writeFileAtomic(path, '{"v":3}', { expected: Buffer.from('{"v":1}') })).rejects.toThrow(FileChangedError);
+    await expect(writeFileAtomic(path, '{"v":3}', { expected: null })).rejects.toThrow(FileChangedError);
     expect(await readFile(path, 'utf8')).toBe('{"v":2}');
     expect(await readFile(path + '.bak', 'utf8')).toBe('{"v":1}');
     expect((await readdir(dir)).sort()).toEqual(['settings.json', 'settings.json.bak']);
-    await writeFileAtomic(path, '{"v":4}', { expectedGood: Buffer.from('{"v":2}') });
+    await writeFileAtomic(path, '{"v":4}', { expected: Buffer.from('{"v":2}') });
     expect(await readFile(path, 'utf8')).toBe('{"v":4}');
     expect(await readFile(path + '.bak', 'utf8')).toBe('{"v":2}');
   });
@@ -77,6 +77,20 @@ describe('writeFileAtomic', () => {
     await writeFileAtomic(path, '{"v":3}');
     expect(await readFile(`${path}.bak`, 'utf8')).toBe('{"v":1}');
     expect(await readFile(path, 'utf8')).toBe('{"v":3}');
+  });
+
+  it('checks quarantined bytes even when backup rotation is disabled', async () => {
+    const path = join(dir, 'settings.json');
+    await writeFile(path, '{"repaired":true}');
+    await writeFile(path + '.bak', '{"earlier":true}');
+    const options = { expected: Buffer.from('broken'), backup: false };
+    await expect(writeFileAtomic(path, '{}', options)).rejects.toThrow(FileChangedError);
+    expect(await readFile(path, 'utf8')).toBe('{"repaired":true}');
+    await writeFile(path, 'broken');
+    await writeFileAtomic(path, '{}', options);
+    expect(await readFile(path, 'utf8')).toBe('{}');
+    expect(await readFile(path + '.bak', 'utf8')).toBe('{"earlier":true}');
+    expect((await readdir(dir)).sort()).toEqual(['settings.json', 'settings.json.bak']);
   });
 
   it('accepts JSONC as a good backup and honours custom checks / backup: false', async () => {

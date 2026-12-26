@@ -31,6 +31,45 @@ afterEach(async () => {
 });
 
 describe('revisioned Settings edits', () => {
+  it('rebases simultaneous edits from independent stores sharing one file', async () => {
+    const a = await open(undefined, false);
+    const b = await open(undefined, false);
+    const save = async (store: SettingsStore, edit: unknown) => {
+      const result = await store.patch(edit, store.revision);
+      if (!result.stale) return result;
+      return store.patch(edit, result.revision);
+    };
+    const results = await Promise.all([save(a, { gitStatus: false }), save(b, { font: { size: 21 } })]);
+    expect(results.every((result) => !result.stale && result.changed)).toBe(true);
+    expect(JSON.parse(await readFile(a.path, 'utf8'))).toMatchObject({ gitStatus: false, font: { size: 21 } });
+    const other = a.get().gitStatus ? a : b;
+    await other.update((draft) => { draft.terminal.scrollback = 6200; });
+    expect(other.get()).toMatchObject({ gitStatus: false, font: { size: 21 }, terminal: { scrollback: 6200 } });
+  });
+
+  it.runIf(process.platform === 'win32')('serializes independent read-modify-write queues as well as patches', async () => {
+    const a = await open(undefined, false);
+    const b = await open(undefined, false);
+    await Promise.all([
+      a.update((draft) => { draft.font.size += 1; }),
+      b.update((draft) => { draft.font.size += 2; }),
+    ]);
+    expect(JSON.parse(await readFile(a.path, 'utf8')).font.size).toBe(16);
+    expect(JSON.parse(await readFile(a.path + '.bak', 'utf8')).font.size).toBeOneOf([14, 15]);
+  });
+
+  it('rechecks a broken file before preserving it and leaves a repair in place', async () => {
+    const store = await open(undefined, false);
+    await writeFile(store.path, 'still editing');
+    expect(await store.patch({ gitStatus: false }, 0)).toEqual({ stale: true, revision: 0 });
+    const repaired = '// repaired\n{"font":{"size":21}}';
+    await writeFile(store.path, repaired);
+    expect(await store.patch({ gitStatus: false }, 0)).toEqual({ stale: true, revision: 1 });
+    expect(await readFile(store.path, 'utf8')).toBe(repaired);
+    expect(store.get().font.size).toBe(21);
+    expect((await readdir(dir)).some((name) => name.includes('corrupt'))).toBe(false);
+  });
+
   it('checks the revision inside the queue and returns the assigned profile id', async () => {
     const store = await open(undefined, false);
     const changes: SettingsChange[] = [];
@@ -126,6 +165,18 @@ describe('revisioned Settings edits', () => {
 });
 
 describe('SettingsStore.open', () => {
+  it('uses settings created by another instance during detection without replacing them', async () => {
+    const file = join(dir, 'settings.json');
+    const existing = '// existing\n{"font":{"size":25}}';
+    const store = await open(async () => {
+      await writeFile(file, existing);
+      return { gitStatus: false };
+    }, false);
+    expect(await readFile(file, 'utf8')).toBe(existing);
+    expect(store.get()).toMatchObject({ gitStatus: true, font: { size: 25 } });
+    expect(store.getLoadWarnings()).toEqual([]);
+  });
+
   it('uses an object backup before running detection when the primary is valid JSON of the wrong shape', async () => {
     const backup = '\uFEFF{ /* keep */ "font": { "size": 21 } }';
     await writeFile(join(dir, 'settings.json.bak'), backup);
