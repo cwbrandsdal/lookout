@@ -7,6 +7,7 @@ import type { ManagerHooks, TerminalManager } from './terminal-manager';
 
 const launch = { profileId: 'test', commandline: 'cmd', shellIntegration: true };
 let manager: TerminalManager;
+let onCommandFinished: ReturnType<typeof vi.fn>;
 
 function session(sessionId: string): SessionInfo {
   return {
@@ -28,9 +29,10 @@ beforeEach(async () => {
   const { TerminalManager } = await import('./terminal-manager');
   vi.stubGlobal('document', { createElement: () => ({ remove() {} }) });
   manager = new TerminalManager();
+  onCommandFinished = vi.fn();
   manager.init({
     settings: createDefaultSettings(), windowsBuild: 26100,
-    hooks: { isPaneVisible: () => true, closePane: vi.fn() } as unknown as ManagerHooks,
+    hooks: { isPaneVisible: () => true, closePane: vi.fn(), onCommandFinished } as unknown as ManagerHooks,
   });
   vi.spyOn(manager.host, 'kill').mockImplementation(() => {});
   vi.spyOn(manager.host, 'create').mockResolvedValue({ ok: true, session: session('new') });
@@ -223,5 +225,57 @@ describe('WebGL lifecycle', () => {
     manager.applySettings(createDefaultSettings(), () => undefined);
     expect(visible.webgl).toBeTruthy();
     expect(hidden.webgl).toBeNull();
+  });
+});
+
+describe('shell integration with a real renderer terminal', () => {
+  const osc = (value: string, code = 633) => '\x1b]' + code + ';' + value + '\x07';
+  const write = (data: string) => new Promise<void>((done) => manager.ensure('p').term.write(data, done));
+
+  it('preserves escaped commands and paths, ignores redraws and reports one completion', async () => {
+    const start = osc('A') + osc('P;Cwd=C:\\\\test;dir') + osc('B');
+    await write(start + start + osc('E;echo\\x3b more;nonce') + '> echo\r\n' + osc('C'));
+    expect(manager.debugInfo('p')?.commands).toBe(1);
+    expect(getState().runtime.p).toMatchObject({
+      commandRunning: true, currentCommand: 'echo; more', cwd: 'C:\\test;dir', integrated: true,
+    });
+    await write('alpha\r\nbeta\r\n' + osc('D;12;nonce') + osc('D;1') + osc('A', 133));
+    expect(onCommandFinished).toHaveBeenCalledOnce();
+    expect(manager.outputOf('p')).toBe('alpha\nbeta');
+    expect(getState().runtime.p).toMatchObject({
+      commandRunning: false, inputSincePrompt: false, lastCommand: { exitCode: 12, command: 'echo; more' },
+    });
+    expect(manager.ensure('p').term.markers).toHaveLength(3);
+    await write('\x1bc');
+    expect(manager.debugInfo('p')?.commands).toBe(0);
+    expect(manager.outputOf('p')).toBeNull();
+  });
+
+  it('keeps an outer command through alternate-screen prompts and across a scrollback trim', async () => {
+    const pane = manager.ensure('p');
+    pane.term.resize(80, 5);
+    pane.term.options.scrollback = 10;
+    await write(osc('A') + osc('E;build') + '\r\n' + osc('C') + '\x1b[?1049h');
+    await write(osc('A') + osc('E;alt') + osc('C') + osc('D;123'));
+    expect(getState().runtime.p.currentCommand).toBe('build');
+    expect(onCommandFinished).not.toHaveBeenCalled();
+    await write('\x1b[?1049l' + 'work\r\n'.repeat(30) + osc('D;0') + osc('A'));
+    expect(onCommandFinished).toHaveBeenCalledOnce();
+    expect(getState().runtime.p.lastCommand).toMatchObject({ command: 'build', exitCode: 0 });
+    expect(manager.outputOf('p')).toBeNull();
+    expect(manager.debugInfo('p')?.commands).toBe(1);
+    expect(pane.term.markers).toHaveLength(1);
+  });
+
+  it('finishes an unterminated record on the next prompt and clears markers before restart', async () => {
+    await write(osc('A', 133) + osc('E;first') + '\r\n' + osc('C', 133) + 'output\r\n' + osc('A', 133));
+    expect(manager.outputOf('p')).toBe('output');
+    expect(onCommandFinished).toHaveBeenCalledOnce();
+    const term = manager.ensure('p').term;
+    const old = [...term.markers];
+    await manager.restart('p', launch);
+    expect(manager.debugInfo('p')?.commands).toBe(0);
+    expect(old.length).toBeGreaterThan(0);
+    expect(old.every((marker) => marker.isDisposed)).toBe(true);
   });
 });

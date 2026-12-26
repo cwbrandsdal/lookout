@@ -12,10 +12,11 @@ import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { UnicodeGraphemesAddon } from '@xterm/addon-unicode-graphemes';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
-import { Terminal, type IDecoration, type IDisposable, type IMarker, type ITerminalOptions } from '@xterm/xterm';
+import { Terminal, type IDisposable, type ITerminalOptions } from '@xterm/xterm';
 
 import type { LaunchSpec, SessionInfo } from '../shared/host-protocol';
 import type { LookoutSettings, ProfileDefinition } from '../shared/settings';
+import { CommandTracker, type CommandRecord, type StickyCommand } from './command-tracker';
 import { HostClient } from './host-client';
 import { createFileLinkProvider, type FileLinkTarget } from './links';
 import { preparePaste } from './paste';
@@ -24,23 +25,7 @@ import { isLightScheme } from '../shared/color-schemes';
 import { Win32InputEncoder } from './win32-input';
 import { createRuntime, getState, patchRuntime, setState, type PaneRuntime } from '../state/store';
 
-export interface CommandRecord {
-  prompt: IMarker;
-  output?: IMarker;
-  end?: IMarker;
-  command?: string;
-  exitCode?: number;
-  startedAt?: number;
-  endedAt?: number;
-  decoration?: IDecoration;
-}
-
-export interface StickyCommand {
-  command: string;
-  exitCode?: number;
-  running: boolean;
-  promptLine: number;
-}
+export type { CommandRecord, StickyCommand };
 
 export interface FindState {
   resultIndex: number;
@@ -77,8 +62,7 @@ interface PaneTerminal {
   win32: boolean;
   encoder: Win32InputEncoder;
   suppressKeypress: boolean;
-  commands: CommandRecord[];
-  current: CommandRecord | null;
+  tracker: CommandTracker;
   fontDelta: number;
   profile?: ProfileDefinition;
   stopListening?: () => void;
@@ -89,7 +73,7 @@ interface PaneTerminal {
   stickyListeners: Set<(sticky: StickyCommand | null) => void>;
   findListeners: Set<(state: FindState) => void>;
   bellListeners: Set<() => void>;
-  lastSticky: string;
+  lastSticky: StickyCommand | null;
   // Invalidates pending restores and launches when a pane restarts.
   generation: number;
   adopting?: string;
@@ -104,7 +88,14 @@ const IDLE_WEBGL_MS = 15_000;
 const ESCAPE_CHARS = /\x1b|\x9b/g;
 
 function unescapeOsc633(value: string): string {
+  if (!value.includes('\\')) return value;
   return value.replace(/\\(\\|x([0-9a-fA-F]{2}))/g, (_match, _escaped: string, hex?: string) => (hex ? String.fromCharCode(parseInt(hex, 16)) : '\\'));
+}
+
+// OSC 633 carries the value after the event letter and may append a nonce.
+function firstArgument(data: string): string {
+  const end = data.indexOf(';', 2);
+  return end === -1 ? data.slice(2) : data.slice(2, end);
 }
 
 function fileUrlToPath(url: string): string | null {
@@ -244,8 +235,7 @@ export class TerminalManager {
       win32: false,
       encoder: new Win32InputEncoder(),
       suppressKeypress: false,
-      commands: [],
-      current: null,
+      tracker: new CommandTracker(term, formatDuration),
       fontDelta: 0,
       profile,
       disposables: [],
@@ -255,7 +245,7 @@ export class TerminalManager {
       stickyListeners: new Set(),
       findListeners: new Set(),
       bellListeners: new Set(),
-      lastSticky: '',
+      lastSticky: null,
       generation: 0,
       exited: false,
       startedAt: Date.now(),
@@ -345,6 +335,7 @@ export class TerminalManager {
     this.registerFileLinks(pane);
 
     term.onWriteParsed(() => {
+      pane.tracker.maintain();
       // A shell's own startup output (banner, first prompt) is not news.
       if (Date.now() - pane.startedAt < 3000) {
         return;
@@ -475,99 +466,53 @@ export class TerminalManager {
   }
 
   private handleShellIntegration(pane: PaneTerminal, data: string): boolean {
-    const [kind, ...rest] = data.split(';');
-    const { term } = pane;
-    const now = Date.now();
+    if (data.length > 1 && data[1] !== ';') return true;
+    if (data.startsWith('P;Cwd=')) {
+      this.setCwd(pane, unescapeOsc633(data.slice(6)));
+      return true;
+    }
+    const { tracker } = pane;
+    const buffer = pane.term.buffer.active;
+    // TUI markers in the alternate buffer do not belong to the outer shell.
+    if (buffer.type !== 'normal') return true;
 
-    switch (kind) {
+    switch (data[0]) {
       case 'A': {
-        if (pane.current && !pane.current.end) {
-          // Prompt without a D (e.g. cmd): close the previous record here.
-          pane.current.end = term.registerMarker(0);
-          pane.current.endedAt = now;
-          this.finishCommand(pane, pane.current);
-        }
-        const record: CommandRecord = { prompt: term.registerMarker(0) };
-        record.prompt.onDispose(() => {
-          pane.commands = pane.commands.filter((entry) => entry !== record);
-        });
-        pane.current = record;
-        pane.commands.push(record);
-        if (pane.commands.length > 2000) {
-          pane.commands.splice(0, pane.commands.length - 2000);
-        }
-        patchRuntime(pane.paneId, { integrated: true, inputSincePrompt: false, commandRunning: false });
-        return true;
+        const current = tracker.current;
+        const redraw = current && !current.command && !current.output && current.prompt.line === buffer.baseY + buffer.cursorY;
+        // Some shells start the next prompt without emitting D.
+        const closed = current && !current.end && !redraw ? tracker.endCurrent(Date.now()) : null;
+        this.finishCommand(pane, closed, { integrated: true, inputSincePrompt: false, commandRunning: false, currentCommand: undefined });
+        tracker.beginPrompt();
+        break;
       }
-      case 'B':
-        return true;
       case 'C': {
-        const record = pane.current;
-        if (record) {
-          record.output = term.registerMarker(0);
-          record.startedAt = now;
-        }
+        const now = Date.now();
+        const record = tracker.beginOutput(now);
         patchRuntime(pane.paneId, { commandRunning: true, commandStartedAt: now, currentCommand: record?.command });
-        return true;
+        break;
       }
       case 'D': {
-        const record = pane.current;
-        const exitCode = rest[0] !== undefined && rest[0] !== '' ? Number(rest[0]) : undefined;
-        if (record && !record.end) {
-          record.end = term.registerMarker(0);
-          record.exitCode = Number.isFinite(exitCode) ? exitCode : undefined;
-          record.endedAt = now;
-          this.finishCommand(pane, record);
-        }
-        patchRuntime(pane.paneId, { commandRunning: false, currentCommand: undefined });
-        return true;
+        const value = firstArgument(data);
+        const record = tracker.endCurrent(Date.now(), value ? Number(value) : undefined);
+        this.finishCommand(pane, record, { commandRunning: false, currentCommand: undefined });
+        break;
       }
-      case 'E': {
-        if (pane.current) {
-          pane.current.command = unescapeOsc633(rest[0] ?? '');
-        }
-        return true;
-      }
-      case 'P': {
-        const property = rest.join(';');
-        if (property.startsWith('Cwd=')) {
-          this.setCwd(pane, unescapeOsc633(property.slice(4)));
-        }
-        return true;
-      }
-      default:
-        return true;
+      case 'E':
+        tracker.setCommand(unescapeOsc633(firstArgument(data)));
+        break;
     }
+    return true;
   }
 
-  private finishCommand(pane: PaneTerminal, record: CommandRecord): void {
-    const ran = Boolean(record.output || record.command);
-    if (!ran) {
+  private finishCommand(pane: PaneTerminal, record: CommandRecord | null, patch: Partial<PaneRuntime>): void {
+    if (!record || (!record.output && !record.command)) {
+      patchRuntime(pane.paneId, patch);
       return;
     }
-
-    const failed = record.exitCode !== undefined && record.exitCode !== 0;
-    const color = failed ? '#f26d78' : record.exitCode === undefined ? '#6b7586' : '#5fbf7a';
-    try {
-      record.decoration?.dispose();
-      record.decoration = pane.term.registerDecoration({
-        marker: record.prompt,
-        x: 0,
-        width: 1,
-        layer: 'top',
-        overviewRulerOptions: { color, position: 'left' },
-      });
-      record.decoration?.onRender((element) => {
-        element.classList.add('cmd-mark', failed ? 'cmd-mark--error' : record.exitCode === undefined ? 'cmd-mark--unknown' : 'cmd-mark--ok');
-        element.title = `${record.command ?? 'Command'}${record.exitCode !== undefined ? ` — exit ${record.exitCode}` : ''}${
-          record.startedAt && record.endedAt ? ` · ${formatDuration(record.endedAt - record.startedAt)}` : ''
-        }`;
-      });
-    } catch {
-      // Decorations are cosmetic.
-    }
-
+    pane.tracker.decorateCommand(record, pane.host.isConnected);
     patchRuntime(pane.paneId, {
+      ...patch,
       lastCommand: {
         command: record.command,
         exitCode: record.exitCode,
@@ -731,6 +676,7 @@ export class TerminalManager {
     pane.adopting = undefined;
     if (!result.ok) return 'missing';
 
+    pane.tracker.clear();
     pane.term.reset();
     pane.term.resize(Math.max(2, result.session.cols), Math.max(2, result.session.rows));
     if (result.snapshot) {
@@ -821,10 +767,8 @@ export class TerminalManager {
     // old scrollback and OSC sequences cannot bleed into the new session.
     await new Promise<void>((resolve) => pane.term.write('', resolve));
     if (!this.current(pane, generation)) return;
+    pane.tracker.clear();
     pane.term.reset();
-    pane.commands.forEach((record) => record.decoration?.dispose());
-    pane.commands = [];
-    pane.current = null;
     pane.win32 = false;
     pane.encoder.releaseAll();
     await this.start(paneId, launch, profile);
@@ -849,6 +793,7 @@ export class TerminalManager {
         // ignore
       }
     });
+    pane.tracker.clear();
     if (pane.opened) pane.term.blur();
     this.clearWebglTimers(pane);
     // Terminal.dispose owns its addons. Disposing WebGL first would build a
@@ -896,6 +841,7 @@ export class TerminalManager {
       });
     }
 
+    pane.tracker.materializeDecorations();
     this.enableWebgl(pane);
     this.layout(paneId);
     pane.term.refresh(0, Math.max(0, pane.term.rows - 1));
@@ -1181,6 +1127,7 @@ export class TerminalManager {
       return;
     }
     pane.term.clear();
+    pane.tracker.maintain();
     // Ask the shell to redraw its prompt (Ctrl+L) when nothing is running.
     const runtime = getState().runtime[paneId];
     if (pane.sessionId && runtime && !runtime.commandRunning && pane.term.buffer.active.type === 'normal') {
@@ -1243,26 +1190,11 @@ export class TerminalManager {
       return false;
     }
 
-    const lines = pane.commands.map((record) => record.prompt.line).filter((line) => line >= 0);
-    if (!lines.length) {
-      return false;
-    }
-
-    const top = pane.term.buffer.active.viewportY;
-    const target = direction < 0 ? [...lines].reverse().find((line) => line < top) : lines.find((line) => line > top);
-    if (target === undefined) {
-      if (direction > 0) {
-        pane.term.scrollToBottom();
-        return true;
-      }
-      return true;
-    }
-    pane.term.scrollToLine(target);
+    const { hasCommands, targetLine } = pane.tracker.findJumpTarget(pane.term.buffer.active.viewportY, direction);
+    if (!hasCommands) return false;
+    if (targetLine !== undefined) pane.term.scrollToLine(targetLine);
+    else if (direction > 0) pane.term.scrollToBottom();
     return true;
-  }
-
-  private lastCompleted(pane: PaneTerminal): CommandRecord | undefined {
-    return [...pane.commands].reverse().find((record) => record.output && record.end && record.output.line >= 0 && record.end.line >= 0);
   }
 
   outputOf(paneId: string, record?: CommandRecord): string | null {
@@ -1270,8 +1202,8 @@ export class TerminalManager {
     if (!pane) {
       return null;
     }
-    const target = record ?? this.lastCompleted(pane);
-    if (!target?.output || !target.end) {
+    const target = record ?? pane.tracker.lastCompleted();
+    if (!target?.output || !target.end || target.output.line < 0 || target.end.line < 0 || pane.term.buffer.active.type !== 'normal') {
       return null;
     }
 
@@ -1302,8 +1234,8 @@ export class TerminalManager {
 
   selectLastOutput(paneId: string): boolean {
     const pane = this.panes.get(paneId);
-    const record = pane ? this.lastCompleted(pane) : undefined;
-    if (!pane || !record?.output || !record.end) {
+    const record = pane?.tracker.lastCompleted();
+    if (!pane || !record?.output || !record.end || pane.term.buffer.active.type !== 'normal') {
       return false;
     }
     pane.term.selectLines(record.output.line, Math.max(record.output.line, record.end.line - 1));
@@ -1316,27 +1248,13 @@ export class TerminalManager {
     }
 
     const buffer = pane.term.buffer.active;
-    let sticky: StickyCommand | null = null;
-    if (buffer.type === 'normal' && buffer.viewportY < buffer.baseY) {
-      const top = buffer.viewportY;
-      for (let index = pane.commands.length - 1; index >= 0; index -= 1) {
-        const record = pane.commands[index];
-        if (record.prompt.line < 0 || record.prompt.line >= top) {
-          continue;
-        }
-        const endLine = record.end?.line ?? Number.POSITIVE_INFINITY;
-        if (record.command && endLine > top) {
-          sticky = { command: record.command, exitCode: record.exitCode, running: !record.end, promptLine: record.prompt.line };
-        }
-        break;
-      }
-    }
-
-    const key = sticky ? `${sticky.promptLine}|${sticky.exitCode}|${sticky.running}` : '';
-    if (key === pane.lastSticky) {
-      return;
-    }
-    pane.lastSticky = key;
+    const sticky = buffer.type === 'normal' && buffer.viewportY < buffer.baseY
+      ? pane.tracker.findSticky(buffer.viewportY)
+      : null;
+    const last = pane.lastSticky;
+    if (last === sticky || (last && sticky && last.promptLine === sticky.promptLine && last.command === sticky.command
+      && last.exitCode === sticky.exitCode && last.running === sticky.running)) return;
+    pane.lastSticky = sticky;
     pane.stickyListeners.forEach((listener) => listener(sticky));
   }
 
@@ -1345,7 +1263,11 @@ export class TerminalManager {
     if (!pane) {
       return () => {};
     }
+    // A remounted pane may still be scrolled to exactly the same command.
+    if (!pane.stickyListeners.size) pane.lastSticky = null;
     pane.stickyListeners.add(listener);
+    if (pane.stickyListeners.size === 1) this.updateSticky(pane);
+    else listener(pane.lastSticky);
     return () => pane.stickyListeners.delete(listener);
   }
 
@@ -1442,7 +1364,7 @@ export class TerminalManager {
       ? {
           win32: pane.win32,
           sessionId: pane.sessionId,
-          commands: pane.commands.length,
+          commands: pane.tracker.count,
           webgl: Boolean(pane.webgl),
           cols: pane.term.cols,
           rows: pane.term.rows,
