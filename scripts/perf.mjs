@@ -18,6 +18,7 @@ const { values } = parseArgs({
     tabs: { type: 'string', default: '8' },
     panes: { type: 'string', default: '1' },
     lines: { type: 'string', default: '4000' },
+    producer: { type: 'string', default: 'type' },
     cycles: { type: 'string', default: '3' },
     gpu: { type: 'string', default: 'auto' },
     idle: { type: 'string', default: '0' },
@@ -37,6 +38,7 @@ assert.ok([tabs, panes, lines, cycles, idle, soak, switches, keys].every(Number.
 assert.ok(tabs > 0 && panes > 0 && panes <= 8 && tabs * panes <= 128);
 assert.ok(lines > 0 && lines <= 200_000 && cycles > 0 && idle >= 0 && soak >= 0 && switches >= 0);
 assert.ok(keys >= 0 && keys <= 1000);
+assert.ok(['type', 'node'].includes(values.producer));
 assert.ok(['auto', 'off'].includes(values.gpu));
 assert.ok(!values['verify-package'] || values.exe, '--verify-package needs a packaged --exe');
 const total = tabs * panes;
@@ -48,7 +50,7 @@ for (const name of ['ELECTRON_RUN_AS_NODE', 'LOOKOUT_TEST_ELEVATED', 'LOOKOUT_TE
   delete env[name];
 }
 const round = (n) => Math.round(n * 100) / 100;
-const result = { tabs, panes, lines, cycles, switches, soak, gpu: values.gpu, idle, outputMs: [], tabSwitchMs: [], tabCommitMs: [], promptMs: [] };
+const result = { tabs, panes, lines, cycles, switches, soak, gpu: values.gpu, producer: values.producer, idle, outputMs: [], tabSwitchMs: [], tabCommitMs: [], promptMs: [] };
 const issues = [];
 let app;
 let page;
@@ -81,6 +83,9 @@ async function seed() {
     '\x1b[36mjob ' + String(i).padStart(6, '0') + '\x1b[0m  INFO  processed item with 64 bytes, status=OK\r\n').join('') + 'PERF-END\r\n';
   result.sourceBytes = Buffer.byteLength(data);
   await writeFile(path.join(userData, 'output.txt'), data);
+  if (values.producer === 'node') {
+    await writeFile(path.join(userData, 'emit.cjs'), "process.stdout.write(require('node:fs').readFileSync('output.txt'));\n");
+  }
 }
 
 async function metrics() {
@@ -251,7 +256,11 @@ async function cycle(index) {
   result.tabSwitchMs.push(await switchTab());
   const { ms: promptMs } = await command('echo PING-' + index);
   result.promptMs.push(promptMs);
-  const output = await command('type output.txt & echo DONE-' + index);
+  // cmd's type emits many small console writes. The optional Node producer
+  // delivers the same bytes in bulk, including process startup in the time.
+  // sendInput interprets backslash escapes in its command text.
+  const producer = values.producer === 'node' ? '"' + process.execPath.replaceAll('\\', '/') + '" emit.cjs' : 'type output.txt';
+  const output = await command(producer + ' & echo DONE-' + index);
   result.outputMs.push(output.ms);
   const verified = await page.evaluate(({ id, lines, index }) => {
     const debug = window.__lookoutDebug;
