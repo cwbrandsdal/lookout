@@ -1,20 +1,19 @@
+import type { RunningTransfer } from '../src/shared/host-protocol';
 import type { WindowSpec } from '../src/shared/session';
 import type { LookoutSettings } from '../src/shared/settings';
 import type { PtyHostClient } from './pty-host-client';
 import type { StateStore } from './state-store';
 
 type Store = Pick<StateStore, 'get' | 'setWindow' | 'removeWindow' | 'pushClosedTab' | 'flush' | 'saveBuffers'>;
-type LiveSessions = { ownerWindowId: string | null; paneId: string | null; exited: boolean }[];
-type Host = Pick<PtyHostClient, 'serialize' | 'disconnectWindow' | 'killAll'> & { list(timeoutMs: number): Promise<LiveSessions> };
+type Host = Pick<PtyHostClient, 'serialize' | 'disconnectWindow' | 'killAll' | 'retireTransfers'>;
 
 // A renderer can disappear before delivering an exit, or a shell can exit
 // after its final layout reply. Never infer that a transferred command is
 // still running from that reply alone. An unavailable host is unconfirmed.
-const TRANSFER_CHECK_MS = 150;
-function protectTransfers(spec: WindowSpec, moved: readonly string[], sessions: LiveSessions): WindowSpec {
+function protectTransfers(spec: WindowSpec, moved: readonly string[], sessions: RunningTransfer[]): WindowSpec {
   const unconfirmed = new Set(moved);
   for (const session of sessions) {
-    if (session.ownerWindowId === spec.id && session.paneId && !session.exited) unconfirmed.delete(session.paneId);
+    if (session.ownerWindowId === spec.id) unconfirmed.delete(session.paneId);
   }
   if (!unconfirmed.size) return spec;
   const tabs = spec.tabs.map((tab) => {
@@ -65,7 +64,7 @@ export class SessionPersistence {
     return this.closing.get(windowId)?.saved;
   }
 
-  /** Wait for close decisions, without blocking a tray reopen on disk or PTY replies. */
+  /** A tray reopen must see the final restore decision, including any moved panes. */
   pendingPolicy(): Promise<void[]> | undefined {
     const pending = [...this.closing.values()].flatMap((entry) => entry.policyReady ?? []);
     return pending.length ? Promise.all(pending) : undefined;
@@ -79,12 +78,17 @@ export class SessionPersistence {
     // pending settings write determines whether to keep the last window.
     policyReady ??= previous?.policyReady;
     let confirmed = spec;
-    if (moved?.length) {
-      policyReady = Promise.all([policyReady, this.host.list(TRANSFER_CHECK_MS)]).then(([, live]) => {
+    let captured: Promise<Snapshot> | undefined;
+    if (last && moved?.length && !previous) {
+      policyReady = Promise.resolve(policyReady).then(async () => {
+        if (!spec.tabs.length || !this.settings().window.restoreSession) return;
+        captured = this.capture([spec]);
+        await captured;
+        const live = await this.host.retireTransfers([spec.id], moved);
         confirmed = protectTransfers(spec, moved, live);
       });
     }
-    const begin = () => this.saveClose(confirmed, last, !!previous);
+    const begin = () => this.saveClose(confirmed, last, !!previous, captured);
     const saved = (policyReady ? policyReady.then(begin) : begin()).finally(() => {
       if (this.closing.get(spec.id)?.saved === saved) this.closing.delete(spec.id);
     });
@@ -92,7 +96,7 @@ export class SessionPersistence {
     return saved;
   }
 
-  private saveClose(spec: WindowSpec, last: boolean, previous: boolean): Promise<void> {
+  private saveClose(spec: WindowSpec, last: boolean, previous: boolean, snapshot?: Promise<Snapshot>): Promise<void> {
     const retain = last && spec.tabs.length > 0 && this.settings().window.restoreSession;
     if (retain) {
       this.state.setWindow(spec);
@@ -104,7 +108,7 @@ export class SessionPersistence {
     // A reopened window cannot connect until bootstrap has awaited pendingClose.
     // If it closes first, prune after the already queued capture without
     // touching the old host twice. Discarded windows can still own old files.
-    const captured = previous ? Promise.resolve([]) : this.capture(retain ? [spec] : [])
+    const captured = previous ? Promise.resolve([]) : (snapshot ?? this.capture(retain ? [spec] : []))
       .finally(() => this.host.disconnectWindow(spec.id, true));
     return this.save(captured);
   }
@@ -113,13 +117,19 @@ export class SessionPersistence {
     // All closes must have posted their captures before kill-all.
     const pending = this.pendingPolicy();
     if (pending) await pending;
-    if (moved.length) {
-      const live = await this.host.list(TRANSFER_CHECK_MS);
-      open = open.map((spec) => protectTransfers(spec, moved, live));
-    }
     const { restoreSession } = this.settings().window;
     const retained = open.filter((spec) => spec.kind === 'quake' || restoreSession);
-    for (const spec of retained) this.state.setWindow(spec);
+    const active = retained.filter((spec) => !this.closing.has(spec.id));
+    const captured = this.capture(active);
+    // A live list taken before capture could authorize replay of a command
+    // that actually finished while a mirror was draining. Retire only after
+    // the capture, even when the user has disabled scrollback restoration.
+    let live: RunningTransfer[] = [];
+    if (moved.length && active.length) {
+      await captured;
+      live = await this.host.retireTransfers(active.map((spec) => spec.id), moved);
+    }
+    for (const spec of retained) this.state.setWindow(moved.length ? protectTransfers(spec, moved, live) : spec);
     if (!restoreSession) {
       for (const spec of this.state.get().windows) {
         if (spec.kind === 'normal') this.state.removeWindow(spec.id);
@@ -129,7 +139,6 @@ export class SessionPersistence {
     // capture() posts on the same FIFO as kill-all. The host replies to
     // accepted captures (including tray closes) before starting shutdown
     // cleanup, which can still run alongside the writes to disk.
-    const captured = this.capture(retained.filter((spec) => !this.closing.has(spec.id)));
     const saved = this.save(captured);
     await Promise.all([saved, this.host.killAll()]);
   }

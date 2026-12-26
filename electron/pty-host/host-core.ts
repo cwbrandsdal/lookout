@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { detectShellKind, detectShellKindFromCommandLine, expandEnvVars, getEnv } from '../../src/shared/commandline';
 import { SERIALIZE_TIMEOUT_MS } from '../../src/shared/host-protocol';
-import type { HostToMain, HostToRenderer, LaunchSpec, SessionInfo } from '../../src/shared/host-protocol';
+import type { HostToMain, HostToRenderer, LaunchSpec, RunningTransfer, SessionInfo } from '../../src/shared/host-protocol';
 import type { HandoffOffer, HandoffServer, PtyLike, ShellLaunch, ShellLaunchInput } from '../../src/shared/pty';
 import type { UnicodeVersion } from '../../src/shared/settings';
 import { killProcessTree } from './process-tree';
@@ -274,6 +274,9 @@ export class PtyHost {
       case 'transfer-sessions':
         this.transferSessions(message);
         break;
+      case 'retire-transfers':
+        this.retireTransfers(message);
+        break;
       case 'disconnect-window':
         this.disconnectWindow(message);
         break;
@@ -410,6 +413,23 @@ export class PtyHost {
       session.ownerWindowId = windowId;
       session.detach();
     }
+  }
+
+  private retireTransfers({ requestId, windowIds, paneIds }: Message): void {
+    if (typeof requestId !== 'string' || !Array.isArray(windowIds) || !Array.isArray(paneIds)) return;
+    const owners = new Set(windowIds);
+    const panes = new Set(paneIds);
+    const running: RunningTransfer[] = [];
+    // No await between checking exit and removing the session from service.
+    // An earlier list reply could still be in flight when a command finishes.
+    for (const session of this.sessions.values()) {
+      const { ownerWindowId, paneId } = session;
+      if (!ownerWindowId || !owners.has(ownerWindowId) || !paneId || !panes.has(paneId)) continue;
+      if (!session.exited) running.push({ ownerWindowId, paneId });
+      session.detach();
+      this.retire(session);
+    }
+    this.postToMain({ type: 'transfers-retired', requestId, running });
   }
 
   private disconnectWindow(message: Message): void {

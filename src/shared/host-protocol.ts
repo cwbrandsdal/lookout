@@ -120,6 +120,8 @@ export type MainToHost =
   /** The window is gone. `killSessions: false` keeps its sessions alive (e.g. tab moved / app quitting with serialization done). */
   | { type: 'disconnect-window'; windowId: string; killSessions: boolean }
   | { type: 'transfer-sessions'; fromWindowId: string; windowId: string; sessionIds: string[] }
+  /** After the final snapshot, retire these panes and report which were still running. */
+  | { type: 'retire-transfers'; requestId: string; windowIds: string[]; paneIds: readonly string[] }
   | { type: 'serialize'; requestId: string; scrollbackLines: number; windowIds?: string[]; paneIds?: string[]; deadlineMs?: number }
   | { type: 'list'; requestId: string }
   | { type: 'kill-all'; requestId: string }
@@ -135,9 +137,15 @@ export interface SerializedBuffer {
   data: string;
 }
 
+export interface RunningTransfer {
+  ownerWindowId: string;
+  paneId: string;
+}
+
 export type HostToMain =
   | { type: 'ready' }
   | { type: 'serialize-result'; requestId: string; buffers: SerializedBuffer[] }
+  | { type: 'transfers-retired'; requestId: string; running: RunningTransfer[] }
   | { type: 'list-result'; requestId: string; sessions: Array<SessionInfo & { ownerWindowId: string | null }> }
   | { type: 'kill-all-result'; requestId: string }
   /** A console was handed to Lookout by Windows; main picks a window, which then sends `attach`. */

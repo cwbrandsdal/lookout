@@ -36,6 +36,18 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); });
 
 describe('PTY host shutdown', () => {
+  it('treats an unanswered transfer retirement as stopped within the quit budget', async () => {
+    const { client, child } = setup();
+    const waiting = client.retireTransfers(['w'], ['p']);
+    expect(child.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+      type: 'retire-transfers', paneIds: ['p'], windowIds: ['w'],
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(await waiting).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+    client.dispose();
+  });
+
   it('releases failed transfers and reconnects only surviving windows after an early host loss', async () => {
     const { client, child } = setup();
     const contents = { isDestroyed: () => false, postMessage: vi.fn() };

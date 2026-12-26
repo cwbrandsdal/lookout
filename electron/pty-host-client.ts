@@ -2,7 +2,7 @@ import { MessageChannelMain, utilityProcess, type UtilityProcess, type WebConten
 
 import { HOST_PORT_MESSAGE } from '../src/shared/ipc';
 import { SERIALIZE_TIMEOUT_MS } from '../src/shared/host-protocol';
-import type { HostToMain, MainToHost, SerializedBuffer, SessionInfo } from '../src/shared/host-protocol';
+import type { HostToMain, MainToHost, RunningTransfer, SerializedBuffer, SessionInfo } from '../src/shared/host-protocol';
 import type { UnicodeVersion } from '../src/shared/settings';
 import { paths } from './paths';
 
@@ -94,6 +94,7 @@ export class PtyHostClient {
         this.onHandoff(message.session);
         return;
       case 'serialize-result':
+      case 'transfers-retired':
       case 'list-result':
       case 'kill-all-result': {
         const entry = this.pending.get(message.requestId);
@@ -182,6 +183,11 @@ export class PtyHostClient {
     this.post({ type: 'transfer-sessions', fromWindowId, windowId, sessionIds });
   }
 
+  async retireTransfers(windowIds: string[], paneIds: readonly string[]): Promise<RunningTransfer[]> {
+    const result = await this.request((requestId) => ({ type: 'retire-transfers', requestId, windowIds, paneIds }), 150);
+    return result?.type === 'transfers-retired' ? result.running : [];
+  }
+
   disconnectWindow(windowId: string, killSessions: boolean): void {
     this.windows.delete(windowId);
     this.post({ type: 'disconnect-window', windowId, killSessions });
@@ -196,8 +202,8 @@ export class PtyHostClient {
     return result?.type === 'serialize-result' ? result.buffers : null;
   }
 
-  async list(timeoutMs = REQUEST_TIMEOUT_MS): Promise<ListedSession[]> {
-    const result = await this.request((requestId) => ({ type: 'list', requestId }), timeoutMs);
+  async list(): Promise<ListedSession[]> {
+    const result = await this.request((requestId) => ({ type: 'list', requestId }));
     return result?.type === 'list-result' ? result.sessions : [];
   }
 

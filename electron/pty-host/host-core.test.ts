@@ -180,6 +180,23 @@ describe('PtyHost create', () => {
 });
 
 describe('PtyHost retirement', () => {
+  it('reports only still-live moved panes and retires them before the reply can reach main', async () => {
+    const h = harness();
+    const port = h.connect('w');
+    const live = await h.create(port, { paneId: 'live' });
+    const stopped = await h.create(port, { paneId: 'stopped' });
+    const other = await h.create(h.connect('other'), { paneId: 'unrelated' });
+    const keep = await h.create(port, { paneId: 'new' });
+    h.ptys[1].emitExit(7);
+    const retired = h.mainRequest({
+      type: 'retire-transfers', windowIds: ['w'], paneIds: ['live', 'stopped', 'missing', 'unrelated'],
+    }, 'transfers-retired');
+    expect(h.host.sessionIds).toEqual([other.sessionId, keep.sessionId]);
+    expect((await retired).running).toEqual([{ ownerWindowId: 'w', paneId: 'live' }]);
+    expect(h.killedTrees).toEqual([live.pid]);
+    expect(h.host.getSession(stopped.sessionId)).toBeUndefined();
+  });
+
   it.each(['exit', 'disconnect', 'dispose'])('tracks a retired shell after kill returns until %s', async (end) => {
     const h = harness();
     const port = h.connect('w');
