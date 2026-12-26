@@ -78,6 +78,7 @@ interface PaneTerminal {
   generation: number;
   adopting?: string;
   creating?: Promise<unknown>;
+  replay?: { tailChars: number };
   exited: boolean;
   /** When the current shell was started (its startup banner/prompt is not "activity"). */
   startedAt: number;
@@ -600,9 +601,28 @@ export class TerminalManager {
     pane.stopListening?.();
     pane.sessionId = sessionId;
     pane.stopListening = this.host.listen(sessionId, {
-      onData: (data, done) => pane.term.write(data, done),
+      onData: (data, done) => {
+        const replay = pane.replay;
+        if (replay && replay.tailChars > 0) {
+          replay.tailChars -= data.length;
+          if (replay.tailChars <= 0) {
+            pane.term.write(data, () => {
+              this.finishReplay(pane, replay);
+              done();
+            });
+            return;
+          }
+        }
+        pane.term.write(data, done);
+      },
       onExit: (exitCode) => this.handleExit(pane, exitCode),
     });
+  }
+
+  private finishReplay(pane: PaneTerminal, replay: { tailChars: number }): void {
+    if (this.panes.get(pane.paneId) !== pane || pane.replay !== replay) return;
+    pane.replay = undefined;
+    this.layout(pane.paneId);
   }
 
   private currentSize(pane: PaneTerminal): { cols: number; rows: number } {
@@ -700,11 +720,17 @@ export class TerminalManager {
 
     pane.tracker.clear();
     pane.term.reset();
-    pane.term.resize(Math.max(2, result.session.cols), Math.max(2, result.session.rows));
-    if (result.snapshot) {
-      pane.term.write(result.snapshot);
-    }
+    pane.term.resize(Math.max(2, result.session.cols), Math.max(1, result.session.rows));
+    pane.win32 = result.session.win32Input ?? false;
+    pane.encoder.releaseAll();
+    // xterm writes are asynchronous. Bind before the first tail message,
+    // but defer fitting until the last byte produced at the old size parses.
+    const replay = { tailChars: result.tailChars ?? 0 };
+    pane.replay = result.snapshot || replay.tailChars ? replay : undefined;
     this.bindSession(pane, result.session);
+    if (result.snapshot) {
+      pane.term.write(result.snapshot, replay.tailChars ? undefined : () => this.finishReplay(pane, replay));
+    }
     // The host still sends buffered data and then exit, even if the shell
     // exited during the snapshot. Stay subscribed until that ordered exit.
     return 'attached';
@@ -757,6 +783,7 @@ export class TerminalManager {
       const previous = runtime[pane.paneId];
       if (!previous || (!pane.sessionId && !pane.adopting && previous.status !== 'starting')) continue;
       pane.generation++;
+      pane.replay = undefined;
       pane.stopListening?.();
       pane.stopListening = undefined;
       pane.sessionId = pane.adopting = undefined;
@@ -783,6 +810,7 @@ export class TerminalManager {
     const generation = ++pane.generation;
     const sessionId = this.sessionIdOf(paneId);
     this.reserved.delete(paneId);
+    pane.replay = undefined;
     pane.stopListening?.();
     pane.stopListening = undefined;
     pane.sessionId = pane.adopting = undefined;
@@ -948,7 +976,7 @@ export class TerminalManager {
   /** Fits the terminal to its container and syncs the pty size (debounced). */
   layout(paneId: string): void {
     const pane = this.panes.get(paneId);
-    if (!pane || !pane.opened || !pane.host.isConnected || pane.host.clientWidth < 10 || pane.host.clientHeight < 10) {
+    if (!pane || pane.replay || !pane.opened || !pane.host.isConnected || pane.host.clientWidth < 10 || pane.host.clientHeight < 10) {
       return;
     }
 

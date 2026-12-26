@@ -11,6 +11,7 @@ import { FLOW_HIGH_WATERMARK, FLOW_LOW_WATERMARK } from '../../src/shared/host-p
 import type { HostToRenderer, SessionInfo } from '../../src/shared/host-protocol';
 import type { PtyLike } from '../../src/shared/pty';
 import type { ShellKind } from '../../src/shared/settings';
+import { MirrorQueue, type OutputBatch } from './mirror-queue';
 
 export type LogLevel = 'info' | 'warn' | 'error';
 export type Logger = (level: LogLevel, message: string) => void;
@@ -23,7 +24,8 @@ export interface OutputPort {
 /** Flush batched output after this long... */
 export const OUTPUT_FLUSH_MS = 4;
 /** ...or once this many characters are pending. */
-export const OUTPUT_FLUSH_CHARS = 256 * 1024;
+export const OUTPUT_FLUSH_CHARS = 64 * 1024;
+const INTERACTIVE_MS = 45;
 // The mirror parses asynchronously; xterm discards writes above 50 MB pending.
 const MIRROR_HIGH_WATERMARK = 2_000_000;
 const MIRROR_LOW_WATERMARK = 200_000;
@@ -64,6 +66,23 @@ function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;
 }
 
+// SerializeAddon captures the screen, but a cut can also land between the
+// bytes of a CSI (including ConPTY's startup DA1) or a surrogate pair. Replay
+// only an unfinished prefix. Never replay complete controls or OSC payloads.
+function replayPrefix(previous: string, data: string): string {
+  const last = data.charCodeAt(data.length - 1);
+  if (isHighSurrogate(last)) return data.slice(-1);
+  if ((last < 0x20 && last !== 0x1b) || (last > 0x3f && last !== 0x5b && last !== 0x9b)) return '';
+  const tail = data.length >= 256 ? data.slice(-256) : previous + data;
+  const start = Math.max(tail.lastIndexOf('\x1b'), tail.lastIndexOf('\x9b'));
+  if (start < 0 || tail.length - start > 256) return '';
+  const suffix = tail.slice(start);
+  if (suffix.startsWith('\x1b[') || suffix.startsWith('\x9b')) {
+    return /^[ -?]*$/.test(suffix.slice(suffix[0] === '\x1b' ? 2 : 1)) ? suffix : '';
+  }
+  return /^[ -/]*$/.test(suffix.slice(1)) ? suffix : '';
+}
+
 export interface SessionOptions {
   id: string;
   kind: 'shell' | 'handoff';
@@ -90,13 +109,13 @@ export interface SessionOptions {
 }
 
 interface PendingAttach {
+  prefix: string;
   port: OutputPort;
   requestId: string;
   /** Size requested by the attaching renderer; applied after the snapshot. */
   cols: number;
   rows: number;
-  /** Output that arrived after the snapshot point. */
-  buffer: string;
+  replied?: boolean;
 }
 
 export class Session {
@@ -121,14 +140,28 @@ export class Session {
   private readonly terminal: HeadlessTerminalType;
   private readonly serializer: SerializeAddonInstance;
   private readonly subscriptions: Array<{ dispose(): void }> = [];
+  private readonly mirror: MirrorQueue;
+  private currentCols: number;
+  private currentRows: number;
+  private win32Input = false;
   private readonly mirrorWaiters = new Set<() => void>();
+  private disposeAfterSave = false;
+  private exitReported = false;
   private readonly killTree: (pid: number) => Promise<void>;
   private readonly log: Logger;
   private readonly onExitCallback: (session: Session) => void;
 
   private output = '';
+  private prefix = '';
+  private readonly outgoing: OutputBatch[] = [];
+  private unsent = 0;
+  private sending = false;
+  private interactiveUntil = 0;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
-  private inputQueue: string[] = [];
+  private flushImmediate: ReturnType<typeof setImmediate> | null = null;
+  private readonly inputQueue: string[] = [];
+  private inputOffset = 0;
+  private writingInput = false;
   private inputTimer: ReturnType<typeof setTimeout> | null = null;
   private closing = false;
   private killPromise: Promise<void> | null = null;
@@ -137,7 +170,6 @@ export class Session {
   // Flow control. `unacked` counts characters posted to the port but not yet acked.
   private unacked = 0;
   private rendererPaused = false;
-  private mirrorPending = 0;
   private mirrorPaused = false;
   private ptyPaused = false;
 
@@ -157,13 +189,15 @@ export class Session {
     this.onExitCallback = options.onExit;
 
     this.terminal = new HeadlessTerminal({
-      cols: isValidDimension(options.cols) ? options.cols : 80,
+      cols: isValidDimension(options.cols) ? Math.max(2, options.cols) : 80,
       rows: isValidDimension(options.rows) ? options.rows : 24,
       scrollback: Math.max(0, Math.floor(options.scrollback)),
       allowProposedApi: true,
       logLevel: 'off',
       ...(options.windowsBuild > 0 ? { windowsPty: { backend: 'conpty' as const, buildNumber: options.windowsBuild } } : {}),
     });
+    this.currentCols = this.terminal.cols;
+    this.currentRows = this.terminal.rows;
     this.serializer = new SerializeAddon();
     // The serialize addon is typed against @xterm/xterm's Terminal; headless is API compatible.
     this.terminal.loadAddon(this.serializer as unknown as Parameters<HeadlessTerminalType['loadAddon']>[0]);
@@ -174,24 +208,33 @@ export class Session {
       this.log('warn', `Unicode 11 widths unavailable in the mirror: ${describeError(error)}`);
     }
 
-    // Answers to terminal queries (DA1, DSR, ...). The attached renderer's xterm
-    // answers them itself, so the mirror only speaks while nobody is attached.
-    // node-pty's bundled ConPTY blocks shell startup until DA1 is answered.
+    this.mirror = new MirrorQueue(this.terminal, () => this.updatePause(), (error) => {
+      this.log('error', `Session ${this.id}: mirror update failed: ${describeError(error)}`);
+    });
+    // ConPTY may wait for DA1 before starting a shell. Answer queries only
+    // for bytes never posted to a renderer, even if ownership has changed.
     this.subscriptions.push(this.terminal.onData((reply) => {
-      if (!this.port && !this.exited && !this.disposed) {
-        this.writePty(reply);
-      }
+      if (this.mirror.replies && !this.exited && !this.disposed) this.writePty(reply);
     }));
+    // SerializeAddon does not include ConPTY's keyboard protocol in snapshots.
+    for (const final of ['h', 'l']) {
+      this.subscriptions.push(this.terminal.parser.registerCsiHandler({ prefix: '?', final }, (params) => {
+        if (params.some((param) => Array.isArray(param) ? param.includes(9001) : param === 9001)) {
+          this.win32Input = final === 'h';
+        }
+        return false;
+      }));
+    }
     this.subscriptions.push(this.pty.onData((data) => this.guard('pty data', () => this.handlePtyData(data))));
     this.subscriptions.push(this.pty.onExit((event) => this.guard('pty exit', () => this.handlePtyExit(event?.exitCode))));
   }
 
   get cols(): number {
-    return this.terminal.cols;
+    return this.currentCols;
   }
 
   get rows(): number {
-    return this.terminal.rows;
+    return this.currentRows;
   }
 
   get pid(): number {
@@ -209,7 +252,7 @@ export class Session {
 
   /** @internal Flow-control state, for tests and diagnostics. */
   get flowState(): { unacked: number; paused: boolean; mirrorPending: number } {
-    return { unacked: this.unacked, paused: this.ptyPaused, mirrorPending: this.mirrorPending };
+    return { unacked: this.unacked, paused: this.ptyPaused, mirrorPending: this.mirror.pending + this.output.length };
   }
 
   info(): SessionInfo {
@@ -221,8 +264,9 @@ export class Session {
       shellKind: this.shellKind,
       integrated: this.integrated,
       cwd: this.cwd,
-      cols: this.terminal.cols,
-      rows: this.terminal.rows,
+      cols: this.currentCols,
+      rows: this.currentRows,
+      ...(this.win32Input ? { win32Input: true } : {}),
       ...(this.title !== undefined ? { title: this.title } : {}),
       ...(this.commandLine !== undefined ? { commandLine: this.commandLine } : {}),
       createdAt: this.createdAt,
@@ -231,114 +275,90 @@ export class Session {
     };
   }
 
-  /**
-   * Seeds the mirror with scrollback the renderer restored before this shell
-   * started (session restore), so later snapshots (reload, tab moved to another
-   * window) still contain it. Must run before any pty output.
-   */
+  /** Restored bytes already went to the renderer. Never answer their queries. */
   primeMirror(data: string): void {
-    this.writeMirror(data, () => {});
+    if (this.disposed || !data) return;
+    this.enqueueChunks(data, true);
+    this.updatePause();
   }
 
-  /** Streams to `port` from the start (the session was created over it; no snapshot needed). */
+  /** Streams to the creating port. No snapshot is needed. */
   attachNew(port: OutputPort, windowId: string): void {
     this.ownerWindowId = windowId;
     this.port = port;
+    this.interactiveUntil = performance.now() + INTERACTIVE_MS;
     this.resetFlow();
   }
 
-  /**
-   * Transfers ownership to `port` and replies `attach-result` with an exact
-   * snapshot. Output that arrives before the snapshot point is in the
-   * snapshot; output after it is buffered and posted right after the result.
-   */
+  /** Cut the mirror at the exact point requested. A synchronous resume or
+   * a callback from the previous owner can only append data after that cut. */
   attach(port: OutputPort, windowId: string, paneId: string | null, requestId: string, cols: number, rows: number): void {
     if (this.disposed) {
       this.safePost(port, { type: 'attach-result', requestId, ok: false, error: 'The session has closed' });
       return;
     }
     const superseded = this.pendingAttach;
-    if (superseded) {
+    const samePort = this.port === port;
+    this.abandonOutput();
+    this.ownerWindowId = windowId;
+    if (paneId !== null) this.paneId = paneId;
+    this.port = port;
+    this.exitReported = false;
+    const token: PendingAttach = {
+      port, requestId, prefix: this.prefix,
+      cols: isValidDimension(cols) ? Math.max(2, cols) : this.cols,
+      rows: isValidDimension(rows) ? rows : this.rows,
+    };
+    this.pendingAttach = token;
+    this.mirror.enqueue(() => this.completeAttach(token));
+    // An ACK from the same port can still arrive for a previous batch.
+    if (!samePort) this.resetFlow();
+    else this.updatePause();
+    if (superseded && !superseded.replied) {
       this.safePost(superseded.port, {
-        type: 'attach-result',
-        requestId: superseded.requestId,
-        ok: false,
+        type: 'attach-result', requestId: superseded.requestId, ok: false, unconfirmed: true,
         error: 'The session was attached again before the snapshot completed',
       });
     }
-    // Unflushed output is already in the mirror, hence in the snapshot.
-    this.dropOutput();
-    this.ownerWindowId = windowId;
-    if (paneId !== null) {
-      this.paneId = paneId;
-    }
-    this.port = port;
-    this.resetFlow();
-
-    const token: PendingAttach = {
-      port,
-      requestId,
-      cols: isValidDimension(cols) ? cols : this.terminal.cols,
-      rows: isValidDimension(rows) ? rows : this.terminal.rows,
-      buffer: '',
-    };
-    this.pendingAttach = token;
-    // Callbacks run in write order: everything written before this point has
-    // been parsed when it fires, nothing written after it has.
-    this.writeMirror('', () => this.guard('attach snapshot', () => this.completeAttach(token)));
   }
 
-  /** Stops streaming (port replaced, closed or window gone). The pty keeps running. */
+  /** Stops streaming. The mirror keeps answering queries and recording output. */
   detach(): void {
-    const abandonedAttach = this.pendingAttach !== null;
-    this.dropOutput();
+    const pending = this.pendingAttach;
+    this.abandonOutput();
     this.pendingAttach = null;
     this.port = null;
     this.resetFlow();
-    if (abandonedAttach && this.exited && !this.disposed) {
-      // The exit was waiting for that snapshot; now it is simply kept and listed.
-      this.onExitCallback(this);
+    if (pending && !pending.replied) {
+      this.safePost(pending.port, {
+        type: 'attach-result', requestId: pending.requestId, ok: false, unconfirmed: true,
+        error: 'The session was detached before the snapshot completed',
+      });
     }
+    this.reportExit();
   }
 
   write(data: string): void {
-    if (this.disposed || this.exited || !data) {
-      return;
-    }
-    if (!this.inputQueue.length && data.length <= INPUT_CHUNK_CHARS) {
-      this.writePty(data);
-      return;
-    }
-    for (let offset = 0; offset < data.length;) {
-      let end = Math.min(offset + INPUT_CHUNK_CHARS, data.length);
-      if (end < data.length && isHighSurrogate(data.charCodeAt(end - 1))) {
-        end -= 1;
-      }
-      this.inputQueue.push(data.slice(offset, end));
-      offset = end;
-    }
-    this.drainInput();
+    if (this.disposed || this.exited || this.closing || !data) return;
+    this.inputQueue.push(data);
+    if (!this.writingInput && !this.inputTimer) this.drainInput();
   }
 
-  /** Applies a size to the pty and the mirror. Returns false for no-ops and invalid sizes. */
+  /** Apply PTY changes immediately and queue mirror changes behind earlier output. */
   resize(cols: number, rows: number): boolean {
-    if (this.disposed || !isValidDimension(cols) || !isValidDimension(rows)) {
-      return false;
-    }
+    if (this.disposed || !isValidDimension(cols) || !isValidDimension(rows)) return false;
+    cols = Math.max(2, cols);
     if (this.pendingAttach) {
-      // The snapshot must be taken at the size the attach result reports.
       this.pendingAttach.cols = cols;
       this.pendingAttach.rows = rows;
       return true;
     }
-    if (cols === this.terminal.cols && rows === this.terminal.rows) {
-      return false;
-    }
-    try {
-      this.terminal.resize(cols, rows);
-    } catch (error) {
-      this.log('warn', `Session ${this.id}: mirror resize failed: ${describeError(error)}`);
-    }
+    if (cols === this.cols && rows === this.rows) return false;
+    this.queueOutput();
+    this.currentCols = cols;
+    this.currentRows = rows;
+    this.mirror.enqueue(() => this.terminal.resize(cols, rows));
+    this.deliver();
     if (!this.exited) {
       try {
         this.pty.resize(cols, rows);
@@ -350,34 +370,34 @@ export class Session {
   }
 
   ack(chars: number): void {
-    if (!Number.isFinite(chars) || chars <= 0) {
-      return;
-    }
+    if (!Number.isFinite(chars) || chars <= 0) return;
     this.unacked = Math.max(0, this.unacked - chars);
     this.updatePause();
   }
 
   setScrollback(lines: number): void {
-    try {
-      this.terminal.options.scrollback = lines;
-    } catch (error) {
-      this.log('warn', `Session ${this.id}: could not set scrollback: ${describeError(error)}`);
-    }
+    if (this.disposed) return;
+    this.queueOutput();
+    this.mirror.enqueue(() => { this.terminal.options.scrollback = lines; });
+    this.deliver();
   }
 
-  /** Serializes the mirror once every chunk received so far has been parsed. */
+  /** Serialize at this exact cut, including output still in the batching timer. */
   serialize(options: ISerializeOptions): Promise<string> {
     return new Promise((resolve) => {
       if (this.disposed) {
         resolve('');
         return;
       }
+      this.queueOutput();
       const waiter = () => resolve('');
       this.mirrorWaiters.add(waiter);
-      this.writeMirror('', () => {
+      this.mirror.enqueue(() => {
         this.mirrorWaiters.delete(waiter);
-        resolve(this.disposed ? '' : this.serializeNow(options));
+        resolve(this.serializeNow(options) ?? '');
+        if (this.disposeAfterSave && !this.mirrorWaiters.size) this.dispose();
       });
+      this.deliver();
     });
   }
 
@@ -388,6 +408,7 @@ export class Session {
         return;
       }
       this.closing = true;
+      this.cancelInput();
       this.updatePause();
       try {
         this.pty.drainOnClose?.();
@@ -419,21 +440,25 @@ export class Session {
   }
 
   /** Releases the mirror and listeners. Does not kill the pty. */
-  dispose(): void {
-    if (this.disposed) {
+  dispose(keepAcceptedSaves = false): void {
+    if (this.disposed) return;
+    if (keepAcceptedSaves && this.mirrorWaiters.size) {
+      this.disposeAfterSave = true;
       return;
     }
     const pending = this.pendingAttach;
-    this.dropOutput();
+    this.cancelFlush();
+    this.output = '';
+    this.outgoing.length = 0;
+    this.mirror.dispose();
     this.pendingAttach = null;
     this.port = null;
     this.disposed = true;
-    if (pending) {
+    if (pending && !pending.replied) {
       this.safePost(pending.port, { type: 'attach-result', requestId: pending.requestId, ok: false, error: 'The session has closed' });
     }
-    this.clearTimer('input');
-    this.clearTimer('kill');
-    this.inputQueue = [];
+    this.cancelInput();
+    if (this.killTimer) clearTimeout(this.killTimer);
     for (const subscription of this.subscriptions.splice(0)) {
       try {
         subscription.dispose();
@@ -453,101 +478,144 @@ export class Session {
     }
   }
 
-  // ---- internals -------------------------------------------------------------
+  // ---- Incoming output --------------------------------------------------------
 
   private handlePtyData(data: string): void {
-    if (this.disposed || typeof data !== 'string' || !data) {
-      return;
-    }
-    const length = data.length;
-    this.mirrorPending += length;
-    this.writeMirror(data, () => {
-      this.mirrorPending -= length;
+    if (this.disposed || this.exited || typeof data !== 'string' || !data) return;
+    this.output += data;
+    if (this.output.length >= OUTPUT_FLUSH_CHARS) {
+      this.flush();
+    } else if (this.pendingAttach) {
       this.updatePause();
-    });
-
-    if (this.pendingAttach) {
-      this.pendingAttach.buffer += data;
-    } else if (this.port) {
-      this.output += data;
-      if (this.output.length >= OUTPUT_FLUSH_CHARS) {
-        this.flush();
+    } else if (!this.flushImmediate) {
+      // Promote an existing prompt timer too. Flush the first small echo
+      // at the end of this turn while coalescing synchronous PTY chunks.
+      if (this.interactiveUntil && performance.now() <= this.interactiveUntil) {
+        this.interactiveUntil = 0;
+        if (this.flushTimer) clearTimeout(this.flushTimer);
+        this.flushTimer = null;
+        this.flushImmediate = setImmediate(() => this.guard('echo', () => this.flush()));
       } else if (!this.flushTimer) {
         this.flushTimer = setTimeout(() => this.guard('flush', () => this.flush()), OUTPUT_FLUSH_MS);
       }
     }
-    this.updatePause();
   }
 
   private handlePtyExit(exitCode: unknown): void {
-    if (this.exited || this.disposed) {
-      return;
-    }
+    if (this.exited || this.disposed) return;
     this.exited = true;
     this.exitCode = typeof exitCode === 'number' && Number.isFinite(exitCode) ? exitCode : 0;
-    this.clearTimer('kill');
-    this.clearTimer('input');
-    this.inputQueue = [];
-    if (this.pendingAttach) {
-      // Reported after the attach result, by completeAttach.
-      return;
-    }
+    if (this.killTimer) clearTimeout(this.killTimer);
+    this.cancelInput();
     this.flush();
-    if (this.port) {
-      this.safePost(this.port, { type: 'exit', sessionId: this.id, exitCode: this.exitCode });
+  }
+
+  private reportExit(): void {
+    if (!this.exited || this.exitReported || this.disposed || this.pendingAttach || this.sending) return;
+    this.exitReported = true;
+    if (this.port && !this.safePost(this.port, { type: 'exit', sessionId: this.id, exitCode: this.exitCode ?? 0 })) {
+      this.port = null;
     }
     this.onExitCallback(this);
   }
 
   private completeAttach(token: PendingAttach): void {
-    if (this.disposed || this.pendingAttach !== token) {
-      return; // Superseded, detached or closed; whoever did that has replied.
-    }
+    if (this.disposed || this.pendingAttach !== token) return;
     const snapshot = this.serializeNow({});
-    // The mirror's size at the snapshot point, not the requested size.
-    const session = this.info();
+    this.queueOutput();
+    token.replied = true;
+    const result: HostToRenderer = snapshot === null
+      ? { type: 'attach-result', requestId: token.requestId, ok: false, unconfirmed: true, error: 'Could not restore the terminal snapshot' }
+      : {
+          type: 'attach-result', requestId: token.requestId, ok: true,
+          session: this.info(), snapshot: snapshot + token.prefix, tailChars: this.unsent,
+        };
+    const sent = this.safePost(token.port, result);
+    if (this.pendingAttach !== token) return; // Posting can re-enter an adapter.
+    if (!sent || snapshot === null) {
+      this.detach();
+      return;
+    }
+
     this.pendingAttach = null;
-    this.safePost(token.port, { type: 'attach-result', requestId: token.requestId, ok: true, session, snapshot });
-    if (token.buffer) {
-      this.send(token.port, token.buffer);
-    }
-    this.resize(token.cols, token.rows);
-    if (this.exited) {
-      this.safePost(token.port, { type: 'exit', sessionId: this.id, exitCode: this.exitCode ?? 0 });
-      this.onExitCallback(this);
-    }
+    this.flush();
+    if (this.port === token.port && !this.pendingAttach) this.resize(token.cols, token.rows);
   }
 
-  private serializeNow(options: ISerializeOptions): string {
+  private serializeNow(options: ISerializeOptions): string | null {
+    if (this.mirror.failed) return null;
     try {
       return this.serializer.serialize(options);
     } catch (error) {
       this.log('error', `Session ${this.id}: serialize failed: ${describeError(error)}`);
-      return '';
+      return null;
     }
+  }
+
+  private cancelFlush(): void {
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    if (this.flushImmediate) clearImmediate(this.flushImmediate);
+    this.flushTimer = null;
+    this.flushImmediate = null;
   }
 
   private flush(): void {
-    this.clearTimer('flush');
-    if (!this.output) {
-      return;
-    }
-    const data = this.output;
+    this.queueOutput();
+    this.deliver();
+  }
+
+  private queueOutput(): void {
+    if (!this.output) return;
+    this.cancelFlush();
+    this.enqueueChunks(this.output, false);
     this.output = '';
-    if (this.port && !this.pendingAttach) {
-      this.send(this.port, data);
+  }
+
+  private enqueueChunks(data: string, primed: boolean): void {
+    this.prefix = replayPrefix(this.prefix, data);
+    for (let offset = 0; offset < data.length;) {
+      let end = Math.min(offset + OUTPUT_FLUSH_CHARS, data.length);
+      if (end < data.length && isHighSurrogate(data.charCodeAt(end - 1))) end--;
+      const batch = { data: data.slice(offset, end), posted: primed };
+      this.mirror.enqueue(batch);
+      if (this.port && !primed) {
+        this.outgoing.push(batch);
+        this.unsent += batch.data.length;
+      }
+      offset = end;
     }
   }
 
-  private send(port: OutputPort, data: string): void {
-    this.safePost(port, { type: 'data', sessionId: this.id, data });
-    this.unacked += data.length;
+  private abandonOutput(): void {
+    // The bytes are part of the next snapshot. Never post them to a stale
+    // port, and leave posted=false so the mirror can still answer DA1/DSR.
+    this.queueOutput();
+    this.outgoing.length = 0;
+    this.unsent = 0;
+  }
+
+  private deliver(): void {
+    if (this.sending || this.disposed) return;
+    this.sending = true;
+    try {
+      while (!this.pendingAttach && this.port && this.outgoing.length) {
+        const port = this.port;
+        const batch = this.outgoing.shift()!;
+        this.unsent -= batch.data.length;
+        // Reserve credit before posting. An in-process adapter can ACK or
+        // produce new bytes synchronously, even in the middle of this call.
+        this.unacked += batch.data.length;
+        batch.posted = true;
+        if (!this.safePost(port, { type: 'data', sessionId: this.id, data: batch.data })) {
+          batch.posted = false;
+          if (this.port === port) this.detach();
+        }
+      }
+    } finally {
+      this.sending = false;
+    }
     this.updatePause();
-  }
-
-  private dropOutput(): void {
-    this.clearTimer('flush');
-    this.output = '';
+    this.reportExit();
   }
 
   private resetFlow(): void {
@@ -560,14 +628,17 @@ export class Session {
     if (this.disposed) {
       return;
     }
-    if (!this.rendererPaused && this.unacked > FLOW_HIGH_WATERMARK) {
+    // Output behind a pending attach consumes the same budget as posted
+    // data, even though the renderer cannot ACK it until the snapshot lands.
+    const debt = this.unacked + this.unsent + (this.pendingAttach ? this.output.length : 0);
+    if (!this.rendererPaused && debt > FLOW_HIGH_WATERMARK) {
       this.rendererPaused = true;
-    } else if (this.rendererPaused && this.unacked < FLOW_LOW_WATERMARK) {
+    } else if (this.rendererPaused && debt < FLOW_LOW_WATERMARK) {
       this.rendererPaused = false;
     }
-    if (!this.mirrorPaused && this.mirrorPending > MIRROR_HIGH_WATERMARK) {
+    if (!this.mirrorPaused && this.mirror.pending > MIRROR_HIGH_WATERMARK) {
       this.mirrorPaused = true;
-    } else if (this.mirrorPaused && this.mirrorPending < MIRROR_LOW_WATERMARK) {
+    } else if (this.mirrorPaused && this.mirror.pending < MIRROR_LOW_WATERMARK) {
       this.mirrorPaused = false;
     }
     const pause = !this.closing && (this.rendererPaused || this.mirrorPaused);
@@ -586,15 +657,6 @@ export class Session {
     }
   }
 
-  private writeMirror(data: string, callback: () => void): void {
-    try {
-      this.terminal.write(data, () => this.guard('mirror callback', callback));
-    } catch (error) {
-      this.log('error', `Session ${this.id}: mirror write failed: ${describeError(error)}`);
-      callback();
-    }
-  }
-
   private writePty(data: string): void {
     try {
       this.pty.write(data);
@@ -604,46 +666,42 @@ export class Session {
   }
 
   private drainInput(): void {
-    if (this.inputTimer) {
-      return;
-    }
-    const next = (): void => {
-      this.inputTimer = null;
-      if (this.disposed || this.exited) {
-        this.inputQueue = [];
-        return;
+    this.inputTimer = null;
+    if (this.disposed || this.exited || this.closing || !this.inputQueue.length) return;
+    this.writingInput = true;
+    try {
+      const input = this.inputQueue[0];
+      let end = Math.min(this.inputOffset + INPUT_CHUNK_CHARS, input.length);
+      if (end < input.length && isHighSurrogate(input.charCodeAt(end - 1))) end--;
+      const chunk = input.slice(this.inputOffset, end);
+      if (end === input.length) {
+        this.inputQueue.shift();
+        this.inputOffset = 0;
+      } else {
+        this.inputOffset = end;
       }
-      const chunk = this.inputQueue.shift();
-      if (chunk === undefined) {
-        return;
-      }
+      if (input.length <= 128) this.interactiveUntil = performance.now() + INTERACTIVE_MS;
       this.writePty(chunk);
-      if (this.inputQueue.length) {
-        this.inputTimer = setTimeout(() => this.guard('input', next), 1);
-      }
-    };
-    next();
+    } finally {
+      this.writingInput = false;
+    }
+    if (this.inputQueue.length) this.inputTimer = setTimeout(() => this.guard('input', () => this.drainInput()), 1);
   }
 
-  private clearTimer(which: 'flush' | 'input' | 'kill'): void {
-    const timer = which === 'flush' ? this.flushTimer : which === 'input' ? this.inputTimer : this.killTimer;
-    if (timer) {
-      clearTimeout(timer);
-    }
-    if (which === 'flush') {
-      this.flushTimer = null;
-    } else if (which === 'input') {
-      this.inputTimer = null;
-    } else {
-      this.killTimer = null;
-    }
+  private cancelInput(): void {
+    if (this.inputTimer) clearTimeout(this.inputTimer);
+    this.inputTimer = null;
+    this.inputQueue.length = 0;
+    this.inputOffset = 0;
   }
 
-  private safePost(port: OutputPort, message: HostToRenderer): void {
+  private safePost(port: OutputPort, message: HostToRenderer): boolean {
     try {
       port.post(message);
+      return true;
     } catch (error) {
       this.log('warn', `Session ${this.id}: posting ${message.type} failed: ${describeError(error)}`);
+      return false;
     }
   }
 

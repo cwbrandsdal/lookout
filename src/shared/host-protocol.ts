@@ -11,11 +11,12 @@
 // Flow control: the host counts characters sent to the owner that the owner
 // has not yet acknowledged. The renderer acks after xterm has parsed the data
 // (`terminal.write(data, callback)`). Above FLOW_HIGH_WATERMARK the pty is
-// paused; it resumes below FLOW_LOW_WATERMARK. Values match VS Code.
+// paused; it resumes below FLOW_LOW_WATERMARK. Allow three 64 KiB batches
+// in flight before pausing.
 
 import type { ShellKind } from './settings';
 
-export const FLOW_HIGH_WATERMARK = 100_000;
+export const FLOW_HIGH_WATERMARK = 3 * 64 * 1024;
 export const FLOW_LOW_WATERMARK = 5_000;
 export const FLOW_ACK_BATCH = 5_000;
 
@@ -52,6 +53,7 @@ export interface SessionInfo {
   title?: string;
   commandLine?: string;
   createdAt: string;
+  win32Input?: boolean;
   exited: boolean;
   exitCode?: number;
 }
@@ -72,9 +74,9 @@ export type RendererToHost =
 export type HostToRenderer =
   | { type: 'create-result'; requestId: string; ok: true; session: SessionInfo }
   | { type: 'create-result'; requestId: string; ok: false; error: string }
-  /** `snapshot` is the serialized terminal state (xterm SerializeAddon) to write before live data. */
-  | { type: 'attach-result'; requestId: string; ok: true; session: SessionInfo; snapshot: string }
-  | { type: 'attach-result'; requestId: string; ok: false; error: string }
+  /** Replay the snapshot followed by `tailChars` UTF-16 units of live data at the old dimensions before fitting. */
+  | { type: 'attach-result'; requestId: string; ok: true; session: SessionInfo; snapshot: string; tailChars?: number }
+  | { type: 'attach-result'; requestId: string; ok: false; error: string; unconfirmed?: boolean }
   | { type: 'data'; sessionId: string; data: string }
   | { type: 'exit'; sessionId: string; exitCode: number }
   | { type: 'list-result'; requestId: string; sessions: SessionInfo[] };

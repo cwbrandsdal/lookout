@@ -189,10 +189,12 @@ export class HostClient {
     paneId: string,
     cols: number,
     rows: number,
-  ): Promise<{ ok: true; session: SessionInfo; snapshot: string } | { ok: false; error: string; unconfirmed?: boolean }> {
+  ): Promise<{ ok: true; session: SessionInfo; snapshot: string; tailChars?: number } | { ok: false; error: string; unconfirmed?: boolean }> {
     const result = await this.request<HostToRenderer>((requestId) => ({ type: 'attach', requestId, sessionId, paneId, cols, rows }));
     if (result.type === 'attach-result') {
-      return result.ok ? { ok: true, session: result.session, snapshot: result.snapshot } : { ok: false, error: result.error };
+      return result.ok
+        ? { ok: true, session: result.session, snapshot: result.snapshot, tailChars: result.tailChars }
+        : { ok: false, error: result.error, unconfirmed: result.unconfirmed };
     }
     return { ok: false, unconfirmed: true, error: result.type === 'create-result' && !result.ok ? result.error : 'Attach failed.' };
   }

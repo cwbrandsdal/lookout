@@ -1,0 +1,247 @@
+import * as unicode11Module from '@xterm/addon-unicode11';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { FLOW_HIGH_WATERMARK } from '../../src/shared/host-protocol';
+import { HeadlessTerminal, OUTPUT_FLUSH_CHARS, SerializeAddon, Session } from './session';
+import { FakePort, FakePty, until } from './test/pty-fixtures';
+
+const DA1_QUERY = '\x1b[c';
+const DA1_REPLY = '\x1b[?1;2c';
+
+const Unicode11Addon = typeof unicode11Module.Unicode11Addon === 'function'
+  ? unicode11Module.Unicode11Addon
+  : (unicode11Module as unknown as { default: typeof unicode11Module }).default.Unicode11Addon;
+
+const sessions: Session[] = [];
+
+function setup() {
+  const pty = new FakePty();
+  const port = new FakePort();
+  const session = new Session({
+    id: 'session', kind: 'shell', pty, paneId: 'pane',
+    shellKind: 'cmd', integrated: false, cwd: process.cwd(),
+    cols: 80, rows: 24, scrollback: 200, windowsBuild: 26200,
+    killTree: async () => {}, log: vi.fn(), onExit: vi.fn(),
+  });
+  sessions.push(session);
+  return { session, pty, port };
+}
+
+afterEach(() => {
+  for (const session of sessions.splice(0)) session.dispose();
+  vi.restoreAllMocks();
+});
+
+function reference() {
+  const term = new HeadlessTerminal({
+    cols: 80, rows: 24, scrollback: 200, allowProposedApi: true, logLevel: 'off',
+    windowsPty: { backend: 'conpty', buildNumber: 26200 },
+  });
+  const serializer = new SerializeAddon();
+  term.loadAddon(serializer as unknown as Parameters<typeof term.loadAddon>[0]);
+  term.loadAddon(new Unicode11Addon() as unknown as Parameters<typeof term.loadAddon>[0]);
+  term.unicode.activeVersion = '11';
+  const write = (data: string) => new Promise<void>((done) => term.write(data, done));
+  return { term, serializer, write };
+}
+
+describe('ordered headless mirror', () => {
+  it('matches serial xterm at every overlapping snapshot, resize and scrollback change', async () => {
+    const { session, pty } = setup();
+    const ref = reference();
+    const initial = '\x1b[31mrestored\r\n';
+    const persist = { scrollback: 45, excludeAltBuffer: true, excludeModes: true };
+    const streams = [
+      'x'.repeat(OUTPUT_FLUSH_CHARS - 1) + '🚀' + '\x1b[0;92m行🚀 e\u0301 café\r\n'.repeat(1200),
+      '\x1b7\x1b(0lqqqk\r\nx   x\r\n\x1b(B\x1b8\x1b[38;2;12;34;56m' + 'truecolor\r\n'.repeat(7200),
+      '\x1b]8;;https://example.com\x07Link\x1b]8;;\x07\x1b[4hABC\x1b[2DXY\x1b[4l',
+      '\x1b[1;1HHEADER\x1b[15;1HFOOTER\x1b[2;14r\x1b[2;1H' + 'scroll\r\n'.repeat(100),
+      '\x1b[?1049h\x1b[?2004h\x1b[?7l' + 'W'.repeat(180) + '\x1b[?7h',
+      'tail\x1b[?1049l\x1b[0mnormal',
+    ];
+    try {
+      // Issue all host operations synchronously. The reference alone waits
+      // for each preceding write before changing dimensions or serializing.
+      session.primeMirror(initial);
+      const cuts = streams.map((stream, i) => {
+        pty.emitData(stream);
+        const full = session.serialize({});
+        session.resize(72 - i * 4, 20 - i);
+        session.setScrollback(160 - i * 10);
+        return { full, saved: session.serialize(persist) };
+      });
+
+      await ref.write(initial);
+      for (const [i, stream] of streams.entries()) {
+        await ref.write(stream);
+        expect(await cuts[i].full).toBe(ref.serializer.serialize({}));
+        ref.term.resize(72 - i * 4, 20 - i);
+        ref.term.options.scrollback = 160 - i * 10;
+        expect(await cuts[i].saved).toBe(ref.serializer.serialize(persist));
+      }
+      expect(session.flowState.mirrorPending).toBe(0);
+    } finally {
+      ref.term.dispose();
+    }
+  });
+
+  it.each([
+    ['\x1b', '[c', '', [DA1_REPLY]],
+    ['\x1b[', 'c', '', [DA1_REPLY]],
+    ['\x1b[6', 'n', '', ['\x1b[1;1R']],
+    ['\x1b[38;2;0;', '32;64mTEXT', 'TEXT', []],
+    ['\x1b[?9001', 'h', '', []],
+    ['\ud83d', '\ude80', '🚀', []],
+    ['\x1b[?9001h' + DA1_QUERY, 'after', 'after', [DA1_REPLY]],
+  ] as const)('resumes a live VT stream split at %j on the new owner', async (before, after, visible, replies) => {
+    const { session, pty, port } = setup();
+    pty.emitData(before);
+    session.attach(port, 'w', 'p', 'attach', 80, 24);
+    pty.emitData(after);
+    await session.serialize({});
+    const reply = port.ofType('attach-result')[0];
+    if (!reply.ok) throw new Error(reply.error);
+    expect(reply.tailChars).toBe(after.length);
+    expect(reply.session.win32Input ?? false).toBe(before.includes('9001h'));
+    const renderer = reference();
+    try {
+      const answers: string[] = [];
+      renderer.term.onData((answer) => answers.push(answer));
+      await renderer.write(reply.snapshot);
+      await renderer.write(port.data());
+      expect(renderer.term.buffer.active.getLine(0)?.translateToString(true)).toBe(visible);
+      expect([...pty.writes, ...answers]).toEqual(replies);
+      expect(renderer.serializer.serialize({})).toBe(await session.serialize({}));
+    } finally {
+      renderer.term.dispose();
+    }
+  });
+});
+
+describe('session delivery and flow control', () => {
+  it('answers only unposted queries, including abandoned and failed deliveries', async () => {
+    const { session, pty, port } = setup();
+    session.primeMirror(DA1_QUERY);
+    session.attachNew(port, 'w');
+    pty.emitData(DA1_QUERY);
+    const cut = session.serialize({}); // actually posted before detach
+    pty.emitData(DA1_QUERY);
+    session.detach();
+    await cut;
+    await session.serialize({});
+    expect(port.data()).toBe(DA1_QUERY);
+    expect(pty.writes).toEqual([DA1_REPLY]);
+    session.attachNew({ post() { throw new Error('closed'); } }, 'w');
+    pty.emitData(DA1_QUERY);
+    await session.serialize({});
+    expect(session.attached).toBe(false);
+    expect(session.flowState.unacked).toBe(0);
+    expect(pty.writes).toEqual([DA1_REPLY, DA1_REPLY]);
+  });
+
+  it('resolves each interrupted attach once and answers queries from abandoned tails', async () => {
+    const { session, pty, port } = setup();
+    session.attach(port, 'w', 'p', 'a', 80, 24);
+    pty.emitData(DA1_QUERY);
+    session.attach(port, 'w', 'p', 'b', 80, 24);
+    session.detach();
+    await session.serialize({});
+    expect(port.ofType('attach-result')).toMatchObject([
+      { requestId: 'a', ok: false, unconfirmed: true },
+      { requestId: 'b', ok: false, unconfirmed: true },
+    ]);
+    expect(pty.writes).toEqual([DA1_REPLY]);
+  });
+
+  it('does not post or acknowledge reentrant output out of order', async () => {
+    const { session, pty, port } = setup();
+    const a = 'A'.repeat(OUTPUT_FLUSH_CHARS);
+    const b = 'B'.repeat(OUTPUT_FLUSH_CHARS);
+    const c = 'C'.repeat(OUTPUT_FLUSH_CHARS);
+    const post = port.post.bind(port);
+    vi.spyOn(port, 'post').mockImplementation((message) => {
+      post(message);
+      if (message.type !== 'data') return;
+      session.ack(message.data.length);
+      if (message.data === a) pty.emitData(c);
+    });
+    session.attachNew(port, 'w');
+    pty.emitData(a + b);
+    expect(port.data()).toBe(a + b + c);
+    expect(session.flowState).toMatchObject({ unacked: 0, paused: false });
+    expect(await session.serialize({})).toContain('CCCC');
+  });
+
+  it('installs the new snapshot boundary before resuming synchronous output', async () => {
+    const { session, pty, port } = setup();
+    session.attachNew(port, 'w1');
+    pty.emitData('\0'.repeat(FLOW_HIGH_WATERMARK) + 'head');
+    expect(pty.pauses).toBe(1);
+    vi.spyOn(pty, 'resume').mockImplementationOnce(() => {
+      pty.emitData('resume');
+      pty.emitExit(7);
+    });
+    const next = new FakePort();
+    session.attach(next, 'w2', 'p', 'snapshot', 80, 24);
+    await session.serialize({});
+    expect(next.messages).toMatchObject([
+      { type: 'attach-result', ok: true, snapshot: 'head', tailChars: 6 },
+      { type: 'data', data: 'resume' },
+      { type: 'exit', exitCode: 7 },
+    ]);
+  });
+
+  it('counts early output while attaching and keeps outstanding credit on the same port', async () => {
+    const { session, pty, port } = setup();
+    session.attachNew(port, 'w');
+    pty.emitData('a'.repeat(OUTPUT_FLUSH_CHARS));
+    session.attach(port, 'w', 'p', 'snap', 80, 24);
+    const tail = 'b'.repeat(FLOW_HIGH_WATERMARK - OUTPUT_FLUSH_CHARS + 1);
+    pty.emitData(tail);
+    expect(pty.pauses).toBe(1);
+    expect(session.flowState.unacked).toBe(OUTPUT_FLUSH_CHARS);
+    expect(port.ofType('data')).toHaveLength(1);
+    session.ack(OUTPUT_FLUSH_CHARS);
+    expect(pty.resumes).toBe(0);
+    await session.serialize({});
+    expect(session.flowState.unacked).toBe(tail.length);
+    session.ack(tail.length);
+    expect(pty.resumes).toBe(1);
+  });
+
+  it('promotes an already scheduled prompt flush on interactive echo', async () => {
+    const { session, pty, port } = setup();
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(1);
+    session.attachNew(port, 'w');
+    clock.mockReturnValue(1000);
+    pty.emitData('prompt');
+    const immediate = vi.spyOn(globalThis, 'setImmediate');
+    session.write('k');
+    pty.emitData(' k');
+    pty.emitData('!');
+    expect(immediate).toHaveBeenCalledOnce();
+    expect(port.data()).toBe('');
+    clock.mockRestore();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(port.ofType('data')).toHaveLength(1);
+    expect(port.data()).toBe('prompt k!');
+  });
+
+  it('paces large reentrant pastes without splitting surrogate pairs and cancels on exit', async () => {
+    const { session, pty } = setup();
+    const paste = 'a'.repeat(4095) + '🚀' + 'b'.repeat(8192);
+    const write = pty.write.bind(pty);
+    vi.spyOn(pty, 'write').mockImplementationOnce((chunk) => {
+      write(chunk);
+      session.write('after');
+    });
+    session.write(paste);
+    expect(pty.writes).toEqual(['a'.repeat(4095)]);
+    await until(() => pty.writes.at(-1) === 'after');
+    expect(pty.writes.join('')).toBe(paste + 'after');
+    expect(pty.writes.every((chunk) => chunk.length <= 4096)).toBe(true);
+    session.write('z'.repeat(8192));
+    pty.emitExit(0);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(pty.writes.join('')).toBe(paste + 'after' + 'z'.repeat(4096));
+  });
+});

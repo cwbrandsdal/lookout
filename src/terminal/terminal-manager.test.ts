@@ -157,6 +157,34 @@ describe('shell launch ownership', () => {
     expect(manager.host.kill).toHaveBeenCalledExactlyOnceWith('existing');
   });
 
+  it.each(['', 'FGH'])('parses the snapshot and old-size tail %j before fitting an adopted pane', async (tail) => {
+    const { pane } = openPane('p');
+    Object.assign(pane.host, { clientWidth: 100, clientHeight: 100 });
+    vi.spyOn(pane.fit, 'proposeDimensions').mockReturnValue({ cols: 5, rows: 3 });
+    const listen = vi.spyOn(manager.host, 'listen');
+    const resize = vi.spyOn(pane.term, 'resize');
+    vi.spyOn(manager.host, 'attach').mockResolvedValue({
+      ok: true, session: { ...session('live'), win32Input: true, cols: 8, rows: 3 },
+      snapshot: tail ? 'ABCDE' : 'ABCDEFGH', tailChars: tail.length,
+    });
+    await manager.adopt('p', 'live');
+    manager.layout('p');
+    expect(manager.debugInfo('p')).toMatchObject({ win32: true, cols: 8, rows: 3 });
+    const listener = listen.mock.calls[0][1];
+    if (tail) {
+      await new Promise<void>((done) => listener.onData(tail.slice(0, 1), done));
+      manager.layout('p');
+      expect(pane.term.cols).toBe(8);
+      await new Promise<void>((done) => listener.onData(tail.slice(1), done));
+    } else {
+      await new Promise<void>((done) => pane.term.write('', done));
+    }
+    expect(resize.mock.calls).toEqual([[8, 3], [5, 3]]);
+    expect(manager.bufferText('p').trim()).toBe('ABCDE');
+    await new Promise<void>((done) => listener.onData('\x1b[?9001l', done));
+    expect(manager.debugInfo('p')?.win32).toBe(false);
+  });
+
   it('only requests a replacement on confirmed attach failure', async () => {
     vi.spyOn(manager.host, 'attach')
       .mockResolvedValueOnce({ ok: false, error: 'gone' })

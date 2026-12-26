@@ -1,0 +1,99 @@
+import type { Terminal } from '@xterm/headless';
+import { describe, expect, it, vi } from 'vitest';
+import { MirrorQueue } from './mirror-queue';
+
+function queue(write: Terminal['write'], progress = () => {}) {
+  const failures: unknown[] = [];
+  const mirror = new MirrorQueue({ write } as Terminal, progress, (error) => failures.push(error));
+  return { mirror, failures };
+}
+
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+describe('MirrorQueue', () => {
+  it('runs other terminals while one write stalls, and drops late callbacks after disposal', async () => {
+    let release!: () => void;
+    const stall = queue((_, done) => { release = done!; });
+    const other = queue((_, done) => done!());
+    try {
+      const stale = vi.fn();
+      stall.mirror.enqueue({ data: 'wait', posted: false });
+      stall.mirror.enqueue(stale);
+      await tick();
+      expect(stall.mirror.replies).toBe(true);
+      expect(stall.mirror.pending).toBe(4);
+      other.mirror.enqueue({ data: 'sibling', posted: true });
+      await new Promise<void>((resolve) => other.mirror.enqueue(resolve));
+      expect(other.mirror.pending).toBe(0);
+      stall.mirror.dispose();
+      release();
+      await tick();
+      expect(stale).not.toHaveBeenCalled();
+      expect(stall.mirror.pending).toBe(0);
+      expect(stall.mirror.replies).toBe(false);
+    } finally {
+      stall.mirror.dispose();
+      other.mirror.dispose();
+    }
+  });
+
+  it('keeps one outstanding write and FIFO order when resuming a pty produces more work', async () => {
+    const events: string[] = [];
+    const callbacks: Array<() => void> = [];
+    const { mirror } = queue((data, done) => {
+      events.push(String(data));
+      callbacks.push(done!);
+    }, () => mirror.enqueue(() => events.push('resume')));
+    mirror.enqueue({ data: 'A', posted: true });
+    mirror.enqueue(() => events.push('cut'));
+    mirror.enqueue({ data: 'B', posted: false });
+    await tick();
+    expect(events).toEqual(['A']);
+    expect(mirror.pending).toBe(2);
+    expect(mirror.replies).toBe(false);
+    callbacks.shift()!();
+    await tick();
+    expect(events).toEqual(['A', 'cut', 'B']);
+    expect(mirror.pending).toBe(1);
+    expect(mirror.replies).toBe(true);
+    callbacks.shift()!();
+    await new Promise<void>((resolve) => mirror.enqueue(resolve));
+    expect(events).toEqual(['A', 'cut', 'B', 'resume', 'resume']);
+    expect(mirror.pending).toBe(0);
+    mirror.dispose();
+  });
+
+  it('marks the mirror invalid on failure and continues to settle queued operations', async () => {
+    const { mirror, failures } = queue((data, done) => {
+      if (data === 'lost') throw new Error('write');
+      setImmediate(done!);
+    }, vi.fn().mockImplementationOnce(() => {}).mockImplementationOnce(() => { throw new Error('resume'); }));
+    mirror.enqueue({ data: 'lost', posted: false });
+    mirror.enqueue({ data: 'valid', posted: true });
+    mirror.enqueue(() => { throw new Error('resize'); });
+    await new Promise<void>((resolve) => mirror.enqueue(resolve));
+    expect(mirror.failed).toBe(true);
+    expect(mirror.replies).toBe(false);
+    expect(mirror.pending).toBe(0);
+    expect(failures.map(String)).toEqual(['Error: write', 'Error: resume', 'Error: resize']);
+    mirror.dispose();
+  });
+
+  it('uses bounded stack space even with synchronous callbacks and thousands of barriers', async () => {
+    let parsed = 0;
+    let last = -1;
+    const { mirror, failures } = queue((_, done) => { parsed++; done!(); });
+    for (let i = 0; i < 10_000; i++) {
+      mirror.enqueue({ data: 'z', posted: true });
+      mirror.enqueue(() => {
+        if (parsed !== i + 1 || last !== i - 1) throw new Error('out of order');
+        last = i;
+      });
+    }
+    await new Promise<void>((resolve) => mirror.enqueue(resolve));
+    expect(failures).toEqual([]);
+    expect(last).toBe(9_999);
+    expect(mirror.pending).toBe(0);
+    mirror.dispose();
+  });
+});

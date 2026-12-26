@@ -694,7 +694,9 @@ export class PtyHost {
     if (this.sessions.get(session.id) === session) {
       this.sessions.delete(session.id);
     }
-    session.dispose();
+    // A natural exit may race an accepted save. Retire the id immediately,
+    // but let its exact mirror cut finish before releasing xterm.
+    session.dispose(!this.pendingKills.has(session));
   }
 
   private retire(session: Session): void {
