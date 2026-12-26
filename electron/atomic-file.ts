@@ -27,8 +27,11 @@ export interface WriteFileAtomicOptions {
    * parse (comments allowed).
    */
   isGood?: (current: string) => boolean;
-  /** Reject a stale edit using the contents already read for backup. */
-  isCurrent?: (current: string) => boolean;
+  /**
+   * When writing a revisioned edit, only replace these previously validated bytes.
+   * Use null after quarantining a bad file. A missing primary can be recreated.
+   */
+  expectedGood?: Uint8Array | null;
 }
 
 export class FileChangedError extends Error {}
@@ -132,13 +135,14 @@ async function prepareBackup(path: string, options: WriteFileAtomicOptions): Pro
   try {
     current = await withRetry(() => readFile(path));
   } catch (error) {
-    if (options.isCurrent && errorCode(error) !== 'ENOENT') throw error;
+    if (options.expectedGood !== undefined && errorCode(error) !== 'ENOENT') throw error;
     return null;
   }
-  const text = current.toString('utf8');
-  if (options.isCurrent && !options.isCurrent(text)) throw new FileChangedError('The file changed during the save.');
+  if (options.expectedGood !== undefined && (!options.expectedGood || !current.equals(options.expectedGood))) {
+    throw new FileChangedError('The file changed during the save.');
+  }
   try {
-    if (!(options.isGood ?? defaultIsGood(path))(text)) return null;
+    if (options.expectedGood === undefined && !(options.isGood ?? defaultIsGood(path))(current.toString('utf8'))) return null;
     return await writeTempFile(`${path}.bak`, current);
   } catch {
     return null; // Best effort: missing, unreadable or failed backup must not block the save.
@@ -146,7 +150,7 @@ async function prepareBackup(path: string, options: WriteFileAtomicOptions): Pro
 }
 
 export async function writeFileAtomic(path: string, data: string | Uint8Array, options: WriteFileAtomicOptions = {}): Promise<void> {
-  if (options.backup === false && options.isCurrent) throw new Error('Checking current contents requires a backup read.');
+  if (options.backup === false && options.expectedGood !== undefined) throw new Error('Checking current contents requires a backup read.');
   await enqueueForPath(pathKey(path), async () => {
     const tmp = await writeTempFile(path, data);
     try {

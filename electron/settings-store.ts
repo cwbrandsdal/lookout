@@ -2,7 +2,6 @@
 // written atomically, and watched for external edits. Settings objects are
 // treated immutably: every change produces a new object.
 
-import { createHash } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
 import { mkdir, readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -41,12 +40,8 @@ export interface SettingsStoreOptions {
   debounceMs?: number;
 }
 
-function hash(text: string): string {
-  return createHash('sha256').update(text).digest('hex');
-}
-
-function serialize(settings: LookoutSettings): string {
-  return `${JSON.stringify(settings, null, 2)}\n`;
+function serialize(settings: LookoutSettings): Buffer {
+  return Buffer.from(`${JSON.stringify(settings, null, 2)}\n`);
 }
 
 function errorMessage(error: unknown): string {
@@ -62,12 +57,12 @@ export class SettingsStore {
   private settings: LookoutSettings;
   private version = 0;
   // Canonical text may differ from the user's commented file on disk.
-  private canonical: string | undefined;
+  private canonical: Buffer | undefined;
   private readonly loadWarnings: string[];
   private readonly changeListeners = new Set<(change: SettingsChange) => void>();
   private readonly errorListeners = new Set<(error: SettingsError) => void>();
-  /** Hash of the settings.json content last read or written by the store. */
-  private diskHash: string | null = null;
+  /** Shares the canonical buffer after a save. A hand-edited file can contain comments or a BOM. */
+  private diskBytes: Buffer | null = null;
   /** settings.json currently holds an external edit that does not parse. */
   private diskBroken = false;
   private watcher: FSWatcher | null = null;
@@ -92,7 +87,7 @@ export class SettingsStore {
     const read = await readJsonWithBackup(path, settingsFile);
 
     let settings: LookoutSettings;
-    let textToWrite: string | null = null;
+    let bytesToWrite: Buffer | null = null;
     let diskText: string | undefined;
     if (read.source === 'none') {
       if (read.error) {
@@ -107,30 +102,30 @@ export class SettingsStore {
       const sanitized = sanitizeSettings(initial ?? {}, createDefaultSettings());
       settings = sanitized.settings;
       warnings.push(...sanitized.warnings);
-      textToWrite = serialize(settings);
+      bytesToWrite = serialize(settings);
     } else {
       const sanitized = sanitizeSettings(read.value);
       settings = sanitized.settings;
       warnings.push(...sanitized.warnings);
       if (read.source === 'backup') {
         warnings.push(`${read.error ?? `${path} was missing.`} Settings were restored from ${path}.bak.`);
-        textToWrite = serialize(settings);
+        bytesToWrite = serialize(settings);
       } else {
         diskText = read.text;
       }
     }
 
     const store = new SettingsStore(dir, settings, warnings, options.debounceMs ?? 150);
-    if (textToWrite !== null) {
-      store.canonical = textToWrite;
-      store.diskHash = hash(textToWrite);
+    if (bytesToWrite !== null) {
+      store.canonical = bytesToWrite;
       try {
-        await writeFileAtomic(path, textToWrite, settingsFile);
+        await writeFileAtomic(path, bytesToWrite, settingsFile);
+        store.diskBytes = bytesToWrite;
       } catch (error) {
         warnings.push(`Could not write ${path} (${errorMessage(error)}).`);
       }
     } else if (diskText !== undefined) {
-      store.diskHash = hash(diskText);
+      store.diskBytes = Buffer.from(diskText);
     }
 
     if (options.watch !== false) store.startWatching();
@@ -206,27 +201,24 @@ export class SettingsStore {
 
   private async persist(settings: LookoutSettings, warnings: string[], delta?: SettingsDelta): Promise<void> {
     if (settings === this.settings && !this.diskBroken) return;
-    const text = serialize(settings);
+    const bytes = serialize(settings);
     this.canonical ??= serialize(this.settings);
-    if (text === this.canonical && !this.diskBroken) return;
+    if (bytes.equals(this.canonical) && !this.diskBroken) return;
 
     // Reuse validation only for the exact bytes we previously read or wrote.
     // Editors may replace the file before the watcher gets its turn.
-    const previousHash = this.diskBroken ? null : this.diskHash;
+    const expectedGood = this.diskBroken ? null : this.diskBytes;
     if (this.diskBroken) await this.preserveBrokenFile();
-    const isCurrent = (current: string) => previousHash !== null && hash(current) === previousHash;
     try {
-      await writeFileAtomic(this.path, text, delta
-        ? { isCurrent, isGood: () => true }
-        : { isGood: (current) => isCurrent(current) || settingsFile.isGood(current) });
+      await writeFileAtomic(this.path, bytes, delta ? { expectedGood } : settingsFile);
     } catch (error) {
       if (error instanceof FileChangedError) throw error;
       this.emitError({ kind: 'io', message: `Could not save ${this.path}: ${errorMessage(error)}` });
       throw error;
     }
-    this.diskHash = hash(text);
+    this.diskBytes = bytes;
     this.diskBroken = false;
-    this.apply(settings, 'update', warnings, text, delta);
+    this.apply(settings, 'update', warnings, bytes, delta);
   }
 
   onChange(listener: (change: SettingsChange) => void): () => void {
@@ -285,9 +277,9 @@ export class SettingsStore {
 
   private async reloadFromDisk(): Promise<void> {
     if (this.disposed) return;
-    let text: string;
+    let bytes: Buffer;
     try {
-      text = await readFile(this.path, 'utf8');
+      bytes = await readFile(this.path);
     } catch (error) {
       // Deleted or mid-replace: keep the current settings; the next event re-checks.
       if ((error as { code?: string }).code !== 'ENOENT') {
@@ -296,13 +288,12 @@ export class SettingsStore {
       return;
     }
 
-    const contentHash = hash(text);
-    if (contentHash === this.diskHash) return;
-    this.diskHash = contentHash;
+    if (this.diskBytes?.equals(bytes)) return;
+    this.diskBytes = bytes;
 
     let parsed: unknown;
     try {
-      parsed = settingsFile.parse(text);
+      parsed = settingsFile.parse(bytes.toString('utf8'));
     } catch (error) {
       this.diskBroken = true;
       this.emitError({
@@ -318,7 +309,7 @@ export class SettingsStore {
       this.emitError({ kind: 'validation', message: 'Some values in settings.json are invalid; defaults are used for them.', details: warnings });
     }
     // The user's file is now the last good version: keep it as the backup.
-    await writeFileAtomic(`${this.path}.bak`, text, { backup: false }).catch(() => undefined);
+    await writeFileAtomic(`${this.path}.bak`, bytes, { backup: false }).catch(() => undefined);
     this.apply(settings, 'external', warnings);
   }
 
@@ -333,10 +324,10 @@ export class SettingsStore {
     }
   }
 
-  private apply(settings: LookoutSettings, source: SettingsChange['source'], warnings: string[], text = serialize(settings), delta?: SettingsDelta): void {
+  private apply(settings: LookoutSettings, source: SettingsChange['source'], warnings: string[], bytes = serialize(settings), delta?: SettingsDelta): void {
     this.canonical ??= serialize(this.settings);
-    if (text === this.canonical) return;
-    this.canonical = text;
+    if (bytes.equals(this.canonical)) return;
+    this.canonical = bytes;
     const previous = this.settings;
     this.settings = settings;
     this.version++;

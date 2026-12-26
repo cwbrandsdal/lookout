@@ -80,6 +80,16 @@ describe('revisioned Settings edits', () => {
     expect(await readdir(dir)).toEqual(['settings.json']);
   });
 
+  it('keeps exact BOM, CRLF and non-ASCII bytes when a hand-edited file becomes the backup', async () => {
+    const original = Buffer.from('\uFEFF{\r\n  // 🛠️ blå\r\n  "font": {"face":"名前"},\r\n}\r\n');
+    await writeFile(join(dir, 'settings.json'), original);
+    const store = await open(undefined, false);
+    expect(store.get().font.face).toBe('名前');
+    expect(await store.patch({ font: { size: 18 } }, 0)).toMatchObject({ revision: 1, changed: true });
+    expect(await readFile(store.path + '.bak')).toEqual(original);
+    expect(await readFile(store.path, 'utf8')).toBe(JSON.stringify(store.get(), null, 2) + '\n');
+  });
+
   it('rebases around a file edit before the watcher fires and preserves the last good JSONC', async () => {
     const store = await open(undefined, false);
     const external = '// outside edit\n{"font":{"size":24}}';

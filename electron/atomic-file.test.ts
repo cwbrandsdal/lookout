@@ -59,13 +59,12 @@ describe('writeFileAtomic', () => {
     const path = join(dir, 'settings.json');
     await writeFile(path, '{"v":1}');
     await writeFileAtomic(path, '{"v":2}');
-    const check = vi.fn(() => false);
-    await expect(writeFileAtomic(path, '{"v":3}', { isCurrent: check })).rejects.toThrow(FileChangedError);
-    expect(check).toHaveBeenCalledExactlyOnceWith('{"v":2}');
+    await expect(writeFileAtomic(path, '{"v":3}', { expectedGood: Buffer.from('{"v":1}') })).rejects.toThrow(FileChangedError);
+    await expect(writeFileAtomic(path, '{"v":3}', { expectedGood: null })).rejects.toThrow(FileChangedError);
     expect(await readFile(path, 'utf8')).toBe('{"v":2}');
     expect(await readFile(path + '.bak', 'utf8')).toBe('{"v":1}');
     expect((await readdir(dir)).sort()).toEqual(['settings.json', 'settings.json.bak']);
-    await writeFileAtomic(path, '{"v":4}', { isCurrent: (text) => text === '{"v":2}' });
+    await writeFileAtomic(path, '{"v":4}', { expectedGood: Buffer.from('{"v":2}') });
     expect(await readFile(path, 'utf8')).toBe('{"v":4}');
     expect(await readFile(path + '.bak', 'utf8')).toBe('{"v":2}');
   });
