@@ -845,4 +845,195 @@ describe('shell integration with a real renderer terminal', () => {
     expect(old.length).toBeGreaterThan(0);
     expect(old.every((marker) => marker.isDisposed)).toBe(true);
   });
+
+  it('coalesces repeated OSC title and progress updates in one parse batch and preserves clear progress', async () => {
+    manager.ensure('p');
+    const onChange = vi.fn();
+    const unsubscribe = useApp.subscribe(onChange);
+    try {
+      let burst = '';
+      for (let i = 1; i <= 40; i++) {
+        burst += `\x1b]0;Step ${i}\x07\x1b]9;4;1;${i}\x07`;
+      }
+      burst += '\x1b]2;Final Title\x07\x1b]9;4;2;88\x07';
+      await write(burst);
+      expect(onChange).toHaveBeenCalledOnce();
+      expect(getState().runtime.p).toMatchObject({ title: 'Final Title', progress: { state: 2, value: 88 } });
+
+      // Non-zero progress followed by clear (9;4;0) in the same batch clears progress in one update.
+      onChange.mockClear();
+      await write('\x1b]9;4;1;50\x07\x1b]9;4;1;75\x07\x1b]9;4;0\x07');
+      expect(onChange).toHaveBeenCalledOnce();
+      expect(getState().runtime.p.progress).toBeUndefined();
+
+      // Already cleared: set + clear in one batch produces no store churn; empty title is preserved.
+      onChange.mockClear();
+      await write('\x1b]9;4;1;30\x07\x1b]9;4;0\x07');
+      expect(onChange).not.toHaveBeenCalled();
+      expect(getState().runtime.p.progress).toBeUndefined();
+
+      await write('\x1b]9;4;1;45\x07');
+      expect(getState().runtime.p.progress).toEqual({ state: 1, value: 45 });
+      await write('\x1b]9;4;0\x07\x1b]0;\x07');
+      expect(getState().runtime.p.progress).toBeUndefined();
+      expect(getState().runtime.p.title).toBe('');
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('flushes pending title and progress before command finish, notification, and cwd boundaries', async () => {
+    const observed: Array<{ event: string; title?: string; progress?: { state: number; value: number }; cwd?: string }> = [];
+    const notify = vi.fn((paneId: string) => {
+      const rt = getState().runtime[paneId];
+      observed.push({ event: 'notify', title: rt.title, progress: rt.progress, cwd: rt.cwd });
+    });
+    const finished = vi.fn((paneId: string) => {
+      const rt = getState().runtime[paneId];
+      observed.push({ event: 'finished', title: rt.title, progress: rt.progress, cwd: rt.cwd });
+    });
+    manager.init({
+      settings: createDefaultSettings(), windowsBuild: 26100,
+      hooks: { isPaneVisible: () => true, closePane: vi.fn(), onCommandFinished: finished, notify, broadcastTargets: () => [] } as unknown as ManagerHooks,
+    });
+
+    await write(
+      osc('A') + osc('E;cargo test') + '\r\n' + osc('C')
+      + '\x1b]0;Ignored 1\x07\x1b]0;Title At Finish\x07\x1b]9;4;1;20\x07\x1b]9;4;1;95\x07'
+      + osc('D;0')
+      + '\x1b]0;Title Before Osc777\x07\x1b]777;notify;Build;Passed\x07'
+      + '\x1b]0;Title Before Osc9\x07\x1b]9;Done message\x07'
+      + '\x1b]0;Idle Title\x07\x1b]9;4;0\x07',
+    );
+
+    expect(finished).toHaveBeenCalledOnce();
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(observed).toEqual([
+      { event: 'finished', title: 'Title At Finish', progress: { state: 1, value: 95 }, cwd: undefined },
+      { event: 'notify', title: 'Title Before Osc777', progress: { state: 1, value: 95 }, cwd: undefined },
+      { event: 'notify', title: 'Title Before Osc9', progress: { state: 1, value: 95 }, cwd: undefined },
+    ]);
+    expect(getState().runtime.p).toMatchObject({
+      title: 'Idle Title',
+      progress: undefined,
+      commandRunning: false,
+      lastCommand: { command: 'cargo test', exitCode: 0 },
+    });
+  });
+
+  it('keeps queued progress cleared after exit and still delivers the final title and acknowledgement', async () => {
+    const listen = vi.spyOn(manager.host, 'listen');
+    await manager.start('p', launch);
+    const listener = listen.mock.calls[0][1];
+    const done = vi.fn();
+    listener.onData(osc('last output', 2) + osc('4;1;92', 9), done);
+    expect(listener.onExit(3)).toBe('retain');
+    await write('');
+    expect(done).toHaveBeenCalledOnce();
+    expect(getState().runtime.p).toMatchObject({ title: 'last output', status: 'exited', exitCode: 3, commandRunning: false });
+    expect(getState().runtime.p.progress).toBeUndefined();
+  });
+
+  it('keeps each bell in order with the title, working directory and progress reported at that point', async () => {
+    const settings = createDefaultSettings();
+    settings.terminal.bell.taskbar = false;
+    manager.init({
+      settings, windowsBuild: 26100,
+      hooks: { isPaneVisible: () => false } as unknown as ManagerHooks,
+    });
+    manager.ensure('p').startedAt = Date.now() - 4000;
+    const events: Array<[string | undefined, string | undefined, number | undefined]> = [];
+    const off = manager.onBellFlash('p', () => {
+      const { title, cwd, progress } = getState().runtime.p;
+      events.push([title, cwd, progress?.value]);
+    });
+    try {
+      await write(osc('Build', 2) + osc('9;C:\\work', 9) + osc('4;1;21', 9) + '\x07'
+        + osc('Test', 0) + osc('4;1;75', 9) + '\x07' + osc('Idle', 2) + osc('4;0', 9));
+      expect(events).toEqual([['Build', 'C:\\work', 21], ['Test', 'C:\\work', 75]]);
+      expect(getState().runtime.p).toMatchObject({ title: 'Idle', activity: true, bell: true, progress: undefined });
+      expect(getState().runtime.q).toEqual(createRuntime());
+    } finally {
+      off();
+    }
+  });
+
+  it('coalesces repeated scroll-driven sticky updates per parse batch while tracking interactive scroll', async () => {
+    const pane = manager.ensure('p');
+    pane.term.resize(80, 5);
+    pane.term.options.scrollback = 30;
+    await write('pad\r\n'.repeat(12) + osc('A') + osc('E;long-job') + '\r\n' + osc('C') + 'line\r\n'.repeat(20));
+    const initialPromptLine = pane.tracker.current!.prompt.line;
+    pane.term.scrollToLine(initialPromptLine + 2);
+
+    const seen: Array<{ command: string; promptLine: number } | null> = [];
+    const off = manager.onSticky('p', (sticky) => {
+      seen.push(sticky ? { command: sticky.command, promptLine: sticky.promptLine } : null);
+    });
+    expect(seen).toEqual([{ command: 'long-job', promptLine: initialPromptLine }]);
+    seen.length = 0;
+
+    // 6 lines trim scrollback while scrolled up: promptLine shifts internally per trimmed line, emitted once for the batch.
+    const beforeLine = pane.tracker.current!.prompt.line;
+    await write('more\r\n'.repeat(6));
+    const afterLine = pane.tracker.current!.prompt.line;
+    expect(afterLine).toBeLessThan(beforeLine);
+    expect(seen).toEqual([{ command: 'long-job', promptLine: afterLine }]);
+
+    // Interactive scroll to bottom flushes via microtask and clears the sticky header.
+    seen.length = 0;
+    manager.scroll('p', 'bottom');
+    await Promise.resolve();
+    expect(seen).toEqual([null]);
+    off();
+  });
+
+  it('discards stale presentation updates across restart, adopt reset, exit, and pane disposal', async () => {
+    const listen = vi.spyOn(manager.host, 'listen');
+    await manager.start('p', launch);
+    const listener = listen.mock.calls[0][1];
+
+    // Queued old OSC progress/title must not bleed past restart().
+    const done = vi.fn();
+    listener.onData('\x1b]0;Stale Title\x07\x1b]9;4;1;77\x07old output\r\n', done);
+    await manager.restart('p', launch);
+    expect(done).toHaveBeenCalledOnce();
+    expect(getState().runtime.p.progress).toBeUndefined();
+    expect(getState().runtime.p.title).toBeUndefined();
+
+    // Queued old write before adopt() still ACKs in order and discards old presentation on reset.
+    const oldListener = listen.mock.calls[1][1];
+    const oldDone = vi.fn();
+    oldListener.onData('\x1b]0;Pre-Adopt\x07\x1b]9;4;1;60\x07', oldDone);
+    vi.spyOn(manager.host, 'attach').mockResolvedValue({
+      ok: true, session: session('moved'), snapshot: '\x1b]0;Adopted Title\x07hello', tailChars: 0, target: { cols: 120, rows: 30 },
+    });
+    expect(await manager.adopt('p', 'moved')).toBe('attached');
+    await new Promise<void>((resolve) => manager.ensure('p').term.write('', resolve));
+    expect(oldDone).toHaveBeenCalledOnce();
+    expect(getState().runtime.p.title).toBe('Adopted Title');
+    expect(getState().runtime.p.progress).toBeUndefined();
+
+    // Synchronous fast-echo path flushes title before returning, and exit clears progress.
+    const movedListener = listen.mock.calls[2][1];
+    manager.ensure('p').term.input('x');
+    const fastDone = vi.fn();
+    movedListener.onData('\x1b]0;Fast Echo Title\x07\x1b]9;4;1;42\x07x', fastDone);
+    expect(fastDone).toHaveBeenCalledOnce();
+    expect(getState().runtime.p).toMatchObject({ title: 'Fast Echo Title', progress: { state: 1, value: 42 } });
+    expect(movedListener.onExit(3)).toBe('retain');
+    expect(getState().runtime.p).toMatchObject({ status: 'exited', exitCode: 3, title: 'Fast Echo Title', progress: undefined });
+
+    // Disposal + id reuse never lets a pending microtask from the old pane affect the new one.
+    const pane = manager.ensure('p');
+    const offSticky = manager.onSticky('p', vi.fn());
+    pane.term.scrollLines(-1);
+    manager.destroy('p', false);
+    offSticky();
+    setState((state) => ({ runtime: { ...state.runtime, p: createRuntime() } }));
+    manager.ensure('p');
+    await Promise.resolve();
+    expect(getState().runtime.p.title).toBeUndefined();
+    expect(getState().runtime.p.progress).toBeUndefined();
+  });
 });

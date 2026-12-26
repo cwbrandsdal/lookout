@@ -85,6 +85,11 @@ interface PaneTerminal {
   findListeners: Set<(state: FindState) => void>;
   bellListeners: Set<() => void>;
   lastSticky: StickyCommand | null;
+  // An own property with undefined progress is an explicit clear.
+  pendingPresentation?: Pick<PaneRuntime, 'title' | 'progress'>;
+  stickyDirty: boolean;
+  presentationScheduled: boolean;
+  draining: boolean;
   // Invalidates pending restores and launches when a pane restarts.
   generation: number;
   adopting?: string;
@@ -271,6 +276,9 @@ export class TerminalManager {
       findListeners: new Set(),
       bellListeners: new Set(),
       lastSticky: null,
+      stickyDirty: false,
+      presentationScheduled: false,
+      draining: false,
       generation: 0,
       exited: false,
       startedAt: Date.now(),
@@ -340,10 +348,13 @@ export class TerminalManager {
     pane.disposables.push(
       term.onData((data) => this.sendInput(pane.paneId, data, !pane.localWin32Key)),
       term.onBinary((data) => this.sendInput(pane.paneId, data, true)),
-      term.onTitleChange((title) => patchRuntime(pane.paneId, { title })),
+      term.onTitleChange((title) => this.queueTitle(pane, title)),
       term.onBell(() => this.handleBell(pane)),
-      term.onScroll(() => this.updateSticky(pane)),
-      term.onRender(() => this.updateSticky(pane)),
+      term.onScroll(() => this.queueSticky(pane)),
+      term.onRender(() => {
+        pane.stickyDirty = false;
+        this.updateSticky(pane);
+      }),
       term.onSelectionChange(() => this.handleSelectionChange(pane)),
 
       // Register after the image addon. Suppress only parser-generated
@@ -387,14 +398,14 @@ export class TerminalManager {
     term.onWriteParsed(() => {
       pane.tracker.maintain();
       // A shell's own startup output (banner, first prompt) is not news.
-      if (Date.now() - pane.startedAt < 3000) {
-        return;
+      if (Date.now() - pane.startedAt >= 3000 && !this.hooks.isPaneVisible(pane.paneId) && getState().runtime[pane.paneId]?.activity === false) {
+        this.flushPendingPresentation(pane, { activity: true });
+      } else {
+        this.flushPendingPresentation(pane);
       }
-      if (!this.hooks.isPaneVisible(pane.paneId)) {
-        const runtime = getState().runtime[pane.paneId];
-        if (runtime && !runtime.activity) {
-          patchRuntime(pane.paneId, { activity: true });
-        }
+      if (pane.stickyDirty) {
+        pane.stickyDirty = false;
+        this.updateSticky(pane);
       }
     });
   }
@@ -537,10 +548,60 @@ export class TerminalManager {
   // Shell integration
   // ---------------------------------------------------------------------------
 
+  private queueTitle(pane: PaneTerminal, title: string): void {
+    if (pane.draining) return;
+    (pane.pendingPresentation ??= {}).title = title;
+    this.schedulePresentationFlush(pane);
+  }
+
+  private queueProgress(pane: PaneTerminal, progress: PaneRuntime['progress']): void {
+    // The final write can still be queued when the exit message arrives.
+    if (pane.draining || pane.exited) return;
+    (pane.pendingPresentation ??= {}).progress = progress;
+    this.schedulePresentationFlush(pane);
+  }
+
+  private queueSticky(pane: PaneTerminal): void {
+    if (!pane.stickyListeners.size || pane.stickyDirty || pane.draining) return;
+    pane.stickyDirty = true;
+    this.schedulePresentationFlush(pane);
+  }
+
+  // Coalesce repeated OSC title/progress and scroll-driven sticky updates within
+  // one xterm parse batch, flushing synchronously in onWriteParsed (or on the
+  // microtask boundary for interactive scrolling and async parser handlers).
+  private schedulePresentationFlush(pane: PaneTerminal): void {
+    if (pane.presentationScheduled) return;
+    pane.presentationScheduled = true;
+    queueMicrotask(() => {
+      pane.presentationScheduled = false;
+      if (this.panes.get(pane.paneId) !== pane || pane.draining) return;
+      this.flushPendingPresentation(pane);
+      if (pane.stickyDirty) {
+        pane.stickyDirty = false;
+        this.updateSticky(pane);
+      }
+    });
+  }
+
+  private clearPendingPresentation(pane: PaneTerminal): void {
+    pane.pendingPresentation = undefined;
+    pane.stickyDirty = false;
+  }
+
+  // Observable shell events consume the current values before invoking their
+  // hooks. Event fields win (in particular, exit always clears progress).
+  private flushPendingPresentation(pane: PaneTerminal, patch?: Partial<PaneRuntime>): void {
+    const pending = pane.pendingPresentation;
+    pane.pendingPresentation = undefined;
+    const update = pending && patch ? Object.assign(pending, patch) : pending ?? patch;
+    if (update) patchRuntime(pane.paneId, update);
+  }
+
   private setCwd(pane: PaneTerminal, cwd: string): void {
     const clean = cwd.trim();
     if (clean) {
-      patchRuntime(pane.paneId, { cwd: clean, integrated: true });
+      this.flushPendingPresentation(pane, { cwd: clean, integrated: true });
     }
   }
 
@@ -568,7 +629,7 @@ export class TerminalManager {
       case 'C': {
         const now = Date.now();
         const record = tracker.beginOutput(now);
-        patchRuntime(pane.paneId, { commandRunning: true, commandStartedAt: now, currentCommand: record?.command });
+        this.flushPendingPresentation(pane, { commandRunning: true, commandStartedAt: now, currentCommand: record?.command });
         break;
       }
       case 'D': {
@@ -586,11 +647,11 @@ export class TerminalManager {
 
   private finishCommand(pane: PaneTerminal, record: CommandRecord | null, patch: Partial<PaneRuntime>): void {
     if (!record || (!record.output && !record.command)) {
-      patchRuntime(pane.paneId, patch);
+      this.flushPendingPresentation(pane, patch);
       return;
     }
     pane.tracker.decorateCommand(record, pane.host.isConnected);
-    patchRuntime(pane.paneId, {
+    this.flushPendingPresentation(pane, {
       ...patch,
       lastCommand: {
         command: record.command,
@@ -607,7 +668,7 @@ export class TerminalManager {
     if (first === '4') {
       const state = Number(second ?? 0) || 0;
       const value = Math.max(0, Math.min(100, Number(third ?? 0) || 0));
-      patchRuntime(pane.paneId, { progress: state === 0 ? undefined : { state, value } });
+      this.queueProgress(pane, state === 0 ? undefined : { state, value });
       return true;
     }
     if (first === '9' && second) {
@@ -624,26 +685,22 @@ export class TerminalManager {
 
   private handleNotification(pane: PaneTerminal, title: string, body: string): void {
     const visible = this.hooks.isPaneVisible(pane.paneId) && getState().flags.focused;
-    if (!visible) {
-      patchRuntime(pane.paneId, { bell: true });
-    }
+    this.flushPendingPresentation(pane, visible ? undefined : { bell: true });
     this.hooks.notify(pane.paneId, title, body);
   }
 
   private handleBell(pane: PaneTerminal): void {
     const { bell } = this.settings.terminal;
+    const visible = this.hooks.isPaneVisible(pane.paneId) && getState().flags.focused;
+    this.flushPendingPresentation(pane, visible ? undefined : { bell: true });
     if (bell.visual) {
       pane.bellListeners.forEach((listener) => listener());
     }
     if (bell.sound) {
       window.lookout.beep();
     }
-    const visible = this.hooks.isPaneVisible(pane.paneId) && getState().flags.focused;
-    if (!visible) {
-      patchRuntime(pane.paneId, { bell: true });
-      if (bell.taskbar) {
-        window.lookout.flashFrame();
-      }
+    if (!visible && bell.taskbar) {
+      window.lookout.flashFrame();
     }
   }
 
@@ -730,6 +787,8 @@ export class TerminalManager {
     const generation = ++pane.generation;
     pane.profile = profile;
     pane.exited = false;
+    pane.draining = false;
+    this.clearPendingPresentation(pane);
     patchRuntime(paneId, { status: 'starting', sessionId: undefined, error: undefined, exitCode: undefined, commandRunning: false, inputSincePrompt: false });
 
     // Register the launch before the first await. A close or restart while
@@ -787,6 +846,7 @@ export class TerminalManager {
     const generation = ++pane.generation;
     pane.adopting = sessionId;
     pane.profile = profile;
+    pane.draining = false;
     // Do not reflow hidden scrollback to an arbitrary default size. The
     // first mounted view will fit it to the real container.
     const size = !pane.opened && previousSize ? previousSize : this.currentSize(pane);
@@ -804,11 +864,15 @@ export class TerminalManager {
     const { session, snapshot, tailChars, target } = result;
     const replay = { tailChars, target };
     pane.replay = replay;
+    pane.draining = true;
     const reset = () => {
       if (!this.current(pane, generation)) return;
+      pane.draining = false;
+      this.clearPendingPresentation(pane);
       pane.tracker.clear();
       this.clearFind(paneId);
       pane.term.reset();
+      this.updateSticky(pane);
       pane.term.resize(session.cols, session.rows);
       if (session.unicodeVersion) this.loadUnicode(pane.term, session.unicodeVersion);
       pane.win32 = session.win32Input ?? false;
@@ -858,7 +922,7 @@ export class TerminalManager {
     // A pane kept open on exit still owns the mirror. Reuse the regular
     // attach path for reload and tear-off, without copying VT through main.
     if (!close && sessionId) this.reserve(pane.paneId, sessionId);
-    patchRuntime(pane.paneId, { status: 'exited', exitCode, sessionId: undefined, commandRunning: false, progress: undefined });
+    this.flushPendingPresentation(pane, { status: 'exited', exitCode, sessionId: undefined, commandRunning: false, progress: undefined });
 
     if (close) {
       this.hooks.closePane(pane.paneId);
@@ -875,6 +939,8 @@ export class TerminalManager {
     const pane = this.ensure(paneId, profile);
     const generation = ++pane.generation;
     pane.exited = true;
+    pane.draining = false;
+    this.clearPendingPresentation(pane);
     patchRuntime(paneId, { status: 'exited', sessionId: undefined });
     const history = buffer ? await buffer.catch(() => null) : null;
     if (!this.current(pane, generation)) return;
@@ -900,6 +966,8 @@ export class TerminalManager {
       pane.win32 = false;
       pane.encoder.releaseAll();
       pane.exited = true;
+      pane.draining = false;
+      this.clearPendingPresentation(pane);
       runtime[pane.paneId] = {
         ...previous, status: 'exited', exitCode: -1, sessionId: undefined, progress: undefined,
         commandRunning: false, currentCommand: undefined, commandStartedAt: undefined, inputSincePrompt: false,
@@ -925,6 +993,8 @@ export class TerminalManager {
     pane.stopListening = undefined;
     pane.sessionId = pane.adopting = undefined;
     if (sessionId) this.host.kill(sessionId);
+    pane.draining = true;
+    this.clearPendingPresentation(pane);
     patchRuntime(paneId, {
       status: 'starting', sessionId: undefined, progress: undefined, commandRunning: false, currentCommand: undefined,
       commandStartedAt: undefined, inputSincePrompt: false, lastCommand: undefined, restored: false,
@@ -933,9 +1003,12 @@ export class TerminalManager {
     // old scrollback and OSC sequences cannot bleed into the new session.
     await new Promise<void>((resolve) => pane.term.write('', resolve));
     if (!this.current(pane, generation)) return;
+    pane.draining = false;
+    this.clearPendingPresentation(pane);
     pane.tracker.clear();
     this.clearFind(paneId);
     pane.term.reset();
+    this.updateSticky(pane);
     pane.win32 = false;
     pane.encoder.releaseAll();
     await this.start(paneId, launch, profile);
@@ -951,6 +1024,9 @@ export class TerminalManager {
     this.cancelFindTimer(pane);
     if (pane.resizeTimer !== null) window.clearTimeout(pane.resizeTimer);
     if (pane.copyOnSelectTimer !== null) window.clearTimeout(pane.copyOnSelectTimer);
+    pane.draining = false;
+    this.clearPendingPresentation(pane);
+    pane.stickyListeners.clear();
     pane.stopListening?.();
     pane.disposables.forEach((disposable) => {
       try {
@@ -1441,8 +1517,12 @@ export class TerminalManager {
     // A remounted pane may still be scrolled to exactly the same command.
     if (!pane.stickyListeners.size) pane.lastSticky = null;
     pane.stickyListeners.add(listener);
-    if (pane.stickyListeners.size === 1) this.updateSticky(pane);
-    else listener(pane.lastSticky);
+    if (pane.stickyListeners.size === 1) {
+      pane.stickyDirty = false;
+      this.updateSticky(pane);
+    } else {
+      listener(pane.lastSticky);
+    }
     return () => pane.stickyListeners.delete(listener);
   }
 
