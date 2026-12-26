@@ -201,10 +201,12 @@ html.is-pane-dragging * {
   box-shadow: var(--shadow-pop);
   display: flex;
   gap: 8px;
+  left: 0;
   max-width: 280px;
   padding: 6px 10px;
   pointer-events: none;
   position: fixed;
+  top: 0;
   z-index: 60;
 }
 .drag-ghost__glyph {
@@ -239,6 +241,9 @@ html.is-pane-dragging * {
   top: 50%;
   transform: translate(-50%, -50%);
   z-index: 9;
+}
+.pane__size:empty {
+  display: none;
 }
 
 /* ---- Sidebar as a drop target --------------------------------------------- */

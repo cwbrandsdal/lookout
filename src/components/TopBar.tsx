@@ -1,10 +1,13 @@
+import { memo, useEffect, useState } from 'react';
 import { ArrowDown, ArrowUp, GitBranch, Maximize2, Minimize2, MoreHorizontal, Radio, Search, Shield } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 
 import { openTabMenu } from './overlays/menus';
-import { profileGlyph, useNow } from './ui-helpers';
+import { CommandDuration } from './CommandDuration';
+import { usePaneDisplay } from './pane-selectors';
+import { profileGlyph } from './ui-helpers';
 import { findProfile, getActiveTab, paneTitle, shortenPath, toggleBroadcast, toggleZoom } from '../state/actions';
-import { gitKey, patchUi, useApp } from '../state/store';
+import { patchUi, selectActiveTab, useApp, type CommandSummary } from '../state/store';
 import { formatDuration } from '../terminal/terminal-manager';
 
 /**
@@ -12,34 +15,30 @@ import { formatDuration } from '../terminal/terminal-manager';
  * running command) on the left, pane actions on the right, native Windows
  * caption buttons (with snap layouts) painted by the OS at the far right.
  */
-export function TopBar() {
-  const { tab, runtime, git, homeDir, elevated, windowKind } = useApp(
+export const TopBar = memo(function TopBar() {
+  const { tabId, paneId, panes, zoomed, broadcast, elevated, windowKind } = useApp(
     useShallow((state) => {
-      const active = state.tabs.find((entry) => entry.id === state.activeTabId);
-      const paneId = active?.focusedPaneId;
-      const runtime = paneId ? state.runtime[paneId] : undefined;
-      const cwd = runtime?.cwd ?? (paneId ? active?.panes[paneId]?.cwd : undefined);
+      const active = selectActiveTab(state);
       return {
-        tab: active,
-        runtime,
-        git: cwd ? state.git[gitKey(cwd)] : undefined,
-        homeDir: state.homeDir,
+        tabId: active?.id,
+        paneId: active?.focusedPaneId,
+        panes: active?.panes,
+        zoomed: Boolean(active?.zoomedPaneId),
+        broadcast: active?.broadcast,
         elevated: state.elevated,
         windowKind: state.windowKind,
       };
     }),
   );
-  const now = useNow(true);
-
-  if (!tab) {
+  const spec = paneId ? panes?.[paneId] : undefined;
+  const { runtime, cwd, homeDir, git } = usePaneDisplay(paneId, spec?.cwd);
+  if (!tabId || !paneId || !panes) {
     return <header className="topbar drag" />;
   }
 
-  const paneId = tab.focusedPaneId;
-  const spec = tab.panes[paneId];
   const profile = findProfile(spec?.profileId);
-  const cwd = runtime?.cwd ?? spec?.cwd;
-  const multiPane = Object.keys(tab.panes).length > 1;
+  const title = paneTitle(paneId, spec);
+  const multiPane = Object.keys(panes).length > 1;
   const last = runtime?.lastCommand;
 
   return (
@@ -53,8 +52,8 @@ export function TopBar() {
         <span className="topbar__profile" title={profile.name}>
           {profile.icon ?? profileGlyph(profile.shellKind)}
         </span>
-        <span className="topbar__title truncate">{paneTitle(paneId)}</span>
-        {cwd && shortenPath(cwd, homeDir) !== paneTitle(paneId) ? <Breadcrumb cwd={cwd} homeDir={homeDir} /> : null}
+        <span className="topbar__title truncate">{title}</span>
+        {cwd && shortenPath(cwd, homeDir) !== title ? <Breadcrumb cwd={cwd} homeDir={homeDir} /> : null}
         {git ? (
           <span className={`topbar__git no-drag ${git.dirty ? 'is-dirty' : ''}`} title={`${git.repoRoot}\n${git.staged} staged · ${git.unstaged} changed · ${git.untracked} untracked`}>
             <GitBranch size={11} />
@@ -78,16 +77,13 @@ export function TopBar() {
           <span className="chip chip--accent topbar__running" title={runtime.currentCommand}>
             <span className="topbar__pulse" />
             <span className="truncate mono">{runtime.currentCommand || 'running'}</span>
-            {runtime.commandStartedAt ? <span className="mono">{formatDuration(now - runtime.commandStartedAt)}</span> : null}
+            {runtime.commandStartedAt ? <span className="mono"><CommandDuration startedAt={runtime.commandStartedAt} /></span> : null}
           </span>
-        ) : last && last.exitCode !== undefined && now - last.endedAt < 120_000 ? (
-          <span className={`chip mono ${last.exitCode === 0 ? 'chip--ok' : 'chip--error'}`} title={last.command}>
-            {last.exitCode === 0 ? '✓' : `✗ ${last.exitCode}`}
-            {last.durationMs !== undefined && last.durationMs >= 1000 ? ` ${formatDuration(last.durationMs)}` : ''}
-          </span>
+        ) : last?.exitCode !== undefined ? (
+          <RecentCommand key={last.endedAt} last={last} />
         ) : null}
-        {tab.zoomedPaneId ? <span className="chip">Zoomed</span> : null}
-        {tab.broadcast ? (
+        {zoomed ? <span className="chip">Zoomed</span> : null}
+        {broadcast ? (
           <span className="chip chip--accent">
             <Radio size={10} /> Broadcast
           </span>
@@ -97,10 +93,10 @@ export function TopBar() {
       <div className="topbar__actions no-drag">
         {multiPane ? (
           <>
-            <button className={`icon-btn ${tab.zoomedPaneId ? 'is-on' : ''}`} onClick={() => toggleZoom()} title="Zoom pane (Ctrl+Shift+Z)" type="button">
-              {tab.zoomedPaneId ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            <button className={`icon-btn ${zoomed ? 'is-on' : ''}`} onClick={() => toggleZoom()} title="Zoom pane (Ctrl+Shift+Z)" type="button">
+              {zoomed ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
             </button>
-            <button className={`icon-btn ${tab.broadcast ? 'is-on' : ''}`} onClick={() => toggleBroadcast()} title="Broadcast input to all panes" type="button">
+            <button className={`icon-btn ${broadcast ? 'is-on' : ''}`} onClick={() => toggleBroadcast()} title="Broadcast input to all panes" type="button">
               <Radio size={13} />
             </button>
           </>
@@ -112,7 +108,7 @@ export function TopBar() {
           className="icon-btn"
           onClick={(event) => {
             const rect = event.currentTarget.getBoundingClientRect();
-            openTabMenu(tab.id, rect.left, rect.bottom + 4);
+            openTabMenu(tabId, rect.left, rect.bottom + 4);
           }}
           title="Tab actions"
           type="button"
@@ -123,9 +119,27 @@ export function TopBar() {
       {windowKind === 'normal' ? <div className="topbar__caption" /> : null}
     </header>
   );
+});
+
+function RecentCommand({ last }: { last: CommandSummary }) {
+  const expiresAt = last.endedAt + 120_000;
+  const [visible, setVisible] = useState(() => Date.now() < expiresAt);
+  useEffect(() => {
+    if (visible) {
+      const timer = window.setTimeout(() => setVisible(false), expiresAt - Date.now());
+      return () => window.clearTimeout(timer);
+    }
+  }, [expiresAt, visible]);
+
+  return visible ? (
+    <span className={`chip mono ${last.exitCode === 0 ? 'chip--ok' : 'chip--error'}`} title={last.command}>
+      {last.exitCode === 0 ? '✓' : `✗ ${last.exitCode}`}
+      {last.durationMs !== undefined && last.durationMs >= 1000 ? ` ${formatDuration(last.durationMs)}` : ''}
+    </span>
+  ) : null;
 }
 
-function Breadcrumb({ cwd, homeDir }: { cwd: string; homeDir: string }) {
+const Breadcrumb = memo(function Breadcrumb({ cwd, homeDir }: { cwd: string; homeDir: string }) {
   const display = homeDir && cwd.toLowerCase().startsWith(homeDir.toLowerCase()) ? `~${cwd.slice(homeDir.length)}` : cwd;
   const parts = display.split(/[\\/]/).filter(Boolean);
   const isHomeRooted = display.startsWith('~');
@@ -159,5 +173,5 @@ function Breadcrumb({ cwd, homeDir }: { cwd: string; homeDir: string }) {
       })}
     </nav>
   );
-}
+});
 

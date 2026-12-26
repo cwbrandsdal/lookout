@@ -1,4 +1,4 @@
-// N-ary split layout tree. All operations are pure and return new trees.
+// N-ary split layout tree. Operations are pure and share unchanged branches.
 
 import type { LayoutNode, PaneNode, SplitDirection, SplitNode } from './session';
 
@@ -21,8 +21,19 @@ export function listPaneIds(node: LayoutNode): string[] {
   if (node.type === 'pane') {
     return [node.paneId];
   }
+  const ids: string[] = [];
+  appendPaneIds(node, ids);
+  return ids;
+}
 
-  return node.children.flatMap(listPaneIds);
+function appendPaneIds(node: SplitNode, ids: string[]) {
+  for (const child of node.children) {
+    if (child.type === 'pane') {
+      ids.push(child.paneId);
+    } else {
+      appendPaneIds(child, ids);
+    }
+  }
 }
 
 export function containsPane(node: LayoutNode, paneId: string): boolean {
@@ -61,13 +72,22 @@ function split(direction: SplitDirection, children: LayoutNode[], sizes?: number
 }
 
 export function normalizeSizes(sizes: number[]): number[] {
-  const clean = sizes.map((size) => (Number.isFinite(size) && size > 0 ? size : 0));
-  const total = clean.reduce((sum, size) => sum + size, 0);
-  if (total <= 0) {
-    return sizes.map(() => 1 / sizes.length);
+  const clean: number[] = [];
+  let total = 0;
+  for (const size of sizes) {
+    const value = Number.isFinite(size) && size > 0 ? size : 0;
+    clean.push(value);
+    total += value;
   }
-
-  return clean.map((size) => size / total);
+  if (total <= 0) {
+    return clean.fill(1 / sizes.length);
+  }
+  if (total !== 1) {
+    for (let index = 0; index < clean.length; index += 1) {
+      clean[index] /= total;
+    }
+  }
+  return clean;
 }
 
 function edgeDirection(edge: Edge): SplitDirection {
@@ -76,6 +96,21 @@ function edgeDirection(edge: Edge): SplitDirection {
 
 function edgeIsAfter(edge: Edge): boolean {
   return edge === 'right' || edge === 'down';
+}
+
+function mapChildren(node: SplitNode, visit: (child: LayoutNode) => LayoutNode): SplitNode {
+  let children = node.children;
+  for (let index = 0; index < children.length; index += 1) {
+    const child = children[index];
+    const next = visit(child);
+    if (next !== child) {
+      if (children === node.children) {
+        children = children.slice();
+      }
+      children[index] = next;
+    }
+  }
+  return children === node.children ? node : { ...node, children };
 }
 
 /**
@@ -87,6 +122,7 @@ export function splitPane(tree: LayoutNode, targetPaneId: string, newPaneId: str
   const direction = edgeDirection(edge);
   const after = edgeIsAfter(edge);
   const newFraction = Math.min(0.9, Math.max(0.1, fraction));
+  const isTarget = (child: LayoutNode) => child.type === 'pane' && child.paneId === targetPaneId;
 
   const visit = (node: LayoutNode): LayoutNode => {
     if (node.type === 'pane') {
@@ -99,8 +135,8 @@ export function splitPane(tree: LayoutNode, targetPaneId: string, newPaneId: str
       return split(direction, children, sizes);
     }
 
-    const directIndex = node.children.findIndex((child) => child.type === 'pane' && child.paneId === targetPaneId);
-    if (directIndex >= 0 && node.direction === direction) {
+    const directIndex = node.direction === direction ? node.children.findIndex(isTarget) : -1;
+    if (directIndex >= 0) {
       const children = [...node.children];
       const sizes = [...node.sizes];
       const targetSize = sizes[directIndex];
@@ -112,7 +148,7 @@ export function splitPane(tree: LayoutNode, targetPaneId: string, newPaneId: str
       return { ...node, children, sizes: normalizeSizes(sizes) };
     }
 
-    return { ...node, children: node.children.map(visit) };
+    return mapChildren(node, visit);
   };
 
   return visit(tree);
@@ -124,15 +160,30 @@ export function removePane(tree: LayoutNode, paneId: string): LayoutNode | null 
     return tree.paneId === paneId ? null : tree;
   }
 
-  const children: LayoutNode[] = [];
-  const sizes: number[] = [];
-  tree.children.forEach((child, index) => {
+  let children = tree.children;
+  let sizes = tree.sizes;
+  let needsMerge = false;
+  // Walk backward so removing a child leaves the remaining indexes intact.
+  for (let index = tree.children.length - 1; index >= 0; index -= 1) {
+    const child = tree.children[index];
     const next = removePane(child, paneId);
-    if (next) {
-      children.push(next);
-      sizes.push(tree.sizes[index] ?? 0);
+    needsMerge ||= next?.type === 'split' && next.direction === tree.direction;
+    if (next === child) {
+      continue;
     }
-  });
+    if (children === tree.children) {
+      children = children.slice();
+    }
+    if (next) {
+      children[index] = next;
+    } else {
+      children.splice(index, 1);
+      if (sizes === tree.sizes) {
+        sizes = sizes.slice();
+      }
+      sizes.splice(index, 1);
+    }
+  }
 
   if (!children.length) {
     return null;
@@ -142,19 +193,23 @@ export function removePane(tree: LayoutNode, paneId: string): LayoutNode | null 
     return children[0];
   }
 
-  return flatten({ ...tree, children, sizes: normalizeSizes(sizes) });
+  if (sizes !== tree.sizes) {
+    sizes = normalizeSizes(sizes);
+  }
+  const result = children === tree.children ? tree : { ...tree, children, sizes };
+  return needsMerge ? flattenLevel(result) : result;
 }
 
 /** Merges nested splits that run in the same direction as their parent. */
 export function flatten(node: LayoutNode): LayoutNode {
-  if (node.type === 'pane') {
-    return node;
-  }
+  return node.type === 'pane' ? node : flattenLevel(mapChildren(node, flatten));
+}
 
+/** The children have already been flattened by the caller's bottom-up walk. */
+function flattenLevel(node: SplitNode): LayoutNode {
   const children: LayoutNode[] = [];
   const sizes: number[] = [];
-  node.children.forEach((rawChild, index) => {
-    const child = flatten(rawChild);
+  node.children.forEach((child, index) => {
     const size = node.sizes[index] ?? 1 / node.children.length;
     if (child.type === 'split' && child.direction === node.direction) {
       child.children.forEach((grandChild, grandIndex) => {
@@ -184,20 +239,26 @@ export function equalize(node: LayoutNode): LayoutNode {
 
 /** Replaces the sizes of the split found at `path` (child indexes from the root). */
 export function setSizesAtPath(tree: LayoutNode, path: number[], sizes: number[]): LayoutNode {
-  if (tree.type === 'pane') {
-    return tree;
-  }
-
-  if (!path.length) {
-    const clamped = clampSizes(sizes);
-    return clamped.length === tree.children.length ? { ...tree, sizes: clamped } : tree;
-  }
-
-  const [head, ...rest] = path;
-  return {
-    ...tree,
-    children: tree.children.map((child, index) => (index === head ? setSizesAtPath(child, rest, sizes) : child)),
+  const visit = (node: LayoutNode, depth: number): LayoutNode => {
+    if (node.type === 'pane') {
+      return node;
+    }
+    if (depth === path.length) {
+      if (sizes.length !== node.children.length) {
+        return node;
+      }
+      const clamped = clampSizes(sizes);
+      return clamped.every((size, index) => size === node.sizes[index]) ? node : { ...node, sizes: clamped };
+    }
+    const index = path[depth];
+    const child = node.children[index];
+    if (!child) {
+      return node;
+    }
+    const next = visit(child, depth + 1);
+    return next === child ? node : { ...node, children: node.children.with(index, next) };
   };
+  return visit(tree, 0);
 }
 
 function clampSizes(sizes: number[]): number[] {
@@ -218,55 +279,57 @@ export function resizePane(tree: LayoutNode, paneId: string, edge: Edge, delta =
   const direction = edgeDirection(edge);
   const towardsEnd = edgeIsAfter(edge);
 
-  const visit = (node: LayoutNode): { node: LayoutNode; handled: boolean } => {
+  // A miss returns null. When we find the pane, walk back up once until the
+  // first eligible divider, without searching each subtree again.
+  const visit = (node: LayoutNode): { node: LayoutNode; handled: boolean } | null => {
     if (node.type === 'pane') {
-      return { node, handled: false };
+      return node.paneId === paneId ? { node, handled: false } : null;
     }
 
-    const childIndex = node.children.findIndex((child) => containsPane(child, paneId));
-    if (childIndex < 0) {
-      return { node, handled: false };
-    }
+    for (let index = 0; index < node.children.length; index += 1) {
+      const child = node.children[index];
+      const inner = visit(child);
+      if (!inner) {
+        continue;
+      }
+      if (inner.handled) {
+        return { node: inner.node === child ? node : { ...node, children: node.children.with(index, inner.node) }, handled: true };
+      }
 
-    const inner = visit(node.children[childIndex]);
-    if (inner.handled) {
-      const children = [...node.children];
-      children[childIndex] = inner.node;
-      return { node: { ...node, children }, handled: true };
+      const neighbour = towardsEnd ? index + 1 : index - 1;
+      if (node.direction !== direction || neighbour < 0 || neighbour >= node.children.length) {
+        return { node, handled: false };
+      }
+      const available = node.sizes[neighbour] - MIN_PANE_FRACTION;
+      const applied = Math.max(-(node.sizes[index] - MIN_PANE_FRACTION), Math.min(delta, available));
+      if (applied === 0) {
+        return { node, handled: true };
+      }
+      const sizes = [...node.sizes];
+      sizes[index] += applied;
+      sizes[neighbour] -= applied;
+      return { node: { ...node, sizes: normalizeSizes(sizes) }, handled: true };
     }
-
-    if (node.direction !== direction) {
-      return { node, handled: false };
-    }
-
-    const neighbourIndex = towardsEnd ? childIndex + 1 : childIndex - 1;
-    if (neighbourIndex < 0 || neighbourIndex >= node.children.length) {
-      return { node, handled: false };
-    }
-
-    const sizes = [...node.sizes];
-    const available = sizes[neighbourIndex] - MIN_PANE_FRACTION;
-    const applied = Math.max(-(sizes[childIndex] - MIN_PANE_FRACTION), Math.min(delta, available));
-    sizes[childIndex] += applied;
-    sizes[neighbourIndex] -= applied;
-    return { node: { ...node, sizes: normalizeSizes(sizes) }, handled: true };
+    return null;
   };
 
-  return visit(tree).node;
+  return visit(tree)?.node ?? tree;
 }
 
 export function swapPanes(tree: LayoutNode, firstPaneId: string, secondPaneId: string): LayoutNode {
-  if (tree.type === 'pane') {
-    if (tree.paneId === firstPaneId) {
+  const visit = (node: LayoutNode): LayoutNode => {
+    if (node.type === 'split') {
+      return mapChildren(node, visit);
+    }
+    if (node.paneId === firstPaneId) {
       return paneLeaf(secondPaneId);
     }
-    if (tree.paneId === secondPaneId) {
+    if (node.paneId === secondPaneId) {
       return paneLeaf(firstPaneId);
     }
-    return tree;
-  }
-
-  return { ...tree, children: tree.children.map((child) => swapPanes(child, firstPaneId, secondPaneId)) };
+    return node;
+  };
+  return firstPaneId === secondPaneId ? tree : visit(tree);
 }
 
 /** Moves a pane next to another pane (drag & drop). */
@@ -385,7 +448,7 @@ export function sanitizeLayout(input: unknown, validPaneIds: Set<string>): Layou
       return children[0];
     }
 
-    return flatten({ type: 'split', direction, children, sizes: normalizeSizes(sizes.some((size) => size > 0) ? sizes : children.map(() => 1)) });
+    return flattenLevel({ type: 'split', direction, children, sizes: normalizeSizes(sizes) });
   }
 
   return null;

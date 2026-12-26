@@ -1,45 +1,83 @@
-import { Fragment, useRef, type PointerEvent as ReactPointerEvent } from 'react';
+import { Fragment, memo, useMemo, type PointerEvent as ReactPointerEvent } from 'react';
 
-import { listPaneIds } from '../shared/layout';
 import type { LayoutNode, SplitNode } from '../shared/session';
 import { setSplitSizes } from '../state/actions';
 import { patchUi, useApp, type TabRuntime } from '../state/store';
 import { snapFraction } from './drop-zones';
 import { PaneView } from './PaneView';
+import { trackResize } from './ui-helpers';
 
-export function PaneGrid({ tab }: { tab: TabRuntime }) {
+export const PaneGrid = memo(function PaneGrid({ tab }: { tab: TabRuntime }) {
   const paneHeaders = useApp((state) => state.settings.window.paneHeaders);
-  const multi = Object.keys(tab.panes).length > 1;
+  const multi = useMemo(() => Object.keys(tab.panes).length > 1, [tab.panes]);
   const showHeaders = paneHeaders === 'always' || (paneHeaders === 'auto' && multi && !tab.zoomedPaneId);
 
   if (tab.zoomedPaneId && tab.panes[tab.zoomedPaneId]) {
     return (
       <div className="grid">
-        <PaneView focused multi={false} paneId={tab.zoomedPaneId} showHeader={paneHeaders === 'always'} tab={tab} />
+        <PaneView
+          broadcast={tab.broadcast}
+          key={tab.zoomedPaneId}
+          multi={false}
+          paneId={tab.zoomedPaneId}
+          showHeader={paneHeaders === 'always'}
+          spec={tab.panes[tab.zoomedPaneId]}
+          tabId={tab.id}
+          zoomed
+        />
       </div>
     );
   }
 
   return (
     <div className={`grid ${multi ? 'grid--multi' : ''} ${tab.broadcast ? 'grid--broadcast' : ''}`}>
-      <LayoutView node={tab.layout} path={[]} showHeaders={showHeaders} tab={tab} />
+      <LayoutView
+        broadcast={tab.broadcast}
+        multi={multi}
+        node={tab.layout}
+        panes={tab.panes}
+        showHeaders={showHeaders}
+        tabId={tab.id}
+      />
     </div>
   );
-}
+});
 
 function nodeKey(node: LayoutNode): string {
-  return node.type === 'pane' ? node.paneId : `split:${listPaneIds(node)[0]}`;
+  if (node.type === 'pane') {
+    return node.paneId;
+  }
+  let first = node.children[0];
+  while (first?.type === 'split') {
+    first = first.children[0];
+  }
+  return `split:${first?.paneId}`;
 }
 
-function LayoutView({ node, path, tab, showHeaders }: { node: LayoutNode; path: number[]; tab: TabRuntime; showHeaders: boolean }) {
+interface LayoutViewProps {
+  node: LayoutNode;
+  parentPath?: number[];
+  position?: number;
+  tabId: string;
+  panes: TabRuntime['panes'];
+  broadcast: boolean;
+  multi: boolean;
+  showHeaders: boolean;
+}
+
+// Resizing replaces only the path to the affected split. Pass stable paths
+// and individual tab fields so the other branches can skip the entire render.
+const LayoutView = memo(function LayoutBranch({ node, parentPath, position, ...grid }: LayoutViewProps) {
+  const path = useMemo(() => parentPath && position !== undefined ? [...parentPath, position] : [], [parentPath, position]);
   if (node.type === 'pane') {
     return (
       <PaneView
-        focused={tab.focusedPaneId === node.paneId}
-        multi={Object.keys(tab.panes).length > 1}
+        broadcast={grid.broadcast}
+        multi={grid.multi}
         paneId={node.paneId}
-        showHeader={showHeaders}
-        tab={tab}
+        showHeader={grid.showHeaders}
+        spec={grid.panes[node.paneId]}
+        tabId={grid.tabId}
       />
     );
   }
@@ -49,61 +87,54 @@ function LayoutView({ node, path, tab, showHeaders }: { node: LayoutNode; path: 
       {node.children.map((child, index) => (
         <Fragment key={nodeKey(child)}>
           <div className="split__cell" style={{ flexGrow: node.sizes[index] ?? 1, flexBasis: 0 }}>
-            <LayoutView node={child} path={[...path, index]} showHeaders={showHeaders} tab={tab} />
+            <LayoutView {...grid} node={child} parentPath={path} position={index} />
           </div>
-          {index < node.children.length - 1 ? <Divider index={index} node={node} path={path} tabId={tab.id} /> : null}
+          {index < node.children.length - 1 ? <Divider index={index} node={node} path={path} tabId={grid.tabId} /> : null}
         </Fragment>
       ))}
     </div>
   );
-}
+});
 
 function Divider({ node, path, index, tabId }: { node: SplitNode; path: number[]; index: number; tabId: string }) {
-  const ref = useRef<HTMLDivElement | null>(null);
-
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const container = ref.current?.parentElement;
+    const target = event.currentTarget;
+    const container = target.parentElement;
     if (!container || event.button !== 0) {
       return;
     }
     event.preventDefault();
-    const target = event.currentTarget;
-    target.setPointerCapture(event.pointerId);
-    target.classList.add('is-dragging');
-
     const horizontal = node.direction === 'row';
     const rect = container.getBoundingClientRect();
-    const total = horizontal ? rect.width : rect.height;
+    const total = Math.max(1, horizontal ? rect.width : rect.height);
     const start = horizontal ? event.clientX : event.clientY;
     const initial = [...node.sizes];
     const pair = initial[index] + initial[index + 1];
-    const minFraction = Math.min(pair / 2, 48 / Math.max(total, 1));
-    let frame = 0;
-    patchUi({ resizingTabId: tabId });
+    const minFraction = Math.min(pair / 2, 48 / total);
+    let previous = initial[index];
 
     const move = (moveEvent: PointerEvent) => {
-      const delta = ((horizontal ? moveEvent.clientX : moveEvent.clientY) - start) / Math.max(total, 1);
+      const delta = ((horizontal ? moveEvent.clientX : moveEvent.clientY) - start) / total;
       let first = Math.min(pair - minFraction, Math.max(minFraction, initial[index] + delta));
       // Magnetic ½ ⅓ ⅔ (of the two panes being resized); hold Alt for free resizing.
       if (!moveEvent.altKey) {
         first = snapFraction(first / pair) * pair;
       }
+      if (first === previous) {
+        return;
+      }
+      previous = first;
       const sizes = [...initial];
       sizes[index] = first;
       sizes[index + 1] = pair - first;
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => setSplitSizes(tabId, path, sizes));
+      setSplitSizes(tabId, path, sizes);
     };
-    const up = () => {
+    trackResize(target, event.pointerId, move, () => {
       patchUi({ resizingTabId: null });
       target.classList.remove('is-dragging');
-      target.removeEventListener('pointermove', move);
-      target.removeEventListener('pointerup', up);
-      target.removeEventListener('pointercancel', up);
-    };
-    target.addEventListener('pointermove', move);
-    target.addEventListener('pointerup', up);
-    target.addEventListener('pointercancel', up);
+    });
+    target.classList.add('is-dragging');
+    patchUi({ resizingTabId: tabId });
   };
 
   return (
@@ -117,7 +148,6 @@ function Divider({ node, path, index, tabId }: { node: SplitNode; path: number[]
         setSplitSizes(tabId, path, sizes);
       }}
       onPointerDown={onPointerDown}
-      ref={ref}
       title="Drag to resize (snaps to ½ ⅓ ⅔, hold Alt to resize freely) · double-click to even out"
     />
   );

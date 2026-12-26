@@ -1,20 +1,24 @@
-import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { ArrowDown, ArrowUp, CaseSensitive, GripVertical, Maximize2, Plus, Regex, WholeWord, X } from 'lucide-react';
-import { useShallow } from 'zustand/react/shallow';
 
 import { openContextMenu } from './overlays/menus';
+import { CommandDuration } from './CommandDuration';
 import { nearEdge, type EdgeZone } from './drop-zones';
 import { beginPaneDrag } from './pane-drag';
-import { profileGlyph, useNow } from './ui-helpers';
+import { usePaneDisplay } from './pane-selectors';
+import { profileGlyph } from './ui-helpers';
+import type { PaneSpec } from '../shared/session';
 import { closePane, findProfile, focusPane, paneTitle, shortenPath, splitPane, toggleZoom, visibleProfiles } from '../state/actions';
-import { gitKey, useApp, type TabRuntime } from '../state/store';
-import { formatDuration, terminals, type StickyCommand } from '../terminal/terminal-manager';
+import { selectActiveTab, useApp } from '../state/store';
+import { terminals, type StickyCommand } from '../terminal/terminal-manager';
 import { resolveAppTheme, resolveScheme } from '../terminal/theme';
 
 interface PaneViewProps {
   paneId: string;
-  tab: TabRuntime;
-  focused: boolean;
+  spec: PaneSpec;
+  tabId: string;
+  broadcast: boolean;
+  zoomed?: boolean;
   multi: boolean;
   showHeader: boolean;
 }
@@ -26,30 +30,38 @@ const MIN_SPLITTABLE = 140;
 /** Once shown, an anchor stays while the pointer is this close to its edge. */
 const KEEP_BAND_PX = 72;
 
-export function PaneView({ paneId, tab, focused, multi, showHeader }: PaneViewProps) {
-  const spec = tab.panes[paneId];
-  const { runtime, git, homeDir, findOpen, dragState, resizing } = useApp(
-    useShallow((state) => {
-      const runtime = state.runtime[paneId];
-      const cwd = runtime?.cwd ?? spec?.cwd;
-      return {
-        runtime,
-        git: cwd ? state.git[gitKey(cwd)] : undefined,
-        homeDir: state.homeDir,
-        findOpen: state.ui.findPaneId === paneId,
-        dragState: state.ui.paneDrag,
-        resizing: state.ui.resizingTabId === tab.id,
-      };
-    }),
-  );
+function updateSize(label: HTMLDivElement | null, paneId: string) {
+  if (label) {
+    const dims = terminals.dimensions(paneId);
+    const text = dims ? `${dims.cols} × ${dims.rows}` : '';
+    if (label.textContent !== text) {
+      label.textContent = text;
+    }
+  }
+}
+
+export const PaneView = memo(function PaneView({ paneId, spec, tabId, broadcast, zoomed, multi, showHeader }: PaneViewProps) {
+  const focused = useApp((state) => zoomed || selectActiveTab(state)?.focusedPaneId === paneId);
+  const exited = useApp((state) => {
+    const status = state.runtime[paneId]?.status;
+    return status === 'exited' || status === 'error';
+  });
+  const findOpen = useApp((state) => state.ui.findPaneId === paneId);
+  // Only the ghost follows the pointer. A pane cares about the source and
+  // whether the pointer has crossed one of its own drop-zone boundaries.
+  const dragPaneId = useApp((state) => state.ui.paneDrag?.paneId);
+  const dropZone = useApp((state) => {
+    const target = state.ui.paneDrag?.target;
+    return target?.kind === 'pane' && target.paneId === paneId ? target.zone : null;
+  });
+  const resizing = useApp((state) => state.ui.resizingTabId === tabId);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const [sticky, setSticky] = useState<StickyCommand | null>(null);
   const [flash, setFlash] = useState(false);
   const [fileDrop, setFileDrop] = useState(false);
   const [edge, setEdge] = useState<EdgeZone | null>(null);
   const anchorPressed = useRef(false);
-  const [size, setSize] = useState('');
-  const now = useNow(Boolean(showHeader && runtime?.commandRunning));
+  const sizeRef = useRef<HTMLDivElement | null>(null);
 
   // Attach the (long-lived) xterm instance to this view.
   useLayoutEffect(() => {
@@ -60,25 +72,34 @@ export function PaneView({ paneId, tab, focused, multi, showHeader }: PaneViewPr
     terminals.ensure(paneId, findProfile(spec?.profileId));
     terminals.attach(paneId, body);
 
-    let frame = 0;
+    let frame: number | undefined;
     const observer = new ResizeObserver(() => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
+      frame ??= requestAnimationFrame(() => {
+        frame = undefined;
         terminals.layout(paneId);
-        const dims = terminals.dimensions(paneId);
-        setSize(dims ? `${dims.cols} × ${dims.rows}` : '');
+        updateSize(sizeRef.current, paneId);
       });
     });
     observer.observe(body);
 
     const offSticky = terminals.onSticky(paneId, setSticky);
+    let flashTimer: number | undefined;
     const offBell = terminals.onBellFlash(paneId, () => {
+      if (flashTimer !== undefined) {
+        return;
+      }
       setFlash(true);
-      window.setTimeout(() => setFlash(false), 160);
+      flashTimer = window.setTimeout(() => {
+        flashTimer = undefined;
+        setFlash(false);
+      }, 160);
     });
 
     return () => {
-      cancelAnimationFrame(frame);
+      if (frame !== undefined) {
+        cancelAnimationFrame(frame);
+      }
+      window.clearTimeout(flashTimer);
       observer.disconnect();
       offSticky();
       offBell();
@@ -87,20 +108,22 @@ export function PaneView({ paneId, tab, focused, multi, showHeader }: PaneViewPr
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paneId]);
 
+  // The resize badge is the only text that changes on every layout frame.
+  // Populate the empty label when it mounts, then update it alongside xterm.
+  useLayoutEffect(() => {
+    updateSize(sizeRef.current, paneId);
+  }, [paneId, resizing]);
+
   useEffect(() => {
-    if (focused && useApp.getState().activeTabId === tab.id) {
+    if (focused && useApp.getState().activeTabId === tabId) {
       terminals.focus(paneId);
     }
-  }, [focused, paneId, tab.id]);
+  }, [focused, paneId, tabId]);
 
-  const cwd = runtime?.cwd ?? spec?.cwd;
-  const profile = findProfile(spec?.profileId);
   const settings = useApp((state) => state.settings);
-  const termBackground = resolveScheme(settings, profile, resolveAppTheme(settings)).background;
-  const exited = runtime?.status === 'exited' || runtime?.status === 'error';
-  const dragging = dragState?.paneId === paneId;
-  const title = paneTitle(paneId);
-  const dropZone = dragState?.target?.kind === 'pane' && dragState.target.paneId === paneId ? dragState.target.zone : null;
+  const appTheme = resolveAppTheme(settings);
+  const profileId = spec?.profileId;
+  const termBackground = useMemo(() => resolveScheme(settings, findProfile(profileId), appTheme).background, [settings, profileId, appTheme]);
 
   // ---- Edge anchors: move near an edge and a "+" appears there -------------
   // Which anchor shows is a pure function of where the pointer is, so nothing
@@ -112,7 +135,7 @@ export function PaneView({ paneId, tab, focused, multi, showHeader }: PaneViewPr
     if (anchorPressed.current) {
       return;
     }
-    if (event.buttons !== 0 || dragState) {
+    if (event.buttons !== 0 || dragPaneId) {
       // Selecting text or dragging a pane: anchors would only get in the way.
       setEdge(null);
       return;
@@ -212,8 +235,8 @@ export function PaneView({ paneId, tab, focused, multi, showHeader }: PaneViewPr
     multi ? 'is-multi' : '',
     exited ? 'is-exited' : '',
     flash ? 'is-flash' : '',
-    tab.broadcast ? 'is-broadcast' : '',
-    dragging ? 'is-drag-source' : '',
+    broadcast ? 'is-broadcast' : '',
+    dragPaneId === paneId ? 'is-drag-source' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -236,40 +259,7 @@ export function PaneView({ paneId, tab, focused, multi, showHeader }: PaneViewPr
       }}
       style={{ ['--term-bg' as string]: termBackground }}
     >
-      {showHeader ? (
-        <header
-          className="pane__header"
-          onDoubleClick={() => toggleZoom(paneId)}
-          onPointerDown={(event) => beginPaneDrag(event, paneId)}
-          title="Drag to move this pane · double-click to zoom"
-        >
-          <GripVertical className="pane__grip" size={11} />
-          <span className="pane__glyph">{profile.icon ?? profileGlyph(profile.shellKind)}</span>
-          <span className="pane__title truncate">{title}</span>
-          {cwd && shortenPath(cwd, homeDir) !== title ? <span className="pane__cwd truncate mono">{shortenPath(cwd, homeDir)}</span> : null}
-          {git ? <span className="pane__branch truncate mono">{`${git.branch}${git.dirty ? '*' : ''}`}</span> : null}
-          <span className="pane__spacer" />
-          {runtime?.commandRunning ? (
-            <span className="pane__status pane__status--running mono">
-              <span className="topbar__pulse" />
-              {runtime.commandStartedAt ? formatDuration(now - runtime.commandStartedAt) : ''}
-            </span>
-          ) : runtime?.lastCommand?.exitCode !== undefined ? (
-            <span className={`pane__status mono ${runtime.lastCommand.exitCode === 0 ? 'is-ok' : 'is-error'}`} title={runtime.lastCommand.command}>
-              {runtime.lastCommand.exitCode === 0 ? '✓' : `✗ ${runtime.lastCommand.exitCode}`}
-            </span>
-          ) : null}
-          {exited ? <span className="pane__status is-error mono">exited</span> : null}
-          <span className="pane__actions">
-            <button className="icon-btn icon-btn--sm" onClick={() => toggleZoom(paneId)} title="Zoom (Ctrl+Shift+Z)" type="button">
-              <Maximize2 size={11} />
-            </button>
-            <button className="icon-btn icon-btn--sm icon-btn--danger" onClick={() => closePane(paneId)} title="Close pane (Ctrl+Shift+W)" type="button">
-              <X size={12} />
-            </button>
-          </span>
-        </header>
-      ) : null}
+      {showHeader ? <PaneHeader exited={exited} paneId={paneId} spec={spec} /> : null}
 
       <div
         className="pane__body"
@@ -284,7 +274,7 @@ export function PaneView({ paneId, tab, focused, multi, showHeader }: PaneViewPr
         {sticky ? <StickyHeader paneId={paneId} sticky={sticky} /> : null}
         {findOpen ? <FindBar paneId={paneId} /> : null}
 
-        {edge && !dragState ? (
+        {edge && !dragPaneId ? (
           <>
             <button
               aria-label={`Split ${EDGE_LABEL[edge]}`}
@@ -318,12 +308,54 @@ export function PaneView({ paneId, tab, focused, multi, showHeader }: PaneViewPr
 
         {/* The ghost chip next to the pointer names the action; the preview just shows the place. */}
         {dropZone ? <div className={`drop-preview drop-preview--${dropZone}`} /> : null}
-        {resizing && size ? <div className="pane__size mono">{size}</div> : null}
+        {resizing ? <div className="pane__size mono" ref={sizeRef} /> : null}
         {fileDrop ? <div className="drop-preview drop-preview--files">Drop to paste the paths</div> : null}
       </div>
     </div>
   );
-}
+});
+
+const PaneHeader = memo(function PaneHeader({ paneId, spec, exited }: { paneId: string; spec: PaneSpec; exited: boolean }) {
+  const { runtime, git, cwd, homeDir } = usePaneDisplay(paneId, spec?.cwd);
+  const shortCwd = shortenPath(cwd, homeDir);
+  const profile = findProfile(spec?.profileId);
+  const title = paneTitle(paneId, spec);
+
+  return (
+    <header
+      className="pane__header"
+      onDoubleClick={() => toggleZoom(paneId)}
+      onPointerDown={(event) => beginPaneDrag(event, paneId)}
+      title="Drag to move this pane · double-click to zoom"
+    >
+      <GripVertical className="pane__grip" size={11} />
+      <span className="pane__glyph">{profile.icon ?? profileGlyph(profile.shellKind)}</span>
+      <span className="pane__title truncate">{title}</span>
+      {shortCwd && shortCwd !== title ? <span className="pane__cwd truncate mono">{shortCwd}</span> : null}
+      {git ? <span className="pane__branch truncate mono">{`${git.branch}${git.dirty ? '*' : ''}`}</span> : null}
+      <span className="pane__spacer" />
+      {runtime?.commandRunning ? (
+        <span className="pane__status pane__status--running mono">
+          <span className="topbar__pulse" />
+          {runtime.commandStartedAt ? <CommandDuration startedAt={runtime.commandStartedAt} /> : null}
+        </span>
+      ) : runtime?.lastCommand?.exitCode !== undefined ? (
+        <span className={`pane__status mono ${runtime.lastCommand.exitCode === 0 ? 'is-ok' : 'is-error'}`} title={runtime.lastCommand.command}>
+          {runtime.lastCommand.exitCode === 0 ? '✓' : `✗ ${runtime.lastCommand.exitCode}`}
+        </span>
+      ) : null}
+      {exited ? <span className="pane__status is-error mono">exited</span> : null}
+      <span className="pane__actions">
+        <button className="icon-btn icon-btn--sm" onClick={() => toggleZoom(paneId)} title="Zoom (Ctrl+Shift+Z)" type="button">
+          <Maximize2 size={11} />
+        </button>
+        <button className="icon-btn icon-btn--sm icon-btn--danger" onClick={() => closePane(paneId)} title="Close pane (Ctrl+Shift+W)" type="button">
+          <X size={12} />
+        </button>
+      </span>
+    </header>
+  );
+});
 
 function StickyHeader({ paneId, sticky }: { paneId: string; sticky: StickyCommand }) {
   return (

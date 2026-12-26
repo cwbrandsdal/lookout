@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useMemo } from 'react';
 
 import { computeRects } from '../shared/layout';
 import type { LayoutNode } from '../shared/session';
@@ -8,19 +8,19 @@ interface LayoutGlyphProps {
   focusedPaneId: string;
   active: boolean;
   /** Panes with unseen output or a bell. */
-  attention: Set<string>;
+  attention: ReadonlySet<string>;
   zoomedPaneId?: string | null;
   size?: { width: number; height: number };
 }
 
 /** A live miniature of a tab's split layout: the signature of each tab row. */
 export const LayoutGlyph = memo(function LayoutGlyph({ layout, focusedPaneId, active, attention, zoomedPaneId, size = { width: 18, height: 14 } }: LayoutGlyphProps) {
-  const rects = computeRects(layout);
+  const rects = useMemo(() => [...computeRects(layout)], [layout]);
   const gap = 1.25;
 
   return (
     <svg aria-hidden="true" className="layout-glyph" height={size.height} viewBox={`0 0 ${size.width} ${size.height}`} width={size.width}>
-      {[...rects.entries()].map(([paneId, rect]) => {
+      {rects.map(([paneId, rect]) => {
         const x = rect.x * size.width + gap / 2;
         const y = rect.y * size.height + gap / 2;
         const width = Math.max(1, rect.width * size.width - gap);
