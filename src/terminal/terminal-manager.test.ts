@@ -330,6 +330,95 @@ function openPane(id: string) {
   return { pane, container, events };
 }
 
+describe('divider resizing', () => {
+  async function dragPane(scrollback = 10000, lines = 1000) {
+    const settings = createDefaultSettings();
+    settings.terminal.scrollback = scrollback;
+    manager.applySettings(settings, () => undefined);
+    const { pane, container } = openPane('p');
+    Object.assign(pane.host, { clientWidth: 900, clientHeight: 500 });
+    const fit = vi.spyOn(pane.fit, 'proposeDimensions').mockReturnValue({ cols: 120, rows: 30 });
+    const hostResize = vi.spyOn(manager.host, 'resize');
+    await manager.start('p', launch);
+    const data = Array.from({ length: lines }, (_, i) => 'line ' + i + ' xyz'.repeat(12) + '\r\n').join('');
+    await new Promise<void>((done) => pane.term.write(data, done));
+    const resize = vi.spyOn(pane.term, 'resize');
+    const layout = (cols: number, mode: 'preview' | 'commit' = 'preview', rows = 30) => {
+      fit.mockReturnValue({ cols, rows });
+      return manager.layout('p', mode);
+    };
+    return { pane, resize, hostResize, layout, container };
+  }
+
+  it.each([[10000, 1000], [80, 80]])('previews changing widths and preserves history at a scrollback limit of %i', async (limit, lines) => {
+    const { pane, resize, hostResize, layout } = await dragPane(limit, lines);
+    const original = manager.bufferText('p');
+    for (const cols of [32, 25, 60, 70, 110]) {
+      expect(layout(cols)).toEqual({ cols, rows: 30 });
+      expect(pane.term.cols).toBe(120);
+    }
+    expect(resize).not.toHaveBeenCalled();
+    expect(hostResize).not.toHaveBeenCalled();
+    layout(90, 'commit');
+    manager.layout('p');
+    expect(resize).toHaveBeenCalledExactlyOnceWith(90, 30);
+    expect(hostResize).toHaveBeenCalledExactlyOnceWith('new', 90, 30);
+    expect(pane.resizeTimer).toBeNull();
+    expect(manager.bufferText('p')).toBe(original);
+  });
+
+  it('reflows neither grid when the divider returns to its start, and fits row-only changes live', async () => {
+    const { resize, hostResize, layout } = await dragPane();
+    layout(10);
+    layout(120, 'commit');
+    expect(resize).not.toHaveBeenCalled();
+    expect(hostResize).not.toHaveBeenCalled();
+    layout(120, 'preview', 25);
+    layout(120, 'commit', 25);
+    expect(resize).toHaveBeenCalledExactlyOnceWith(120, 25);
+    expect(hostResize).toHaveBeenCalledExactlyOnceWith('new', 120, 25);
+  });
+
+  it('keeps short buffers live and commits only the final pending width', async () => {
+    const { pane, resize, hostResize, layout } = await dragPane(10000, 4);
+    layout(70);
+    layout(90);
+    expect(resize.mock.calls).toEqual([[70, 30], [90, 30]]);
+    expect(hostResize).not.toHaveBeenCalled();
+    layout(90, 'commit');
+    expect(hostResize).toHaveBeenCalledExactlyOnceWith('new', 90, 30);
+    expect(pane.resizeTimer).toBeNull();
+  });
+
+  it('does not drop normal scrollback while dragging over an alternate screen', async () => {
+    const { pane, resize, hostResize, layout } = await dragPane(1000);
+    const original = manager.bufferText('p');
+    await new Promise<void>((done) => pane.term.write('\x1b[?1049hALT', done));
+    layout(10);
+    expect(resize).not.toHaveBeenCalled();
+    layout(90, 'commit');
+    expect(hostResize).toHaveBeenCalledExactlyOnceWith('new', 90, 30);
+    await new Promise<void>((done) => pane.term.write('\x1b[?1049l', done));
+    expect(manager.bufferText('p')).toBe(original);
+  });
+
+  it('discards intermediate measurements across detach, restart, host loss and destruction', async () => {
+    const { pane, resize, hostResize, layout, container } = await dragPane();
+    layout(25);
+    manager.detach('p');
+    expect(layout(80, 'commit')).toBeUndefined();
+    expect(resize).not.toHaveBeenCalled();
+    manager.attach('p', container);
+    expect(pane.term.cols).toBe(80);
+    expect(pane.resizeTimer).not.toBeNull();
+    await manager.restart('p', launch);
+    manager.hostRestarted();
+    manager.destroy('p', false);
+    expect(manager.layout('p', 'commit')).toBeUndefined();
+    expect(hostResize).not.toHaveBeenCalled();
+  });
+});
+
 describe('terminal settings and optional addons', () => {
   it('skips layout and palette churn on unrelated edits, and only refits changed fonts', () => {
     const pane = manager.ensure('p');

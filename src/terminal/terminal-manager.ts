@@ -1039,31 +1039,40 @@ export class TerminalManager {
     if (focused) pane.term.focus();
   }
 
-  /** Fits the terminal to its container and syncs the pty size (debounced). */
-  layout(paneId: string): void {
+  /** Measure a pane and fit its terminal. During a divider drag the badge
+   * previews the grid even when reflow must wait until pointer release. */
+  layout(paneId: string, mode: 'fit' | 'preview' | 'commit' = 'fit'): TerminalSize | undefined {
     const pane = this.panes.get(paneId);
     if (!pane || pane.replay || !pane.opened || !pane.host.isConnected || pane.host.clientWidth < 10 || pane.host.clientHeight < 10) {
       return;
     }
 
-    let dims: { cols: number; rows: number } | undefined;
+    let dims: TerminalSize | undefined;
     try {
       dims = pane.fit.proposeDimensions();
     } catch {
       return;
     }
-    if (!dims || dims.cols < 2 || dims.rows < 1 || !Number.isFinite(dims.cols)) {
+    if (!dims || dims.cols < 2 || dims.rows < 1 || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) {
       return;
     }
 
+    const history = pane.term.buffer.normal;
+    const longHistory = history.length > 200;
+    if (mode === 'preview' && dims.cols !== pane.term.cols) {
+      // Narrowing can wrap old rows past the scrollback limit. Widening
+      // again won't get them back, even if the final grid fits every row.
+      // xterm resizes the normal buffer even on the alternate screen.
+      const mayTrim = history.baseY > 0 &&
+        history.length * Math.ceil(pane.term.cols / dims.cols) > this.settings.terminal.scrollback + dims.rows;
+      if (longHistory || mayTrim) return dims;
+    }
     if (dims.cols !== pane.term.cols || dims.rows !== pane.term.rows) {
       pane.term.resize(dims.cols, dims.rows);
     }
-    this.lastKnownSize = { cols: dims.cols, rows: dims.rows };
+    this.lastKnownSize = dims;
 
-    if (!pane.sessionId) {
-      return;
-    }
+    if (!pane.sessionId) return dims;
 
     const rowsOnly = dims.cols === pane.lastSent.cols;
     if (pane.resizeTimer !== null) {
@@ -1083,13 +1092,11 @@ export class TerminalManager {
       this.host.resize(pane.sessionId, cols, rows);
     };
 
-    // Like VS Code: row changes are cheap; column changes reflow the buffer, so
-    // coalesce them while the user drags a divider.
-    if (rowsOnly) {
-      send();
-    } else {
-      pane.resizeTimer = window.setTimeout(send, pane.term.buffer.normal.length > 200 ? 100 : 30);
-    }
+    // Coalesce width changes during OS window resizing. The divider's
+    // release already represents the final size and can go straight through.
+    if (rowsOnly || mode === 'commit') send();
+    else pane.resizeTimer = window.setTimeout(send, longHistory ? 100 : 30);
+    return dims;
   }
 
   focus(paneId: string): void {
@@ -1464,12 +1471,6 @@ export class TerminalManager {
   snapshot(paneId: string): string {
     const pane = this.panes.get(paneId);
     return pane ? this.ensureSerialize(pane).serialize({ scrollback: 2000 }) : '';
-  }
-
-  /** Current grid size, e.g. for the size badge while a divider is dragged. */
-  dimensions(paneId: string): { cols: number; rows: number } | null {
-    const term = this.panes.get(paneId)?.term;
-    return term ? { cols: term.cols, rows: term.rows } : null;
   }
 
   /** Plain text of the whole buffer (used by automated UI tests). */

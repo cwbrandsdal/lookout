@@ -7,6 +7,7 @@ import { nearEdge, type EdgeZone } from './drop-zones';
 import { beginPaneDrag } from './pane-drag';
 import { usePaneDisplay } from './pane-selectors';
 import { profileGlyph } from './ui-helpers';
+import type { TerminalSize } from '../shared/host-protocol';
 import type { PaneSpec } from '../shared/session';
 import { closePane, findProfile, focusPane, paneTitle, shortenPath, splitPane, toggleZoom, visibleProfiles } from '../state/actions';
 import { selectActiveTab, useApp } from '../state/store';
@@ -30,14 +31,9 @@ const MIN_SPLITTABLE = 140;
 /** Once shown, an anchor stays while the pointer is this close to its edge. */
 const KEEP_BAND_PX = 72;
 
-function updateSize(label: HTMLDivElement | null, paneId: string) {
-  if (label) {
-    const dims = terminals.dimensions(paneId);
-    const text = dims ? `${dims.cols} × ${dims.rows}` : '';
-    if (label.textContent !== text) {
-      label.textContent = text;
-    }
-  }
+function updateSize(label: HTMLDivElement, dims: TerminalSize | undefined) {
+  const text = dims ? `${dims.cols} × ${dims.rows}` : '';
+  if (label.textContent !== text) label.textContent = text;
 }
 
 export const PaneView = memo(function PaneView({ paneId, spec, tabId, broadcast, zoomed, multi, showHeader }: PaneViewProps) {
@@ -62,6 +58,7 @@ export const PaneView = memo(function PaneView({ paneId, spec, tabId, broadcast,
   const [edge, setEdge] = useState<EdgeZone | null>(null);
   const anchorPressed = useRef(false);
   const sizeRef = useRef<HTMLDivElement | null>(null);
+  const wasResizing = useRef(false);
 
   // Attach the (long-lived) xterm instance to this view.
   useLayoutEffect(() => {
@@ -76,8 +73,9 @@ export const PaneView = memo(function PaneView({ paneId, spec, tabId, broadcast,
     const observer = new ResizeObserver(() => {
       frame ??= requestAnimationFrame(() => {
         frame = undefined;
-        terminals.layout(paneId);
-        updateSize(sizeRef.current, paneId);
+        const label = sizeRef.current;
+        const dims = terminals.layout(paneId, label ? 'preview' : 'fit');
+        if (label) updateSize(label, dims);
       });
     });
     observer.observe(body);
@@ -108,10 +106,15 @@ export const PaneView = memo(function PaneView({ paneId, spec, tabId, broadcast,
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paneId]);
 
-  // The resize badge is the only text that changes on every layout frame.
-  // Populate the empty label when it mounts, then update it alongside xterm.
+  // The last pointer move may have been flushed in the same React commit
+  // that removed the size badge. Measure once more after the DOM settles.
   useLayoutEffect(() => {
-    updateSize(sizeRef.current, paneId);
+    if (resizing && sizeRef.current) {
+      updateSize(sizeRef.current, terminals.layout(paneId, 'preview'));
+    } else if (wasResizing.current) {
+      terminals.layout(paneId, 'commit');
+    }
+    wasResizing.current = resizing;
   }, [paneId, resizing]);
 
   useEffect(() => {
