@@ -74,6 +74,7 @@ describe('tab transfer', () => {
     await hydrateWindow(tabs, new Map(), { stopped: null });
     moveTabToNewWindow('queued');
     expect(window.lookout.moveTabToNewWindow).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ tabs: [expect.objectContaining({ id: 'front' })] }),
       expect.objectContaining({ id: 'queued' }), { stopped: null }, undefined,
     );
     await vi.runAllTimersAsync();
@@ -118,17 +119,17 @@ describe('tab transfer', () => {
     expect(saved.tabs.flatMap((entry) => Object.keys(entry.panes))).toEqual(['other']);
   });
 
-  it('publishes the empty source and transfers ownership before closing the only tab', () => {
+  it('publishes the empty source and transfer in one message before closing the only tab', () => {
     setState({ tabs: [tab('moved')], activeTabId: 'moved' });
     vi.mocked(terminals.sessionIdOf).mockReturnValue('original');
     const at = { x: 123, y: 234 };
     moveTabToNewWindow('moved', at);
     expect(terminals.destroy).toHaveBeenCalledExactlyOnceWith('moved', false);
-    expect(window.lookout.saveWindow).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ tabs: [], activeTabId: null }));
+    expect(window.lookout.saveWindow).not.toHaveBeenCalled();
     expect(window.lookout.moveTabToNewWindow).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ tabs: [], activeTabId: null }),
       expect.objectContaining({ id: 'moved' }), { moved: 'original' }, at,
     );
-    expect(window.lookout.saveWindow).toHaveBeenCalledBefore(vi.mocked(window.lookout.moveTabToNewWindow));
     expect(window.lookout.moveTabToNewWindow).toHaveBeenCalledBefore(vi.mocked(window.lookout.closeConfirmed));
   });
 
@@ -144,6 +145,7 @@ describe('tab transfer', () => {
     });
     moveTabToNewWindow();
     expect(window.lookout.moveTabToNewWindow).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ tabs: [expect.objectContaining({ id: 'other' })] }),
       expect.objectContaining({ id: 'moved' }), { stopped: null, failed: null }, undefined,
     );
   });
@@ -172,6 +174,7 @@ describe('tab transfer', () => {
     complete();
     await vi.runAllTimersAsync();
     expect(window.lookout.moveTabToNewWindow).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ tabs: [expect.objectContaining({ id: 'first' })] }),
       expect.objectContaining({ id: 'next' }), { next: 'live' }, undefined,
     );
     expect(getState().tabs.map((t) => t.id)).toEqual(['first']);

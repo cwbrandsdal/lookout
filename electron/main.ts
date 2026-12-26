@@ -30,6 +30,7 @@ import { SettingsStore } from './settings-store';
 import { readWorkspaces, StateStore } from './state-store';
 import { createUpdater } from './updater';
 import { WindowManager, type ManagedWindow } from './window-manager';
+import { WindowSnapshots } from './window-snapshots';
 import type {
   AppUpdateState,
   BootstrapPayload,
@@ -177,7 +178,7 @@ async function bootstrap(): Promise<void> {
     onRendererDetached: (managed, reason) => {
       clearGitSubscriptions(managed.id);
       // During navigation the old renderer can still send its unload save.
-      if (reason === 'gone') finalSnapshots.get(managed)?.();
+      if (reason === 'gone') snapshots.finish(managed);
     },
     onSpecChanged: (managed) => {
       if (!quitting) {
@@ -302,7 +303,7 @@ function clearGitSubscriptions(windowId: string): void {
 async function handleWindowClosed(managed: ManagedWindow, last: boolean): Promise<void> {
   clearGitSubscriptions(managed.id);
   if (quitting) {
-    finalSnapshots.get(managed)?.();
+    snapshots.finish(managed);
     return;
   }
 
@@ -688,7 +689,7 @@ function registerIpc(): void {
 
   ipcMain.handle('lookout:finish-resume', (event, generation: number) => {
     const managed = senderWindow(event);
-    if (!managed || (quitting && !finalSnapshots.has(managed))) {
+    if (!managed || (quitting && !snapshots.waiting(managed))) {
       throw new Error('Window closed during restore');
     }
     return windows.finishResume(managed, generation);
@@ -741,31 +742,17 @@ function registerIpc(): void {
       managed.win.close();
     }
   });
-  ipcMain.on('lookout:save-window', (event, spec: WindowSpec, final?: boolean) => {
+  ipcMain.on('lookout:save-window', (event, spec: WindowSpec, final?: boolean | 'draining-settings') => {
     const managed = senderWindow(event);
-    if (!managed || !spec || typeof spec !== 'object') {
-      return;
-    }
-    managed.spec = {
-      ...managed.spec,
-      tabs: Array.isArray(spec.tabs) ? spec.tabs : managed.spec.tabs,
-      activeTabId: spec.activeTabId ?? null,
-      sidebarCollapsed: spec.sidebarCollapsed,
-      sidebarWidth: spec.sidebarWidth,
-    };
-    if (!quitting) {
-      stateStore.setWindow(managed.spec);
-    } else if (final) {
-      finalSnapshots.get(managed)?.();
-    }
+    if (managed) snapshots.save(managed, spec, final);
   });
   ipcMain.on('lookout:new-window', (_event, actions?: WindowAction[]) => {
     if (quitting) return;
     openWindow({}, Array.isArray(actions) && actions.length ? actions : [{ type: 'new-tab' }]);
   });
-  ipcMain.on('lookout:move-tab-to-new-window', (event, tab: TabSpec, sessions: TransferredSessions, at?: { x: number; y: number }) => {
+  ipcMain.on('lookout:move-tab-to-new-window', (event, remaining: WindowSpec, tab: TabSpec, sessions: TransferredSessions, at?: { x: number; y: number }) => {
     const source = senderWindow(event);
-    if (!source || !tab?.panes || !sessions) return;
+    if (!source || !tab?.panes || !sessions || !snapshots.save(source, remaining)) return;
     const moved: TransferredSessions = {};
     for (const paneId of Object.keys(tab.panes)) {
       const id = sessions[paneId];
@@ -781,7 +768,6 @@ function registerIpc(): void {
     // ids, without booting a new renderer and launching shells during quit.
     const spec: WindowSpec = { id: newId(), kind: 'normal', tabs: [tab], activeTabId: tab.id };
     if (quitting) {
-      if (!finalSnapshots.size) return; // The final cut has already been taken.
       finalMoves.push(spec);
     } else {
       const target = openWindow(spec, [], { at });
@@ -1060,7 +1046,7 @@ app.on('window-all-closed', async () => {
   if (!quitting && !windows.all().length && !settings().window.keepRunningInTray) app.quit();
 });
 
-const finalSnapshots = new Map<ManagedWindow, () => void>();
+const snapshots = new WindowSnapshots((spec) => stateStore.setWindow(spec));
 const finalMoves: WindowSpec[] = [];
 
 /** Leave room inside the five-second exit budget for capture, cleanup and disk I/O. */
@@ -1079,30 +1065,7 @@ async function waitForSettings(): Promise<void> {
 async function shutdownWindows(): Promise<void> {
   const open = windows.all();
   const policyReady = settingsStore.pending ? waitForSettings() : undefined;
-  // A split or move may still be inside the renderer's save debounce. Give
-  // every responsive renderer one round trip, with a shared crash deadline.
-  const replies: Promise<void>[] = [];
-  for (const managed of open) {
-    // A resuming renderer drains the queued save after its session listing
-    // and earlier actions. It shares the same deadline as ready renderers.
-    if ((!managed.rendererReady && !managed.resuming) || managed.win.isDestroyed() || managed.win.webContents.isCrashed()) continue;
-    replies.push(new Promise<void>((resolve) => {
-      finalSnapshots.set(managed, resolve);
-      try {
-        windows.dispatch(managed, { type: 'save-window' });
-      } catch {
-        resolve(); // The renderer closed between the readiness check and send.
-      }
-    }));
-  }
-  if (replies.length) {
-    const deadline = setTimeout(() => {
-      for (const resolve of finalSnapshots.values()) resolve();
-    }, 250);
-    await Promise.all(replies);
-    clearTimeout(deadline);
-    finalSnapshots.clear();
-  }
+  await snapshots.collect(open, (managed) => windows.dispatch(managed, { type: 'save-window' }), performance.now() + 750);
   if (policyReady) await policyReady;
   settingsStore.dispose();
   await sessions.shutdown([...open.map((managed) => managed.spec), ...finalMoves]);

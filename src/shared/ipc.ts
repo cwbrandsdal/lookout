@@ -149,9 +149,9 @@ export interface LookoutBridge {
   /** Main asks before closing; reply with `closeConfirmed()` or ignore to cancel. */
   onCloseRequested(listener: () => void): Unsubscribe;
   closeConfirmed(): void;
-  saveWindow(spec: WindowSpec, final?: boolean): void;
+  saveWindow(spec: WindowSpec, final?: boolean | 'draining-settings'): void;
   newWindow(actions?: WindowAction[]): void;
-  moveTabToNewWindow(tab: TabSpec, sessions: TransferredSessions, screenPoint?: { x: number; y: number }): void;
+  moveTabToNewWindow(source: WindowSpec, tab: TabSpec, sessions: TransferredSessions, screenPoint?: { x: number; y: number }): void;
   openAdminWindow(actions?: WindowAction[]): void;
   toggleQuake(): void;
   /** What the physical key left of 1 types on this keyboard layout (for layout-correct global hotkeys). */

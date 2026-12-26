@@ -575,10 +575,10 @@ function removeTab(tabId: string, transfer?: { tab: TabSpec; sessions: Transferr
     window.lookout.saveWindow(snapshotWindow());
     return;
   }
-  // Publish the source layout before main creates the destination. A pane
-  // id must never belong to both state-store windows, even for one save.
-  if (transfer || (!state.tabs.length && state.windowKind !== 'quake')) window.lookout.saveWindow(snapshotWindow());
-  if (transfer) window.lookout.moveTabToNewWindow(transfer.tab, transfer.sessions, transfer.at);
+  // A quit deadline must never separate removal from the source and
+  // creation of the destination. Main processes both in the same event.
+  if (transfer) window.lookout.moveTabToNewWindow(snapshotWindow(), transfer.tab, transfer.sessions, transfer.at);
+  else if (!state.tabs.length && state.windowKind !== 'quake') window.lookout.saveWindow(snapshotWindow());
   if (!state.tabs.length) {
     if (state.windowKind === 'quake') {
       newTab();
