@@ -55,6 +55,31 @@ describe('writeFileAtomic', () => {
     expect(await readFile(path + '.bak', 'utf8')).toBe('{"v":2}');
   });
 
+  it('leaves a same-size editor replacement in place when it arrives during backup sync', async () => {
+    const path = join(dir, 'settings.json');
+    const edit = join(dir, 'editor.tmp');
+    const expected = Buffer.from('{"v":1}');
+    await writeFile(path, expected);
+    await writeFile(edit, '{"v":2}');
+    const handle = await open(path, 'r');
+    const prototype = Object.getPrototypeOf(handle) as FileHandle;
+    await handle.close();
+    const sync = prototype.sync;
+    let count = 0;
+    const hook = vi.spyOn(prototype, 'sync').mockImplementation(async function (this: FileHandle) {
+      await sync.call(this);
+      if (++count === 2) await rename(edit, path);
+    });
+    try {
+      await expect(writeFileAtomic(path, '{"v":3}', { expected })).rejects.toThrow(FileChangedError);
+    } finally {
+      hook.mockRestore();
+    }
+    expect(await readFile(path, 'utf8')).toBe('{"v":2}');
+    expect(await readFile(path + '.bak')).toEqual(expected);
+    expect((await readdir(dir)).sort()).toEqual(['settings.json', 'settings.json.bak']);
+  });
+
   it('abandons an optimistic write on conflict and leaves the queue, primary and backup intact', async () => {
     const path = join(dir, 'settings.json');
     await writeFile(path, '{"v":1}');

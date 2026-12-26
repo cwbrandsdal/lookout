@@ -5,7 +5,7 @@
 // `.bak`, and an unreadable file is moved aside instead of being overwritten.
 
 import { randomBytes } from 'node:crypto';
-import { mkdir, open, readFile, rename, unlink, type FileHandle } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, stat, unlink, type FileHandle } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 
 import { parseJsonc } from './profiles/jsonc';
@@ -151,17 +151,32 @@ async function prepareBackup(path: string, options: WriteFileAtomicOptions): Pro
   }
 }
 
+/** Detect replacements and in-place edits during backup sync and Windows rename retries. */
+async function fileStamp(path: string): Promise<string | null> {
+  try {
+    const info = await stat(path, { bigint: true });
+    return `${info.ino}/${info.size}/${info.mtimeNs}/${info.ctimeNs}`;
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return null;
+    throw error;
+  }
+}
+
 export async function writeFileAtomic(path: string, data: string | Uint8Array, options: WriteFileAtomicOptions = {}): Promise<void> {
   await enqueueForPath(pathKey(path), async () => {
     const tmp = await writeTempFile(path, data);
     try {
       // An editor can replace settings.json while the temp file is syncing.
       // Back up the version on disk after that potentially long wait.
+      const stamp = options.expected === undefined ? undefined : await withRetry(() => fileStamp(path));
       const bakTmp = options.backup === false && options.expected === undefined ? null : await prepareBackup(path, options);
       if (bakTmp) {
         await withRetry(() => rename(bakTmp, `${path}.bak`)).catch(() => unlink(bakTmp).catch(() => undefined));
       }
-      await withRetry(() => rename(tmp, path));
+      await withRetry(async () => {
+        if (stamp !== undefined && await fileStamp(path) !== stamp) throw new FileChangedError('The file changed during the save.');
+        await rename(tmp, path);
+      });
     } catch (error) {
       await unlink(tmp).catch(() => undefined);
       throw error;
