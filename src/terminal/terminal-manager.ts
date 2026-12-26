@@ -109,6 +109,22 @@ const LAYOUT_OPTIONS = new Set<keyof ITerminalOptions>([
   'fontFamily', 'fontSize', 'fontWeight', 'fontWeightBold', 'lineHeight', 'letterSpacing', 'scrollback',
 ]);
 
+const CLEAN_TRANSIENT_RUNTIME: Partial<PaneRuntime> = {
+  error: undefined,
+  exitCode: undefined,
+  integrated: false,
+  title: undefined,
+  commandRunning: false,
+  currentCommand: undefined,
+  commandStartedAt: undefined,
+  lastCommand: undefined,
+  inputSincePrompt: false,
+  progress: undefined,
+  activity: false,
+  bell: false,
+  restored: false,
+};
+
 // schemeToXtermTheme always supplies the same set of string-valued keys.
 function sameTheme(a: ITheme | undefined, b: ITheme | undefined): boolean {
   if (!a || !b) return a === b;
@@ -346,12 +362,17 @@ export class TerminalManager {
     const parser = term.parser;
 
     pane.disposables.push(
-      term.onData((data) => this.sendInput(pane.paneId, data, !pane.localWin32Key)),
-      term.onBinary((data) => this.sendInput(pane.paneId, data, true)),
+      term.onData((data) => {
+        if (!pane.pendingDrains) this.sendInput(pane.paneId, data, !pane.localWin32Key);
+      }),
+      term.onBinary((data) => {
+        if (!pane.pendingDrains) this.sendInput(pane.paneId, data, true);
+      }),
       term.onTitleChange((title) => this.queueTitle(pane, title)),
       term.onBell(() => this.handleBell(pane)),
       term.onScroll(() => this.queueSticky(pane)),
       term.onRender(() => {
+        if (pane.pendingDrains) return;
         pane.stickyDirty = false;
         this.updateSticky(pane);
       }),
@@ -396,9 +417,18 @@ export class TerminalManager {
     term.attachCustomWheelEventHandler(() => true);
 
     term.onWriteParsed(() => {
+      if (pane.pendingDrains) return;
       pane.tracker.maintain();
+      const runtime = getState().runtime[pane.paneId];
       // A shell's own startup output (banner, first prompt) is not news.
-      if (Date.now() - pane.startedAt >= 3000 && !this.hooks.isPaneVisible(pane.paneId) && getState().runtime[pane.paneId]?.activity === false) {
+      if (
+        !pane.exited
+        && !pane.replay
+        && runtime?.activity === false
+        && (!pane.generation || runtime.status === 'running')
+        && Date.now() - pane.startedAt >= 3000
+        && !this.hooks.isPaneVisible(pane.paneId)
+      ) {
         this.flushPendingPresentation(pane, { activity: true });
       } else {
         this.flushPendingPresentation(pane);
@@ -505,9 +535,11 @@ export class TerminalManager {
     if (!flat.includes(9001)) {
       return false;
     }
-    pane.win32 = enable;
-    if (!enable) {
-      pane.encoder.releaseAll();
+    if (!pane.pendingDrains && !pane.exited) {
+      pane.win32 = enable;
+      if (!enable) {
+        pane.encoder.releaseAll();
+      }
     }
     return flat.length === 1;
   }
@@ -585,12 +617,12 @@ export class TerminalManager {
   }
 
   // Only xterm's callback can retire its own barrier. A host loss or another
-  // restart may invalidate the caller while old OSC sequences are still queued.
-  private drainPresentation(pane: PaneTerminal, done: () => void): void {
+  // restart may invalidate the caller while old control sequences are still queued.
+  private drainWrites(pane: PaneTerminal, done?: () => void): void {
     pane.pendingDrains++;
     pane.term.write('', () => {
       pane.pendingDrains--;
-      done();
+      done?.();
     });
   }
 
@@ -609,6 +641,7 @@ export class TerminalManager {
   }
 
   private setCwd(pane: PaneTerminal, cwd: string): void {
+    if (pane.pendingDrains || pane.exited) return;
     const clean = cwd.trim();
     if (clean) {
       this.flushPendingPresentation(pane, { cwd: clean, integrated: true });
@@ -616,6 +649,7 @@ export class TerminalManager {
   }
 
   private handleShellIntegration(pane: PaneTerminal, data: string): boolean {
+    if (pane.pendingDrains || pane.exited) return true;
     if (data.length > 1 && data[1] !== ';') return true;
     if (data.startsWith('P;Cwd=')) {
       this.setCwd(pane, unescapeOsc633(data.slice(6)));
@@ -674,6 +708,7 @@ export class TerminalManager {
   }
 
   private handleOsc9(pane: PaneTerminal, data: string): boolean {
+    if (pane.pendingDrains || pane.exited) return true;
     const [first, second, third] = data.split(';');
     if (first === '4') {
       const state = Number(second ?? 0) || 0;
@@ -694,12 +729,14 @@ export class TerminalManager {
   }
 
   private handleNotification(pane: PaneTerminal, title: string, body: string): void {
+    if (pane.pendingDrains || pane.exited) return;
     const visible = this.hooks.isPaneVisible(pane.paneId) && getState().flags.focused;
     this.flushPendingPresentation(pane, visible ? undefined : { bell: true });
     this.hooks.notify(pane.paneId, title, body);
   }
 
   private handleBell(pane: PaneTerminal): void {
+    if (pane.pendingDrains || pane.exited) return;
     const { bell } = this.settings.terminal;
     const visible = this.hooks.isPaneVisible(pane.paneId) && getState().flags.focused;
     this.flushPendingPresentation(pane, visible ? undefined : { bell: true });
@@ -756,7 +793,7 @@ export class TerminalManager {
           if (this.current(pane, generation)) this.loadUnicode(pane.term, version);
         });
       },
-      onExit: (exitCode) => this.handleExit(pane, exitCode),
+      onExit: (exitCode) => (this.current(pane, generation) ? this.handleExit(pane, exitCode) : undefined),
     });
   }
 
@@ -794,11 +831,45 @@ export class TerminalManager {
 
   async start(paneId: string, launch: LaunchSpec, profile?: ProfileDefinition, buffer?: Promise<string | null>): Promise<void> {
     const pane = this.ensure(paneId, profile);
+    const reused = Boolean(pane.sessionId || pane.adopting || pane.generation > 0 || pane.exited);
     const generation = ++pane.generation;
     pane.profile = profile;
+    pane.replay = undefined;
+    pane.stopListening?.();
+    pane.stopListening = undefined;
+    pane.sessionId = pane.adopting = undefined;
+    pane.win32 = false;
+    pane.encoder.releaseAll();
     pane.exited = false;
+    pane.startedAt = Date.now();
     this.clearPendingPresentation(pane);
-    patchRuntime(paneId, { status: 'starting', sessionId: undefined, error: undefined, exitCode: undefined, commandRunning: false, inputSincePrompt: false });
+    patchRuntime(paneId, {
+      ...CLEAN_TRANSIENT_RUNTIME,
+      status: 'starting',
+      sessionId: undefined,
+      ...(launch.cwd !== undefined ? { cwd: launch.cwd } : {}),
+    });
+    if (reused) {
+      await new Promise<void>((resolve) => this.drainWrites(pane, resolve));
+      if (!this.current(pane, generation)) return;
+      this.clearPendingPresentation(pane);
+      pane.tracker.clear();
+      this.updateSticky(pane);
+      pane.win32 = false;
+      pane.encoder.releaseAll();
+    }
+    await this.startSession(pane, generation, launch, profile, buffer);
+  }
+
+  private async startSession(
+    pane: PaneTerminal,
+    generation: number,
+    launch: LaunchSpec,
+    profile?: ProfileDefinition,
+    buffer?: Promise<string | null>,
+  ): Promise<void> {
+    const { paneId } = pane;
+    pane.profile = profile;
 
     // Register the launch before the first await. A close or restart while
     // reading scrollback must never recreate a removed pane or start two PTYs.
@@ -870,6 +941,7 @@ export class TerminalManager {
     if (!result.ok) return 'missing';
 
     const { session, snapshot, tailChars, target } = result;
+    const reused = Boolean(pane.sessionId || generation > 1);
     const replay = { tailChars, target };
     pane.replay = replay;
     const reset = () => {
@@ -881,30 +953,40 @@ export class TerminalManager {
       this.updateSticky(pane);
       pane.term.resize(session.cols, session.rows);
       if (session.unicodeVersion) this.loadUnicode(pane.term, session.unicodeVersion);
-      pane.win32 = session.win32Input ?? false;
+      pane.win32 = !pane.exited && Boolean(session.win32Input);
       pane.encoder.releaseAll();
     };
     // Reset after any writes still queued on a reused xterm. Bind immediately
     // so the ordered tail cannot arrive while the listener is absent.
-    if (pane.sessionId || generation > 1) this.drainPresentation(pane, reset);
-    else reset();
-    this.bindSession(pane, session);
+    if (reused) {
+      this.clearPendingPresentation(pane);
+      pane.win32 = false;
+      pane.encoder.releaseAll();
+      this.drainWrites(pane, reset);
+    } else {
+      reset();
+    }
+    this.bindSession(pane, session, !reused, reused);
     pane.term.write(snapshot, tailChars ? undefined : () => this.finishReplay(pane, replay));
     // The host still sends buffered data and then exit, even if the shell
     // exited during the snapshot. Stay subscribed until that ordered exit.
     return 'attached';
   }
 
-  private bindSession(pane: PaneTerminal, session: SessionInfo): void {
+  private bindSession(pane: PaneTerminal, session: SessionInfo, preserveCwd = false, resetTransient = false): void {
     pane.exited = false;
+    pane.startedAt = Date.now();
     this.listen(pane, session.sessionId);
     pane.lastSent = { cols: session.cols, rows: session.rows };
     patchRuntime(pane.paneId, {
+      ...(resetTransient ? CLEAN_TRANSIENT_RUNTIME : {}),
       sessionId: session.sessionId,
       status: 'running',
+      error: undefined,
+      exitCode: undefined,
       shellKind: session.shellKind,
       integrated: session.integrated,
-      cwd: getState().runtime[pane.paneId]?.cwd ?? session.cwd,
+      cwd: preserveCwd ? (getState().runtime[pane.paneId]?.cwd ?? (session.cwd || undefined)) : (session.cwd || undefined),
       kind: session.kind,
     });
     this.layout(pane.paneId);
@@ -928,7 +1010,16 @@ export class TerminalManager {
     // A pane kept open on exit still owns the mirror. Reuse the regular
     // attach path for reload and tear-off, without copying VT through main.
     if (!close && sessionId) this.reserve(pane.paneId, sessionId);
-    this.flushPendingPresentation(pane, { status: 'exited', exitCode, sessionId: undefined, commandRunning: false, progress: undefined });
+    this.flushPendingPresentation(pane, {
+      status: 'exited',
+      exitCode,
+      sessionId: undefined,
+      commandRunning: false,
+      currentCommand: undefined,
+      commandStartedAt: undefined,
+      inputSincePrompt: false,
+      progress: undefined,
+    });
 
     if (close) {
       this.hooks.closePane(pane.paneId);
@@ -944,9 +1035,24 @@ export class TerminalManager {
   async showStoppedShell(paneId: string, profile: ProfileDefinition, buffer?: Promise<string | null>): Promise<void> {
     const pane = this.ensure(paneId, profile);
     const generation = ++pane.generation;
+    pane.replay = undefined;
+    pane.stopListening?.();
+    pane.stopListening = undefined;
+    pane.sessionId = pane.adopting = undefined;
+    pane.win32 = false;
+    pane.encoder.releaseAll();
     pane.exited = true;
     this.clearPendingPresentation(pane);
-    patchRuntime(paneId, { status: 'exited', sessionId: undefined });
+    if (generation > 1) this.drainWrites(pane);
+    patchRuntime(paneId, {
+      status: 'exited',
+      sessionId: undefined,
+      progress: undefined,
+      commandRunning: false,
+      currentCommand: undefined,
+      commandStartedAt: undefined,
+      inputSincePrompt: false,
+    });
     const history = buffer ? await buffer.catch(() => null) : null;
     if (!this.current(pane, generation)) return;
     if (history) {
@@ -972,15 +1078,19 @@ export class TerminalManager {
       pane.encoder.releaseAll();
       pane.exited = true;
       this.clearPendingPresentation(pane);
+      this.drainWrites(pane);
       runtime[pane.paneId] = {
-        ...previous, status: 'exited', exitCode: -1, sessionId: undefined, progress: undefined,
+        ...previous, status: 'exited', exitCode: -1, sessionId: undefined, error: undefined, progress: undefined,
         commandRunning: false, currentCommand: undefined, commandStartedAt: undefined, inputSincePrompt: false,
       };
       changed = true;
     }
     for (const id of this.reserved.keys()) {
       if (!runtime[id] || runtime[id].status === 'exited') continue;
-      runtime[id] = { ...runtime[id], status: 'exited', exitCode: -1, sessionId: undefined };
+      runtime[id] = {
+        ...runtime[id], status: 'exited', exitCode: -1, sessionId: undefined, error: undefined, progress: undefined,
+        commandRunning: false, currentCommand: undefined, commandStartedAt: undefined, inputSincePrompt: false,
+      };
       changed = true;
     }
     this.reserved.clear();
@@ -996,15 +1106,21 @@ export class TerminalManager {
     pane.stopListening?.();
     pane.stopListening = undefined;
     pane.sessionId = pane.adopting = undefined;
+    pane.win32 = false;
+    pane.encoder.releaseAll();
+    pane.exited = false;
+    pane.startedAt = Date.now();
     if (sessionId) this.host.kill(sessionId);
     this.clearPendingPresentation(pane);
     patchRuntime(paneId, {
-      status: 'starting', sessionId: undefined, progress: undefined, commandRunning: false, currentCommand: undefined,
-      commandStartedAt: undefined, inputSincePrompt: false, lastCommand: undefined, restored: false,
+      ...CLEAN_TRANSIENT_RUNTIME,
+      status: 'starting',
+      sessionId: undefined,
+      ...(launch.cwd !== undefined ? { cwd: launch.cwd } : {}),
     });
     // xterm reset() is synchronous. Drain previously queued writes first so
-    // old scrollback and OSC sequences cannot bleed into the new session.
-    await new Promise<void>((resolve) => this.drainPresentation(pane, resolve));
+    // old scrollback and control sequences cannot bleed into the new session.
+    await new Promise<void>((resolve) => this.drainWrites(pane, resolve));
     if (!this.current(pane, generation)) return;
     this.clearPendingPresentation(pane);
     pane.tracker.clear();
@@ -1013,7 +1129,7 @@ export class TerminalManager {
     this.updateSticky(pane);
     pane.win32 = false;
     pane.encoder.releaseAll();
-    await this.start(paneId, launch, profile);
+    await this.startSession(pane, generation, launch, profile);
   }
 
   /** Kills the pane's session and disposes its terminal. */

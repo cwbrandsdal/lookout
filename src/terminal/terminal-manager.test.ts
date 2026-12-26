@@ -1068,4 +1068,371 @@ describe('shell integration with a real renderer terminal', () => {
     expect(getState().runtime.p.title).toBeUndefined();
     expect(getState().runtime.p.progress).toBeUndefined();
   });
+
+  function setupControlCallbacks(visible = false) {
+    const notify = vi.fn();
+    const finished = vi.fn();
+    const beep = vi.fn();
+    const flashFrame = vi.fn();
+    const bellFlash = vi.fn();
+    Object.assign(window, { lookout: { beep, flashFrame } });
+    const settings = createDefaultSettings();
+    settings.terminal.bell.sound = true;
+    settings.terminal.bell.taskbar = true;
+    settings.terminal.bell.visual = true;
+    manager.init({
+      settings, windowsBuild: 26200,
+      hooks: {
+        isPaneVisible: () => visible,
+        closePane: vi.fn(),
+        restartPane: vi.fn(),
+        onCommandFinished: finished,
+        notify,
+        broadcastTargets: () => [],
+      } as unknown as ManagerHooks,
+    });
+    const prevFlags = getState().flags;
+    setState({ flags: { ...prevFlags, focused: false } });
+    manager.ensure('p');
+    const offBell = manager.onBellFlash('p', bellFlash);
+    return {
+      notify, finished, beep, flashFrame, bellFlash,
+      cleanup: () => {
+        offBell();
+        setState({ flags: prevFlags });
+      },
+    };
+  }
+
+  it('suppresses queued control state when host loss interrupts a restart and restores fresh events afterwards', async () => {
+    const spies = setupControlCallbacks(false);
+    try {
+      const create = vi.mocked(manager.host.create)
+        .mockResolvedValueOnce({ ok: true, session: { ...session('s1'), cwd: 'C:\\work' } })
+        .mockResolvedValueOnce({ ok: true, session: { ...session('s2'), cwd: 'C:\\fresh' } });
+      const listen = vi.spyOn(manager.host, 'listen');
+      await manager.start('p', launch);
+      manager.ensure('p').startedAt = Date.now() - 4000;
+      const done = vi.fn();
+      listen.mock.calls[0][1].onData(
+        osc('StaleTitle', 2) + osc('4;1;77', 9) + osc('A') + osc('E;dangerous-cmd') + osc('C')
+        + osc('P;Cwd=C:\\stale-dir') + osc('file:///C:/stale-osc7', 7) + osc('9;C:\\stale-osc9', 9)
+        + osc('notify;StaleTitle;StaleBody', 777) + '\x07\x1b[?9001h',
+        done,
+      );
+      const restarting = manager.restart('p', launch);
+      manager.hostRestarted();
+      await restarting;
+      await write('');
+
+      expect(done).toHaveBeenCalledOnce();
+      expect(create).toHaveBeenCalledOnce();
+      const crashed = getState().runtime.p;
+      expect(crashed).toMatchObject({
+        status: 'exited', exitCode: -1, cwd: 'C:\\work',
+        commandRunning: false, bell: false, activity: false,
+      });
+      expect(crashed.currentCommand).toBeUndefined();
+      expect(crashed.commandStartedAt).toBeUndefined();
+      expect(crashed.title).toBeUndefined();
+      expect(crashed.progress).toBeUndefined();
+      expect(crashed.lastCommand).toBeUndefined();
+      expect(manager.debugInfo('p')).toMatchObject({ win32: false, commands: 0 });
+      expect(spies.notify).not.toHaveBeenCalled();
+      expect(spies.finished).not.toHaveBeenCalled();
+      expect(spies.beep).not.toHaveBeenCalled();
+      expect(spies.flashFrame).not.toHaveBeenCalled();
+      expect(spies.bellFlash).not.toHaveBeenCalled();
+
+      // Fresh launch afterwards must still process new control events normally.
+      await manager.restart('p', launch);
+      await write(
+        osc('FreshTitle', 2) + osc('4;1;25', 9) + osc('A') + osc('E;fresh-cmd') + osc('C')
+        + 'ok\r\n' + osc('D;0') + osc('file:///C:/fresh-live', 7) + osc('notify;Fresh;Done', 777) + '\x07\x1b[?9001h',
+      );
+      expect(getState().runtime.p).toMatchObject({
+        sessionId: 's2', status: 'running', title: 'FreshTitle', progress: { state: 1, value: 25 },
+        cwd: 'C:\\fresh-live', commandRunning: false, bell: true,
+        lastCommand: { command: 'fresh-cmd', exitCode: 0 },
+      });
+      expect(manager.debugInfo('p')).toMatchObject({ win32: true, commands: 1 });
+      expect(spies.notify).toHaveBeenCalledExactlyOnceWith('p', 'Fresh', 'Done');
+      expect(spies.finished).toHaveBeenCalledOnce();
+      expect(spies.beep).toHaveBeenCalledOnce();
+      expect(spies.flashFrame).toHaveBeenCalledOnce();
+      expect(spies.bellFlash).toHaveBeenCalledOnce();
+    } finally {
+      spies.cleanup();
+    }
+  });
+
+  it('clears prior transient state and suppresses queued old writes across a normal restart', async () => {
+    const spies = setupControlCallbacks(false);
+    try {
+      vi.mocked(manager.host.create)
+        .mockResolvedValueOnce({ ok: true, session: { ...session('s1'), cwd: 'C:\\work' } })
+        .mockResolvedValueOnce({ ok: true, session: { ...session('s2'), cwd: 'C:\\fresh' } });
+      const listen = vi.spyOn(manager.host, 'listen');
+      await manager.start('p', launch);
+      manager.ensure('p').startedAt = Date.now() - 4000;
+
+      // Commit real state in session 1 first to verify fresh launches start clean.
+      await write(
+        osc('OldTitle', 2) + osc('4;1;60', 9) + osc('A') + osc('E;prior-cmd') + osc('C')
+        + 'prior\r\n' + osc('D;7') + osc('P;Cwd=C:\\prior') + '\x07\x1b[?9001h',
+      );
+      expect(getState().runtime.p).toMatchObject({
+        title: 'OldTitle', bell: true, activity: true, cwd: 'C:\\prior',
+        lastCommand: { command: 'prior-cmd', exitCode: 7 },
+      });
+      spies.notify.mockClear();
+      spies.finished.mockClear();
+      spies.beep.mockClear();
+      spies.flashFrame.mockClear();
+      spies.bellFlash.mockClear();
+
+      // Queue additional old writes that have not been parsed yet when restart() runs.
+      const done = vi.fn();
+      listen.mock.calls[0][1].onData(
+        osc('QueuedTitle', 2) + osc('A') + osc('E;old-cmd') + osc('C') + 'old output\r\n' + osc('D;42')
+        + osc('P;Cwd=C:\\stale') + osc('file:///C:/stale7', 7) + osc('notify;Old;Done', 777)
+        + osc('LateOsc9', 9) + '\x07\x1b[?9001h',
+        done,
+      );
+      await manager.restart('p', launch);
+
+      expect(done).toHaveBeenCalledOnce();
+      const fresh = getState().runtime.p;
+      expect(fresh).toMatchObject({
+        sessionId: 's2', status: 'running', cwd: 'C:\\fresh',
+        commandRunning: false, inputSincePrompt: false, bell: false, activity: false, restored: false,
+      });
+      expect(fresh.title).toBeUndefined();
+      expect(fresh.progress).toBeUndefined();
+      expect(fresh.currentCommand).toBeUndefined();
+      expect(fresh.commandStartedAt).toBeUndefined();
+      expect(fresh.lastCommand).toBeUndefined();
+      expect(manager.debugInfo('p')).toMatchObject({ win32: false, commands: 0 });
+      expect(manager.bufferText('p')).not.toContain('old output');
+      expect(spies.finished).not.toHaveBeenCalled();
+      expect(spies.notify).not.toHaveBeenCalled();
+      expect(spies.beep).not.toHaveBeenCalled();
+      expect(spies.flashFrame).not.toHaveBeenCalled();
+      expect(spies.bellFlash).not.toHaveBeenCalled();
+    } finally {
+      spies.cleanup();
+    }
+  });
+
+  it('suppresses queued writes after live host loss and cleans transient state on immediate start()', async () => {
+    const spies = setupControlCallbacks(false);
+    try {
+      vi.mocked(manager.host.create)
+        .mockResolvedValueOnce({ ok: true, session: { ...session('s1'), cwd: 'C:\\work' } })
+        .mockResolvedValueOnce({ ok: true, session: { ...session('s2'), cwd: 'C:\\recovered' } });
+      const listen = vi.spyOn(manager.host, 'listen');
+      await manager.start('p', launch);
+      manager.ensure('p').startedAt = Date.now() - 4000;
+
+      const done = vi.fn();
+      listen.mock.calls[0][1].onData(
+        osc('StaleAfterCrash', 2) + osc('4;1;88', 9) + osc('A') + osc('E;crashed-cmd') + osc('C')
+        + 'crash out\r\n' + osc('D;9') + osc('A') + osc('E;still-running') + osc('C')
+        + osc('file:///C:/crashed', 7) + osc('notify;Crash;Msg', 777) + '\x07\x1b[?9001h',
+        done,
+      );
+      manager.hostRestarted();
+      await write('');
+
+      expect(done).toHaveBeenCalledOnce();
+      const crashed = getState().runtime.p;
+      expect(crashed).toMatchObject({
+        status: 'exited', exitCode: -1, cwd: 'C:\\work',
+        commandRunning: false, bell: false, activity: false,
+      });
+      expect(crashed.title).toBeUndefined();
+      expect(crashed.progress).toBeUndefined();
+      expect(crashed.currentCommand).toBeUndefined();
+      expect(crashed.lastCommand).toBeUndefined();
+      expect(manager.debugInfo('p')).toMatchObject({ win32: false, commands: 0 });
+      expect(spies.notify).not.toHaveBeenCalled();
+      expect(spies.finished).not.toHaveBeenCalled();
+      expect(spies.beep).not.toHaveBeenCalled();
+      expect(spies.flashFrame).not.toHaveBeenCalled();
+      expect(spies.bellFlash).not.toHaveBeenCalled();
+
+      // Immediate start() after hostRestarted() without waiting for drain first still blocks old writes.
+      const done2 = vi.fn();
+      await manager.start('p', launch);
+      listen.mock.calls[1][1].onData(osc('BeforeSecondCrash', 2) + osc('A') + osc('E;stale2') + osc('C') + '\x07', done2);
+      manager.hostRestarted();
+      vi.mocked(manager.host.create).mockResolvedValueOnce({ ok: true, session: { ...session('s3'), cwd: 'C:\\clean' } });
+      await manager.start('p', launch);
+      expect(done2).toHaveBeenCalledOnce();
+      const recovered = getState().runtime.p;
+      expect(recovered).toMatchObject({
+        sessionId: 's3', status: 'running', cwd: 'C:\\clean',
+        commandRunning: false, bell: false, activity: false,
+      });
+      expect(recovered.title).toBeUndefined();
+      await write(osc('LiveAgain', 2));
+      expect(getState().runtime.p.title).toBe('LiveAgain');
+    } finally {
+      spies.cleanup();
+    }
+  });
+
+  it('suppresses queued adopt writes on host loss while preserving legitimate replay on reused xterms', async () => {
+    const spies = setupControlCallbacks(false);
+    try {
+      vi.mocked(manager.host.create).mockResolvedValueOnce({ ok: true, session: { ...session('s1'), cwd: 'C:\\s1' } });
+      const attach = vi.spyOn(manager.host, 'attach');
+      const listen = vi.spyOn(manager.host, 'listen');
+      await manager.start('p', launch);
+      manager.ensure('p').startedAt = Date.now() - 4000;
+
+      // Commit stale session-1 state, then queue stale session-1 writes before adopt().
+      await write(osc('S1Title', 2) + osc('A') + osc('E;s1-done') + osc('C') + 'x\r\n' + osc('D;1') + '\x07');
+      spies.notify.mockClear();
+      spies.finished.mockClear();
+      spies.beep.mockClear();
+      spies.flashFrame.mockClear();
+      spies.bellFlash.mockClear();
+
+      const oldDone = vi.fn();
+      listen.mock.calls[0][1].onData(
+        osc('QueuedS1', 2) + osc('A') + osc('E;s1-queued') + osc('C') + osc('D;5')
+        + osc('file:///C:/stale-s1', 7) + osc('notify;S1;Queued', 777) + '\x07',
+        oldDone,
+      );
+      attach.mockResolvedValueOnce({
+        ok: true,
+        session: { ...session('s2'), cwd: 'C:\\s2', win32Input: true },
+        snapshot: 'replayed history\r\n' + osc('AdoptedTitle', 2) + osc('P;Cwd=C:\\s2-live'),
+        tailChars: 4,
+        target: { cols: 120, rows: 30 },
+      });
+      expect(await manager.adopt('p', 's2')).toBe('attached');
+      await new Promise<void>((resolve) =>
+        listen.mock.calls[1][1].onData('tail' + osc('A') + osc('E;live-cmd') + osc('C'), resolve),
+      );
+
+      expect(oldDone).toHaveBeenCalledOnce();
+      expect(manager.bufferText('p')).toContain('replayed history');
+      expect(manager.bufferText('p')).toContain('tail');
+      const adopted = getState().runtime.p;
+      expect(adopted).toMatchObject({
+        sessionId: 's2', status: 'running', title: 'AdoptedTitle', cwd: 'C:\\s2-live',
+        commandRunning: true, currentCommand: 'live-cmd', bell: false, activity: false,
+      });
+      expect(adopted.lastCommand).toBeUndefined();
+      expect(manager.debugInfo('p')?.win32).toBe(true);
+      expect(spies.notify).not.toHaveBeenCalled();
+      expect(spies.finished).not.toHaveBeenCalled();
+      expect(spies.beep).not.toHaveBeenCalled();
+      expect(spies.bellFlash).not.toHaveBeenCalled();
+
+      // Now interrupt a reused-xterm adopt() with hostRestarted() before the barrier retires.
+      listen.mock.calls[1][1].onData('old-s2', vi.fn());
+      attach.mockResolvedValueOnce({
+        ok: true,
+        session: { ...session('s3'), cwd: 'C:\\s3', win32Input: true },
+        snapshot: 'snap-s3',
+        tailChars: 0,
+        target: { cols: 120, rows: 30 },
+      });
+      expect(await manager.adopt('p', 's3')).toBe('attached');
+      const adoptDone = vi.fn();
+      listen.mock.calls[2][1].onData(
+        osc('StaleAdoptTitle', 2) + osc('4;1;55', 9) + osc('A') + osc('E;adopt-cmd') + osc('C')
+        + osc('file:///C:/stale-adopt', 7) + osc('notify;Adopt;Stale', 777) + '\x07\x1b[?9001h',
+        adoptDone,
+      );
+      manager.hostRestarted();
+      await write('');
+
+      expect(adoptDone).toHaveBeenCalledOnce();
+      const interrupted = getState().runtime.p;
+      expect(interrupted).toMatchObject({
+        status: 'exited', exitCode: -1, cwd: 'C:\\s3',
+        commandRunning: false, bell: false, activity: false,
+      });
+      expect(interrupted.title).toBeUndefined();
+      expect(interrupted.progress).toBeUndefined();
+      expect(interrupted.currentCommand).toBeUndefined();
+      expect(manager.debugInfo('p')).toMatchObject({ win32: false, commands: 1 });
+      expect(manager.ensure('p').tracker.current?.command).toBe('live-cmd');
+      expect(spies.notify).not.toHaveBeenCalled();
+      expect(spies.beep).not.toHaveBeenCalled();
+      expect(spies.flashFrame).not.toHaveBeenCalled();
+      expect(spies.bellFlash).not.toHaveBeenCalled();
+    } finally {
+      spies.cleanup();
+    }
+  });
+
+  it('prevents delayed natural exit writes from leaking commandRunning or side effects while keeping exit output and title', async () => {
+    const spies = setupControlCallbacks(false);
+    try {
+      vi.mocked(manager.host.create)
+        .mockResolvedValueOnce({ ok: true, session: { ...session('s1'), cwd: 'C:\\work' } })
+        .mockResolvedValueOnce({ ok: true, session: { ...session('s2'), cwd: 'C:\\fresh' } });
+      const listen = vi.spyOn(manager.host, 'listen');
+      await manager.start('p', launch);
+      manager.ensure('p').startedAt = Date.now() - 4000;
+
+      const listener = listen.mock.calls[0][1];
+      const done = vi.fn();
+      listener.onData(
+        osc('Final Title', 2) + osc('4;1;92', 9) + osc('A') + osc('E;exit 1') + osc('C') + 'bye'
+        + osc('file:///C:/late', 7) + osc('notify;Late;Body', 777) + '\x07\x1b[?9001h',
+        done,
+      );
+      expect(listener.onExit(1)).toBe('retain');
+      await write('');
+
+      expect(done).toHaveBeenCalledOnce();
+      expect(manager.bufferText('p')).toContain('bye');
+      expect(manager.bufferText('p')).toContain('[process exited with code 1]');
+      const exited = getState().runtime.p;
+      expect(exited).toMatchObject({
+        status: 'exited', exitCode: 1, title: 'Final Title', cwd: 'C:\\work',
+        commandRunning: false, inputSincePrompt: false, bell: false, activity: false,
+      });
+      expect(exited.progress).toBeUndefined();
+      expect(exited.currentCommand).toBeUndefined();
+      expect(exited.commandStartedAt).toBeUndefined();
+      expect(exited.lastCommand).toBeUndefined();
+      expect(manager.debugInfo('p')).toMatchObject({ win32: false, commands: 0 });
+      expect(spies.notify).not.toHaveBeenCalled();
+      expect(spies.finished).not.toHaveBeenCalled();
+      expect(spies.beep).not.toHaveBeenCalled();
+      expect(spies.flashFrame).not.toHaveBeenCalled();
+      expect(spies.bellFlash).not.toHaveBeenCalled();
+
+      // Restarting after natural exit clears the old final title and exit status cleanly.
+      await manager.restart('p', launch);
+      const restarted = getState().runtime.p;
+      expect(restarted).toMatchObject({
+        sessionId: 's2', status: 'running', cwd: 'C:\\fresh',
+        commandRunning: false, bell: false, activity: false,
+      });
+      expect(restarted.title).toBeUndefined();
+      expect(restarted.exitCode).toBeUndefined();
+
+      // Exiting while a command was already parsed as running also clears running command metadata.
+      await write(osc('A') + osc('E;sleep 60') + osc('C'));
+      expect(getState().runtime.p).toMatchObject({ commandRunning: true, currentCommand: 'sleep 60' });
+      expect(listen.mock.calls[1][1].onExit(2)).toBe('retain');
+      const exitedAfterRun = getState().runtime.p;
+      expect(exitedAfterRun).toMatchObject({
+        status: 'exited', exitCode: 2, commandRunning: false, inputSincePrompt: false,
+      });
+      expect(exitedAfterRun.currentCommand).toBeUndefined();
+      expect(exitedAfterRun.commandStartedAt).toBeUndefined();
+      expect(exitedAfterRun.progress).toBeUndefined();
+    } finally {
+      spies.cleanup();
+    }
+  });
 });
