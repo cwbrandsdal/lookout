@@ -220,13 +220,22 @@ export function ContextMenu({ menu }: { menu: ContextMenuState }) {
         closeMenu();
       }
     };
+    // The layer lets pointer events through between panels and outside rows.
+    // Record those moves after the row handlers, so returning to the exact
+    // same point after using the keyboard counts as a genuine pointer move.
+    const trackPointer = ({ clientX: x, clientY: y }: MouseEvent) => {
+      const last = pointer.current;
+      if (last?.x !== x || last.y !== y) pointer.current = { x, y, level: -1, index: -1 };
+    };
     window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('mousemove', trackPointer);
     window.addEventListener('blur', closeMenu);
     window.addEventListener('resize', closeMenu);
     return () => {
       cancelAnimationFrame(frame);
       cancelHover();
       window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('mousemove', trackPointer);
       window.removeEventListener('blur', closeMenu);
       window.removeEventListener('resize', closeMenu);
       restoreTerminalFocus();
@@ -245,7 +254,10 @@ export function ContextMenu({ menu }: { menu: ContextMenuState }) {
       tabIndex={-1}
       aria-activedescendant={activeIndex >= 0 ? rowId(activeLevel, activeIndex) : undefined}
       onKeyDown={onKeyDown}
-      onWheelCapture={() => { keyboard.current = false; }}
+      onWheelCapture={() => {
+        keyboard.current = false;
+        pointer.current = null;
+      }}
       onContextMenu={(event) => event.preventDefault()}
     >
       {levels.map((items, level) => (
@@ -412,6 +424,7 @@ const MenuRow = memo(function MenuRow({ item, level, index, active, expanded, po
       className={cx('ov-menu__item', active && 'is-active', item.disabled && 'is-disabled', item.danger && 'is-danger')}
       onMouseEnter={(event) => onHover(level, index, event.clientX, event.clientY, true)}
       onMouseMove={(event) => onHover(level, index, event.clientX, event.clientY)}
+      onWheel={(event) => onHover(level, index, event.clientX, event.clientY)}
       onClick={() => onActivate(level, index)}
     >
       <MenuRowContent item={item} />
