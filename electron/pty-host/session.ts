@@ -11,6 +11,7 @@ import type { HostToRenderer, SessionInfo } from '../../src/shared/host-protocol
 import type { PtyLike } from '../../src/shared/pty';
 import type { ShellKind, UnicodeVersion } from '../../src/shared/settings';
 import { selectUnicode, xtermModule } from '../../src/shared/xterm-unicode';
+import { compactSerializeTerminal } from './compact-serialize';
 import { MirrorQueue, type OutputBatch } from './mirror-queue';
 
 export type LogLevel = 'info' | 'warn' | 'error';
@@ -580,7 +581,7 @@ export class Session {
   private serializeNow(options: ISerializeOptions): string | null {
     if (this.mirror.failed) return null;
     try {
-      return this.serializer.serialize(options);
+      return compactSerializeTerminal(this.terminal, this.serializer, options);
     } catch (error) {
       this.log('error', `Session ${this.id}: serialize failed: ${describeError(error)}`);
       return null;
