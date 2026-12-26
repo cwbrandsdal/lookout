@@ -746,7 +746,6 @@
 }
 .settings-scheme__swatches {
   display: grid;
-  grid-template-columns: repeat(8, 1fr);
 }
 .settings-scheme__swatches > span {
   height: 5px;

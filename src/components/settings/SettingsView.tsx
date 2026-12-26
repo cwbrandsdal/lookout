@@ -2,6 +2,7 @@ import { Braces, ChevronRight, FileCode, Info, Keyboard, Layers, Palette, Plug, 
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
+import '../../styles/settings.css';
 import { patchUi, useApp } from '../../state/store';
 import { AboutSection } from './AboutSection';
 import { AppearanceSection } from './AppearanceSection';
@@ -12,7 +13,7 @@ import { cx, FilterContext, RECORDING_ATTRIBUTE, sectionHasMatches } from './fil
 import { GeneralSection } from './GeneralSection';
 import { IntegrationsSection } from './IntegrationsSection';
 import { KeyboardSection } from './KeyboardSection';
-import { buildVariants, variantMatches } from './keyboard-model';
+import { buildVariants, filterVariants, type CommandVariant } from './keyboard-model';
 import { ProfilesSection } from './ProfilesSection';
 import { SnippetsSection } from './SnippetsSection';
 import { TerminalSection } from './TerminalSection';
@@ -158,35 +159,38 @@ export function SettingsView(): JSX.Element {
 
 interface SearchState {
   matches: ReadonlySet<RowId>;
-  keyboardMatches: number;
+  keyboard: { variants: CommandVariant[]; matches: CommandVariant[] };
   counts: Record<SectionId, number>;
   total: number;
 }
 
 function useSearch(query: string): SearchState {
-  const { keybindings, profiles, snippets, workspaces } = useApp(
-    useShallow((state) => ({
+  const searching = Boolean(query.trim());
+  const source = useApp(
+    useShallow((state) => searching ? {
       keybindings: state.settings.keybindings,
       profiles: state.settings.profiles,
       snippets: state.settings.snippets,
       workspaces: state.workspaces,
-    })),
+    } : null),
   );
+  const variants = useMemo(() => {
+    if (!source) return [];
+    const { keybindings, profiles, snippets, workspaces } = source;
+    return buildVariants(keybindings, { profiles: profiles.filter((profile) => !profile.hidden), snippets, workspaces });
+  }, [source]);
 
   return useMemo(() => {
     const matches = matchRows(query);
     const counts = Object.fromEntries(SECTIONS.map((entry) => [entry.id, 0])) as Record<SectionId, number>;
     for (const id of matches) counts[rowMeta(id).section] += 1;
 
-    let keyboardMatches = 0;
-    if (query.trim()) {
-      const variants = buildVariants(keybindings, { profiles: profiles.filter((profile) => !profile.hidden), snippets, workspaces });
-      keyboardMatches = variants.filter((variant) => variantMatches(variant, query)).length;
-      counts.keyboard += keyboardMatches;
-    }
+    // Use the same filtered rows for the sidebar count and the keyboard table.
+    const keyboard = { variants, matches: filterVariants(variants, query) };
+    counts.keyboard += keyboard.matches.length;
     const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
-    return { matches, keyboardMatches, counts, total };
-  }, [query, keybindings, profiles, snippets, workspaces]);
+    return { matches, keyboard, counts, total };
+  }, [query, variants]);
 }
 
 function SearchResults({ query, results, onJump }: { query: string; results: SearchState; onJump: (id: SectionId) => void }) {
@@ -200,7 +204,7 @@ function SearchResults({ query, results, onJump }: { query: string; results: Sea
       {SECTIONS.map((entry) => {
         const jump = JUMP_ROWS[entry.id];
         const hasRows = sectionHasMatches(results.matches, entry.id);
-        const hasKeys = entry.id === 'keyboard' && results.keyboardMatches > 0;
+        const hasKeys = entry.id === 'keyboard' && results.keyboard.matches.length > 0;
         if (!hasRows && !hasKeys) return null;
         const View = SECTION_VIEWS[entry.id];
         return (
@@ -216,7 +220,7 @@ function SearchResults({ query, results, onJump }: { query: string; results: Sea
                 </Field>
               </div>
             ) : null}
-            {hasKeys ? <KeyboardSection query={query} /> : null}
+            {hasKeys ? <KeyboardSection search={results.keyboard} /> : null}
             {!jump ? <View /> : null}
           </section>
         );

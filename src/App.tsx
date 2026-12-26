@@ -1,14 +1,14 @@
-import { Component, useEffect, type ErrorInfo, type ReactNode } from 'react';
+import { Component, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
-import lookoutLogo from './assets/lookout-app-icon.png';
+import lookoutLogo from '/app-icon.png';
+import { restoreTerminalFocus } from './components/overlays/focus';
 import { Overlays } from './components/overlays/Overlays';
 import { PaneDragLayer } from './components/PaneDragLayer';
 import { PaneGrid } from './components/PaneGrid';
-import { SettingsView } from './components/settings/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
-import { useApp } from './state/store';
+import { patchUi, pushToast, selectActiveTab, useApp } from './state/store';
 import { resolveAppTheme } from './terminal/theme';
 
 export default function App() {
@@ -36,12 +36,11 @@ function useThemeAttribute(): void {
 
 function Shell() {
   useThemeAttribute();
-  const { ready, bootError, tabs, activeTabId, settingsOpen, elevated, windowKind, sidebarCollapsed, sidebarWidth } = useApp(
+  const { ready, bootError, activeTab, settingsOpen, elevated, windowKind, sidebarCollapsed, sidebarWidth } = useApp(
     useShallow((state) => ({
       ready: state.ready,
       bootError: state.bootError,
-      tabs: state.tabs,
-      activeTabId: state.activeTabId,
+      activeTab: selectActiveTab(state),
       settingsOpen: state.ui.settingsOpen,
       elevated: state.elevated,
       windowKind: state.windowKind,
@@ -57,7 +56,6 @@ function Shell() {
     return <BootScreen message="Starting…" />;
   }
 
-  const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
   const classes = ['shell', elevated ? 'is-admin' : '', windowKind === 'quake' ? 'is-quake' : '', sidebarCollapsed ? 'is-rail' : ''].filter(Boolean).join(' ');
 
   return (
@@ -69,13 +67,51 @@ function Shell() {
           {activeTab ? <PaneGrid key={activeTab.id} tab={activeTab} /> : null}
           {settingsOpen ? (
             <div className="shell__settings">
-              <SettingsView />
+              <SettingsOverlay />
             </div>
           ) : null}
         </div>
       </main>
       <PaneDragLayer />
       <Overlays />
+    </div>
+  );
+}
+
+function SettingsOverlay() {
+  const [content, setContent] = useState<ReactNode>(null);
+  useEffect(() => {
+    // A local import takes a few milliseconds. Mount it as soon as it's ready
+    // instead of waiting out React's minimum Suspense fallback duration.
+    let active = true;
+    void import('./components/settings/SettingsView').then(
+      ({ SettingsView }) => {
+        if (active) setContent(<SettingsView />);
+      },
+      () => {
+        if (!active) return;
+        patchUi({ settingsOpen: false });
+        pushToast({ tone: 'error', title: 'Could not open settings' });
+      },
+    );
+    return () => {
+      active = false;
+      restoreTerminalFocus();
+    };
+  }, []);
+
+  if (content) return content;
+  // Keep input away from the shell while the settings chunk loads.
+  return (
+    <div
+      className="boot"
+      tabIndex={-1}
+      ref={(node) => node?.focus({ preventScroll: true })}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') patchUi({ settingsOpen: false });
+      }}
+    >
+      <span className="boot__message">Opening settings…</span>
     </div>
   );
 }

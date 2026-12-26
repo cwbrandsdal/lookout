@@ -1,11 +1,11 @@
 import { Check, Copy, ShieldCheck } from 'lucide-react';
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
 import type { IntegrationId, IntegrationStatus } from '../../shared/ipc';
 import { pushToast, useApp } from '../../state/store';
 import { bridge } from './bridge';
 import { Group, Row, Switch } from './controls';
-import { useRowVisible } from './filter';
+import { groupHasMatches, useRowVisible, useSettingsFilter } from './filter';
 
 const CLI_EXAMPLES: ReadonlyArray<{ command: string; meaning: string }> = [
   { command: 'lookout .', meaning: 'New tab in the current folder' },
@@ -89,6 +89,9 @@ export function IntegrationsSection() {
   const [busy, setBusy] = useState<IntegrationId | null>(null);
   const [errors, setErrors] = useState<Partial<Record<IntegrationId, string>>>({});
   const showCli = useRowVisible('integrations.cliOnPath');
+  const { query, matches } = useSettingsFilter();
+  const showStatus = groupHasMatches(matches, 'integrations');
+  const requested = useRef(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -102,8 +105,17 @@ export function IntegrationsSection() {
   }, []);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    // A status check starts several registry and PowerShell processes. Ignore matches
+    // that disappear while typing, or only show the administrator action.
+    if (!showStatus || requested.current) return;
+    const check = () => {
+      requested.current = true;
+      void refresh();
+    };
+    if (!query) return check();
+    const timer = window.setTimeout(check, 150);
+    return () => window.clearTimeout(timer);
+  }, [query, showStatus, refresh]);
 
   const toggle = async (id: IntegrationId, enabled: boolean) => {
     setBusy(id);

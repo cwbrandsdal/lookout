@@ -5,6 +5,7 @@ import { normalizeChord, resolveKeymap } from '../../terminal/keymap';
 import { isCommandId } from '../../shared/commands';
 import { matchRows } from './catalog';
 import { acceleratorParts, acceleratorToChord, captureAccelerator, captureChord, chordParts } from './chords';
+import { fontAdvice } from './fonts';
 import {
   formatEnvText,
   importSchemesFromFile,
@@ -17,7 +18,7 @@ import {
   stripJsonComments,
   uniqueId,
 } from './helpers';
-import { addChord, buildVariants, findConflicts, removeChord, resetVariant, variantKey, variantMatches } from './keyboard-model';
+import { addChord, buildVariants, filterVariants, findConflicts, removeChord, resetVariant, variantKey } from './keyboard-model';
 
 function key(init: Partial<{ key: string; code: string; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean; altGraph: boolean }>) {
   const { altGraph = false, ...rest } = init;
@@ -137,9 +138,36 @@ describe('keyboard model', () => {
   it('searches titles and chords', () => {
     const variants = buildVariants([], context);
     const newTab = variants.find((variant) => variant.key === variantKey('newTab'))!;
-    expect(variantMatches(newTab, 'ctrl+shift+t')).toBe(true);
-    expect(variantMatches(newTab, 'tabs new')).toBe(true);
-    expect(variantMatches(newTab, 'paste')).toBe(false);
+    expect(filterVariants(variants, 'ctrl+shift+t')).toContain(newTab);
+    expect(filterVariants(variants, 'tabs new')).toContain(newTab);
+    expect(filterVariants(variants, 'paste')).not.toContain(newTab);
+    expect(filterVariants(variants, '   ')).toBe(variants);
+    expect(filterVariants(variants, '  NEW\t Ctrl+Shift+T  ')).toEqual([newTab]);
+    expect(filterVariants(variants, 'ctrl+plus').map((variant) => variant.command)).toEqual(['fontSizeIncrease']);
+    expect(filterVariants(variants, 'ctrl+plus')).toEqual(filterVariants(variants, 'Ctrl++'));
+    expect(filterVariants(variants, 'ctrl+↑').map((variant) => variant.command)).toEqual(['prevCommand']);
+  });
+
+  it('matches the displayed label even when a hand-written shortcut contains extra separators', () => {
+    const variants = buildVariants([{ keys: 'ctrl++q', command: 'newTab' }], context);
+    expect(filterVariants(variants, 'Ctrl+Q').map((variant) => variant.command)).toEqual(['newTab']);
+  });
+
+  it('keeps dynamic rows in order and uses current bindings and names for search', () => {
+    const snippets = [{ id: 'two', name: 'Deploy B' }, { id: 'one', name: 'Deploy A' }];
+    const workspaces = [{ id: 'dev', name: 'Development' }];
+    const user = addChord([], 'Ctrl+Shift+T', 'runSnippet', { id: 'one' });
+    const variants = buildVariants(user, { ...context, snippets, workspaces });
+    expect(filterVariants(variants, 'deploy').map((variant) => variant.title)).toEqual(['Run snippet: Deploy B', 'Run snippet: Deploy A']);
+    expect(filterVariants(variants, 'snippet ctrl+shift+t').map((variant) => variant.title)).toEqual(['Run snippet: Deploy A']);
+    expect(filterVariants(variants, 'workspace development')).toHaveLength(1);
+    expect(filterVariants(buildVariants(user, context), 'snippet ctrl+shift+t').map((variant) => variant.title)).toEqual(['Run snippet: one']);
+  });
+
+  it('matches normalized defaults in conflict warnings and unbinding', () => {
+    const user = [{ keys: 'control+=', command: 'newWindow' }, { keys: 'control+,', command: 'openSettings' }];
+    expect(findConflicts(user, buildVariants(user, context), []).map((entry) => entry.chord)).toEqual(['ctrl+plus', 'ctrl+plus']);
+    expect(removeChord([], 'Control+=')).toEqual([{ keys: 'ctrl+plus', command: null }]);
   });
 });
 
@@ -188,9 +216,18 @@ describe('helpers', () => {
     expect(monoAlternative('Cascadia Mono', ['Cascadia Mono'])).toBeNull();
   });
 
+  it('checks installed font names case-insensitively and tolerates an unavailable inventory', () => {
+    expect(fontAdvice('Missing', null)).toBeNull();
+    expect(fontAdvice('Missing', [])).toBeNull();
+    expect(fontAdvice('  Cascadia MONO ', ['Cascadia Mono'])).toBeNull();
+    expect(fontAdvice('Missing', ['Cascadia Mono'])?.tone).toBe('warn');
+  });
+
   it('searches setting labels and keywords', () => {
     expect(matchRows('scrollback').has('terminal.scrollback')).toBe(true);
     expect(matchRows('quake').has('general.quakeHotkey')).toBe(true);
     expect(matchRows('')).toEqual(new Set());
+    expect(matchRows('  \t ')).toEqual(new Set());
+    expect(matchRows('  hotkeys\tHEIGHT  ')).toEqual(new Set(['general.quakeHeight']));
   });
 });

@@ -116,23 +116,23 @@ export function rowMeta(id: RowId): SettingMeta {
 
 export const ROW_IDS = Object.keys(ROWS) as RowId[];
 
-/** Lowercased whitespace-separated terms; every term must appear somewhere in `haystack`. */
-export function matchesTerms(haystack: string, query: string): boolean {
+const ROW_TEXT = ROW_IDS.map((id) => {
+  const { label, description, keywords, group } = rowMeta(id);
+  return [id, [label, description, keywords, group].filter(Boolean).join(' ').toLowerCase()] as const;
+});
+
+/** Prepare the query once per keystroke. Rows and shortcuts store lowercase search text. */
+export function matchTerms(query: string): (text: string) => boolean {
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const text = haystack.toLowerCase();
-  return terms.every((term) => text.includes(term));
+  return (text) => terms.every((term) => text.includes(term));
 }
 
 export function matchRows(query: string): Set<RowId> {
   const result = new Set<RowId>();
-  if (!query.trim()) {
-    return result;
-  }
-  for (const id of ROW_IDS) {
-    const meta = rowMeta(id);
-    if (matchesTerms([meta.label, meta.description, meta.keywords, meta.group].filter(Boolean).join(' '), query)) {
-      result.add(id);
-    }
+  if (!query.trim()) return result;
+  const matches = matchTerms(query);
+  for (const [id, text] of ROW_TEXT) {
+    if (matches(text)) result.add(id);
   }
   return result;
 }

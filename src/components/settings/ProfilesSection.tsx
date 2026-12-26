@@ -1,8 +1,8 @@
 import { ChevronDown, ChevronUp, Copy, Download, Eye, EyeOff, Plus, RefreshCw, SquareTerminal, Star, Trash2, X } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { memo, useState, type FormEvent } from 'react';
 
 import { SETTINGS_LIMITS } from '../../shared/settings-defaults';
-import type { CloseOnExit, ColorScheme, CursorStyle, LookoutSettings, ProfileDefinition } from '../../shared/settings';
+import type { CloseOnExit, CursorStyle, LookoutSettings, ProfileDefinition } from '../../shared/settings';
 import { getState, pushToast, useApp } from '../../state/store';
 import { allSchemes } from '../../terminal/theme';
 import { bridge } from './bridge';
@@ -39,15 +39,145 @@ function setOptional<K extends keyof ProfileDefinition>(profile: ProfileDefiniti
   else profile[key] = value;
 }
 
-function ProfileGlyph({ profile }: { profile: ProfileDefinition }) {
-  return (
-    <span className="settings-profile__icon" aria-hidden="true">
-      {profile.icon ? profile.icon : <SquareTerminal size={13} />}
-    </span>
-  );
+// ---- List -------------------------------------------------------------------------
+
+// Settings arrive as a fresh IPC copy on every save. Pass only what each row displays
+// and read the full profile at action time, including any edits to hidden fields.
+interface ProfileRowProps extends Pick<ProfileDefinition, 'id' | 'name' | 'icon' | 'source' | 'hidden' | 'elevate'> {
+  isDefault: boolean;
+  isSelected: boolean;
+  first: boolean;
+  last: boolean;
+  slot?: number;
+  onSelect: (id: string | null) => void;
 }
 
-// ---- List -------------------------------------------------------------------------
+const ProfileRow = memo(function ProfileRow({
+  id, name, icon, source, hidden, elevate, isDefault, isSelected, first, last, slot, onSelect,
+}: ProfileRowProps) {
+  const kind = profileKind(source);
+  const move = (delta: number) =>
+    void updateSettings((draft) => {
+      const index = draft.profiles.findIndex((profile) => profile.id === id);
+      if (index < 0) return false;
+      draft.profiles = moveItem(draft.profiles, index, delta);
+    });
+
+  const duplicate = () => {
+    const { profiles } = getState().settings;
+    const profile = profiles.find((entry) => entry.id === id);
+    if (!profile) return;
+    const copy = duplicateProfile(profile, profiles.map((entry) => entry.id));
+    void updateSettings((draft) => {
+      const index = draft.profiles.findIndex((entry) => entry.id === id);
+      draft.profiles.splice(index < 0 ? draft.profiles.length : index + 1, 0, copy);
+    }).then((saved) => saved && onSelect(copy.id));
+  };
+
+  const remove = () => {
+    const state = getState().settings;
+    const index = state.profiles.findIndex((entry) => entry.id === id);
+    const wasDefault = state.defaultProfile === id;
+    if (index < 0 || state.profiles.length <= 1) return;
+    const profile = state.profiles[index];
+    void updateSettings((draft) => {
+      // Another queued edit may already have removed this or the other profile.
+      if (draft.profiles.length <= 1 || !draft.profiles.some((entry) => entry.id === id)) return false;
+      draft.profiles = draft.profiles.filter((entry) => entry.id !== id);
+      if (draft.defaultProfile === id) {
+        draft.defaultProfile = (draft.profiles.find((entry) => !entry.hidden) ?? draft.profiles[0]).id;
+      }
+    }).then((saved) => {
+      if (!saved) return;
+      onSelect(null);
+      pushToast({
+        tone: 'info',
+        title: `Deleted “${profile.name}”`,
+        action: {
+          label: 'Undo',
+          run: () =>
+            void updateSettings((draft) => {
+              if (draft.profiles.some((entry) => entry.id === id)) return false;
+              draft.profiles.splice(Math.min(index, draft.profiles.length), 0, profile);
+              if (wasDefault) draft.defaultProfile = id;
+            }),
+        },
+      });
+    });
+  };
+
+  return (
+    <li className={cx('settings-item', isSelected && 'is-selected', hidden && 'is-muted')}>
+      <button type="button" className="settings-item__main" aria-current={isSelected || undefined} onClick={() => onSelect(id)}>
+        <span className="settings-profile__icon" aria-hidden="true">
+          {icon || <SquareTerminal size={13} />}
+        </span>
+        <span className="settings-item__title truncate">{name}</span>
+        <span className={cx('settings-badge', `settings-badge--${kind}`)}>{KIND_LABEL[kind]}</span>
+        {isDefault ? (
+          <span className="chip chip--accent settings-item__chip">
+            <Star size={10} />
+            default
+          </span>
+        ) : null}
+        {elevate ? <span className="chip settings-item__chip">admin</span> : null}
+        <span className="settings-item__spacer" />
+        {slot !== undefined ? <span className="settings-item__hint mono">Ctrl+Shift+{slot + 1}</span> : null}
+      </button>
+      <span className="settings-item__actions">
+        <button type="button" className="icon-btn icon-btn--sm" aria-label={`Move ${name} up`} title="Move up" disabled={first} onClick={() => move(-1)}>
+          <ChevronUp size={13} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn icon-btn--sm"
+          aria-label={`Move ${name} down`}
+          title="Move down"
+          disabled={last}
+          onClick={() => move(1)}
+        >
+          <ChevronDown size={13} />
+        </button>
+        {!isDefault ? (
+          <button
+            type="button"
+            className="icon-btn icon-btn--sm"
+            aria-label={`Make ${name} the default profile`}
+            title="Set as default"
+            onClick={() => void updateSettings((draft) => { draft.defaultProfile = id; })}
+          >
+            <Star size={13} />
+          </button>
+        ) : null}
+        <button type="button" className="icon-btn icon-btn--sm" aria-label={`Duplicate ${name}`} title="Duplicate" onClick={duplicate}>
+          <Copy size={13} />
+        </button>
+        {kind === 'user' ? (
+          <button
+            type="button"
+            className="icon-btn icon-btn--sm icon-btn--danger"
+            aria-label={`Delete ${name}`}
+            title="Delete"
+            disabled={first && last}
+            onClick={remove}
+          >
+            <Trash2 size={13} />
+          </button>
+        ) : null}
+      </span>
+      <button
+        type="button"
+        className={cx('icon-btn icon-btn--sm settings-item__toggle', hidden && 'is-active')}
+        aria-pressed={Boolean(hidden)}
+        aria-label={hidden ? `Show ${name} in menus` : `Hide ${name} from menus`}
+        title={hidden ? 'Hidden from menus: click to show' : 'Hide from menus'}
+        onClick={() => void patchProfile(id, (entry) => setOptional(entry, 'hidden', entry.hidden ? undefined : true))}
+      >
+        {hidden ? <EyeOff size={13} /> : <Eye size={13} />}
+      </button>
+    </li>
+  );
+});
 
 export function ProfilesSection() {
   const settings = useApp((state) => state.settings);
@@ -59,51 +189,8 @@ export function ProfilesSection() {
   const visibleIndex = new Map<string, number>();
   for (const profile of profiles) {
     if (!profile.hidden) visibleIndex.set(profile.id, visibleIndex.size);
+    if (visibleIndex.size === 9) break;
   }
-
-  const move = (id: string, delta: number) =>
-    void updateSettings((draft) => {
-      const index = draft.profiles.findIndex((profile) => profile.id === id);
-      if (index < 0) return false;
-      draft.profiles = moveItem(draft.profiles, index, delta);
-    });
-
-  const duplicate = (profile: ProfileDefinition) => {
-    const copy = duplicateProfile(profile, getState().settings.profiles.map((entry) => entry.id));
-    void updateSettings((draft) => {
-      const index = draft.profiles.findIndex((entry) => entry.id === profile.id);
-      draft.profiles.splice(index < 0 ? draft.profiles.length : index + 1, 0, copy);
-    }).then((saved) => saved && setSelectedId(copy.id));
-  };
-
-  const remove = (profile: ProfileDefinition) => {
-    const state = getState().settings;
-    const index = state.profiles.findIndex((entry) => entry.id === profile.id);
-    const wasDefault = state.defaultProfile === profile.id;
-    if (index < 0 || state.profiles.length <= 1) return;
-    void updateSettings((draft) => {
-      draft.profiles = draft.profiles.filter((entry) => entry.id !== profile.id);
-      if (draft.defaultProfile === profile.id) {
-        draft.defaultProfile = (draft.profiles.find((entry) => !entry.hidden) ?? draft.profiles[0]).id;
-      }
-    }).then((saved) => {
-      if (!saved) return;
-      setSelectedId(null);
-      pushToast({
-        tone: 'info',
-        title: `Deleted “${profile.name}”`,
-        action: {
-          label: 'Undo',
-          run: () =>
-            void updateSettings((draft) => {
-              if (draft.profiles.some((entry) => entry.id === profile.id)) return false;
-              draft.profiles.splice(Math.min(index, draft.profiles.length), 0, profile);
-              if (wasDefault) draft.defaultProfile = profile.id;
-            }),
-        },
-      });
-    });
-  };
 
   const detect = async () => {
     setBusy('detect');
@@ -154,81 +241,23 @@ export function ProfilesSection() {
         }
       >
         <ul className="settings-list" aria-label="Profiles">
-          {profiles.map((profile, index) => {
-            const kind = profileKind(profile.source);
-            const isDefault = profile.id === defaultProfile;
-            const isSelected = profile.id === selected?.id;
-            const slot = visibleIndex.get(profile.id);
-            return (
-              <li key={profile.id} className={cx('settings-item', isSelected && 'is-selected', profile.hidden && 'is-muted')}>
-                <button type="button" className="settings-item__main" aria-current={isSelected || undefined} onClick={() => setSelectedId(profile.id)}>
-                  <ProfileGlyph profile={profile} />
-                  <span className="settings-item__title truncate">{profile.name}</span>
-                  <span className={cx('settings-badge', `settings-badge--${kind}`)}>{KIND_LABEL[kind]}</span>
-                  {isDefault ? (
-                    <span className="chip chip--accent settings-item__chip">
-                      <Star size={10} />
-                      default
-                    </span>
-                  ) : null}
-                  {profile.elevate ? <span className="chip settings-item__chip">admin</span> : null}
-                  <span className="settings-item__spacer" />
-                  {slot !== undefined && slot < 9 ? <span className="settings-item__hint mono">Ctrl+Shift+{slot + 1}</span> : null}
-                </button>
-                <span className="settings-item__actions">
-                  <button type="button" className="icon-btn icon-btn--sm" aria-label={`Move ${profile.name} up`} title="Move up" disabled={index === 0} onClick={() => move(profile.id, -1)}>
-                    <ChevronUp size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn icon-btn--sm"
-                    aria-label={`Move ${profile.name} down`}
-                    title="Move down"
-                    disabled={index === profiles.length - 1}
-                    onClick={() => move(profile.id, 1)}
-                  >
-                    <ChevronDown size={13} />
-                  </button>
-                  {!isDefault ? (
-                    <button
-                      type="button"
-                      className="icon-btn icon-btn--sm"
-                      aria-label={`Make ${profile.name} the default profile`}
-                      title="Set as default"
-                      onClick={() => void updateSettings((draft) => { draft.defaultProfile = profile.id; })}
-                    >
-                      <Star size={13} />
-                    </button>
-                  ) : null}
-                  <button type="button" className="icon-btn icon-btn--sm" aria-label={`Duplicate ${profile.name}`} title="Duplicate" onClick={() => duplicate(profile)}>
-                    <Copy size={13} />
-                  </button>
-                  {kind === 'user' ? (
-                    <button
-                      type="button"
-                      className="icon-btn icon-btn--sm icon-btn--danger"
-                      aria-label={`Delete ${profile.name}`}
-                      title="Delete"
-                      disabled={profiles.length <= 1}
-                      onClick={() => remove(profile)}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  ) : null}
-                </span>
-                <button
-                  type="button"
-                  className={cx('icon-btn icon-btn--sm settings-item__toggle', profile.hidden && 'is-active')}
-                  aria-pressed={Boolean(profile.hidden)}
-                  aria-label={profile.hidden ? `Show ${profile.name} in menus` : `Hide ${profile.name} from menus`}
-                  title={profile.hidden ? 'Hidden from menus: click to show' : 'Hide from menus'}
-                  onClick={() => void patchProfile(profile.id, (entry) => setOptional(entry, 'hidden', entry.hidden ? undefined : true))}
-                >
-                  {profile.hidden ? <EyeOff size={13} /> : <Eye size={13} />}
-                </button>
-              </li>
-            );
-          })}
+          {profiles.map((profile, index) => (
+            <ProfileRow
+              key={profile.id}
+              id={profile.id}
+              name={profile.name}
+              icon={profile.icon}
+              source={profile.source}
+              hidden={profile.hidden}
+              elevate={profile.elevate}
+              isDefault={profile.id === defaultProfile}
+              isSelected={profile.id === selected?.id}
+              first={index === 0}
+              last={index === profiles.length - 1}
+              slot={visibleIndex.get(profile.id)}
+              onSelect={setSelectedId}
+            />
+          ))}
         </ul>
         <AddProfile onAdded={setSelectedId} />
       </Group>
@@ -351,7 +380,7 @@ function inheritLabel(value: string): string {
 
 function ProfileEditor({ profile, settings, isDefault }: ProfileEditorProps) {
   const fonts = useInstalledFonts();
-  const schemes: ColorScheme[] = allSchemes(settings);
+  const schemes = allSchemes(settings);
   const id = profile.id;
   const kind = profileKind(profile.source);
   const advice = profile.font?.face ? fontAdvice(profile.font.face, fonts) : null;

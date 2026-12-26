@@ -6,7 +6,7 @@ import type { AppUpdateState } from '../../shared/ipc';
 import { useApp } from '../../state/store';
 import { bridge } from './bridge';
 import { Group, Row } from './controls';
-import { cx } from './filter';
+import { cx, useRowVisible } from './filter';
 
 const RELEASES_URL = 'https://github.com/cwbrandsdal/lookout/releases';
 
@@ -110,8 +110,12 @@ export function AboutSection() {
     useShallow((state) => ({ appVersion: state.appVersion, update: state.update, settingsPath: state.settingsPath, elevated: state.elevated })),
   );
   const [fetched, setFetched] = useState<AppUpdateState | null>(null);
+  const showUpdates = useRowVisible('about.updates');
+  const showVersion = useRowVisible('about.version');
+  const needSnapshot = !update.currentVersion && !fetched && (showUpdates || (showVersion && !appVersion));
 
   useEffect(() => {
+    if (!needSnapshot) return;
     let live = true;
     bridge()
       .getUpdateState()
@@ -122,7 +126,7 @@ export function AboutSection() {
     return () => {
       live = false;
     };
-  }, []);
+  }, [needSnapshot]);
 
   // The store follows onUpdateState events; before the first one, use the fetched snapshot.
   const state = update.currentVersion ? update : (fetched ?? update);

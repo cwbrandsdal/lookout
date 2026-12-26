@@ -1,5 +1,5 @@
 import { Plus, RotateCcw, Search, X } from 'lucide-react';
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, memo, useCallback, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
 import { isCommandId } from '../../shared/commands';
@@ -11,11 +11,11 @@ import { cx } from './filter';
 import {
   addChord,
   buildVariants,
+  filterVariants,
   findConflicts,
   removeChord,
   resetVariant,
   variantKey,
-  variantMatches,
   type CommandVariant,
 } from './keyboard-model';
 import { KeyRecorder } from './recorder';
@@ -28,11 +28,11 @@ interface PendingReplace {
 }
 
 interface KeyboardSectionProps {
-  /** Global settings search; hides the local search box and notes when set. */
-  query?: string;
+  /** Global search has already built and filtered the variants. */
+  search?: { variants: CommandVariant[]; matches: CommandVariant[] };
 }
 
-export function KeyboardSection({ query: externalQuery }: KeyboardSectionProps) {
+export function KeyboardSection({ search }: KeyboardSectionProps) {
   const { keybindings, profiles, snippets, workspaces, quake, summonHotkey } = useApp(
     useShallow((state) => ({
       keybindings: state.settings.keybindings,
@@ -46,11 +46,10 @@ export function KeyboardSection({ query: externalQuery }: KeyboardSectionProps) 
   const [localQuery, setLocalQuery] = useState('');
   const [recording, setRecording] = useState<string | null>(null);
   const [pending, setPending] = useState<PendingReplace | null>(null);
-  const query = externalQuery ?? localQuery;
 
   const variants = useMemo(
-    () => buildVariants(keybindings, { profiles: profiles.filter((profile) => !profile.hidden), snippets, workspaces }),
-    [keybindings, profiles, snippets, workspaces],
+    () => search?.variants ?? buildVariants(keybindings, { profiles: profiles.filter((profile) => !profile.hidden), snippets, workspaces }),
+    [search?.variants, keybindings, profiles, snippets, workspaces],
   );
   const conflicts = useMemo(() => {
     const hotkeys: Array<{ chord: string; label: string }> = [];
@@ -63,22 +62,26 @@ export function KeyboardSection({ query: externalQuery }: KeyboardSectionProps) 
     return byVariant;
   }, [keybindings, variants, quake, summonHotkey]);
 
-  const shown = (query.trim() ? variants.filter((variant) => variantMatches(variant, query)) : variants).map((variant, index, list) => ({
-    variant,
-    header: index === 0 || list[index - 1].category !== variant.category ? variant.category : null,
-  }));
-  const titleByKey = useMemo(() => new Map(variants.map((variant) => [variant.key, variant.title])), [variants]);
+  const shown = useMemo(
+    () => search?.matches ?? filterVariants(variants, localQuery),
+    [search?.matches, variants, localQuery],
+  );
+  const record = useCallback((key: string | null) => {
+    setPending(null);
+    setRecording(key);
+  }, []);
 
-  const capture = (variant: CommandVariant, chord: string) => {
+  const capture = useCallback((variant: CommandVariant, chord: string) => {
     setRecording(null);
     const current = resolveKeymap(getState().settings.keybindings, isCommandId).get(chord);
-    if (current && variantKey(current.command, current.args) === variant.key) return;
     if (current) {
-      setPending({ variant, chord, currentTitle: titleByKey.get(variantKey(current.command, current.args)) ?? current.command });
+      const key = variantKey(current.command, current.args);
+      if (key === variant.key) return;
+      setPending({ variant, chord, currentTitle: variants.find((entry) => entry.key === key)?.title ?? current.command });
       return;
     }
     void updateSettings((draft) => { draft.keybindings = addChord(draft.keybindings, chord, variant.command, variant.args); });
-  };
+  }, [variants]);
 
   const confirmReplace = () => {
     if (!pending) return;
@@ -89,7 +92,7 @@ export function KeyboardSection({ query: externalQuery }: KeyboardSectionProps) 
 
   return (
     <div className="settings-keyboard">
-      {externalQuery === undefined ? (
+      {!search ? (
         <>
           <p className="settings-group__desc">
             <kbd className="kbd">Ctrl</kbd>+<kbd className="kbd">C</kbd> copies only when text is selected and <kbd className="kbd">Ctrl</kbd>+
@@ -135,9 +138,8 @@ export function KeyboardSection({ query: externalQuery }: KeyboardSectionProps) 
 
       {shown.length ? (
         <div className="settings-panel settings-keytable" role="table" aria-label="Keyboard shortcuts">
-          {shown.map(({ variant, header }) => {
-            const notes = conflicts.get(variant.key);
-            const isRecording = recording === variant.key;
+          {shown.map((variant, index) => {
+            const header = index === 0 || shown[index - 1].category !== variant.category ? variant.category : null;
             return (
               <Fragment key={variant.key}>
                 {header ? (
@@ -145,71 +147,91 @@ export function KeyboardSection({ query: externalQuery }: KeyboardSectionProps) 
                     <span role="columnheader">{header}</span>
                   </div>
                 ) : null}
-                <div className={cx('settings-keyrow', isRecording && 'is-recording')} role="row">
-                  <div className="settings-keyrow__title" role="cell">
-                    <span className="truncate" title={variant.command}>
-                      {variant.title}
-                    </span>
-                    {variant.modified ? <span className="dot dot--accent" title="Changed from the default" aria-label="Changed" /> : null}
-                    {notes?.map((note) => (
-                      <span key={note} className="settings-keyrow__conflict">
-                        {note}
-                      </span>
-                    ))}
-                  </div>
-                  <div className="settings-keyrow__keys" role="cell">
-                    {variant.chords.map((chord) => (
-                      <span key={chord} className="settings-chord">
-                        <Keys parts={chordParts(chord)} />
-                        <button
-                          type="button"
-                          className="settings-chord__remove"
-                          aria-label={`Remove ${chordParts(chord).join('+')} from ${variant.title}`}
-                          title="Remove"
-                          onClick={() => void updateSettings((draft) => { draft.keybindings = removeChord(draft.keybindings, chord); })}
-                        >
-                          <X size={11} />
-                        </button>
-                      </span>
-                    ))}
-                    {isRecording ? (
-                      <KeyRecorder capture={captureChord} onCancel={() => setRecording(null)} onCapture={(chord) => capture(variant, chord)} />
-                    ) : (
-                      <span className="settings-keyrow__actions">
-                        <button
-                          type="button"
-                          className="icon-btn icon-btn--sm"
-                          aria-label={`Add a shortcut to ${variant.title}`}
-                          title="Add shortcut"
-                          onClick={() => {
-                            setPending(null);
-                            setRecording(variant.key);
-                          }}
-                        >
-                          <Plus size={13} />
-                        </button>
-                        {variant.modified ? (
-                          <button
-                            type="button"
-                            className="icon-btn icon-btn--sm"
-                            aria-label={`Reset ${variant.title} to its default shortcuts`}
-                            title="Reset to default"
-                            onClick={() => void updateSettings((draft) => { draft.keybindings = resetVariant(draft.keybindings, variant.command, variant.args); })}
-                          >
-                            <RotateCcw size={12} />
-                          </button>
-                        ) : null}
-                      </span>
-                    )}
-                  </div>
-                </div>
+                <ShortcutRow
+                  variant={variant}
+                  notes={conflicts.get(variant.key)}
+                  isRecording={recording === variant.key}
+                  onRecord={record}
+                  onCapture={capture}
+                />
               </Fragment>
             );
           })}
         </div>
       ) : (
-        <div className="settings-empty">No commands match “{query}”.</div>
+        <div className="settings-empty">No commands match “{localQuery}”.</div>
       )}
     </div>
   );
 }
+
+interface ShortcutRowProps {
+  variant: CommandVariant;
+  notes?: string[];
+  isRecording: boolean;
+  onRecord: (key: string | null) => void;
+  onCapture: (variant: CommandVariant, chord: string) => void;
+}
+
+const ShortcutRow = memo(function ShortcutRow({ variant, notes, isRecording, onRecord, onCapture }: ShortcutRowProps) {
+  return (
+    <div className={cx('settings-keyrow', isRecording && 'is-recording')} role="row">
+      <div className="settings-keyrow__title" role="cell">
+        <span className="truncate" title={variant.command}>
+          {variant.title}
+        </span>
+        {variant.modified ? <span className="dot dot--accent" title="Changed from the default" aria-label="Changed" /> : null}
+        {notes?.map((note) => (
+          <span key={note} className="settings-keyrow__conflict">
+            {note}
+          </span>
+        ))}
+      </div>
+      <div className="settings-keyrow__keys" role="cell">
+        {variant.chords.map((chord) => {
+          const parts = chordParts(chord);
+          return (
+            <span key={chord} className="settings-chord">
+              <Keys parts={parts} />
+              <button
+                type="button"
+                className="settings-chord__remove"
+                aria-label={`Remove ${parts.join('+')} from ${variant.title}`}
+                title="Remove"
+                onClick={() => void updateSettings((draft) => { draft.keybindings = removeChord(draft.keybindings, chord); })}
+              >
+                <X size={11} />
+              </button>
+            </span>
+          );
+        })}
+        {isRecording ? (
+          <KeyRecorder capture={captureChord} onCancel={() => onRecord(null)} onCapture={(chord) => onCapture(variant, chord)} />
+        ) : (
+          <span className="settings-keyrow__actions">
+            <button
+              type="button"
+              className="icon-btn icon-btn--sm"
+              aria-label={`Add a shortcut to ${variant.title}`}
+              title="Add shortcut"
+              onClick={() => onRecord(variant.key)}
+            >
+              <Plus size={13} />
+            </button>
+            {variant.modified ? (
+              <button
+                type="button"
+                className="icon-btn icon-btn--sm"
+                aria-label={`Reset ${variant.title} to its default shortcuts`}
+                title="Reset to default"
+                onClick={() => void updateSettings((draft) => { draft.keybindings = resetVariant(draft.keybindings, variant.command, variant.args); })}
+              >
+                <RotateCcw size={12} />
+              </button>
+            ) : null}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+});

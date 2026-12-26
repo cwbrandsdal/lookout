@@ -6,7 +6,6 @@ import './styles/base.css';
 import './styles/shell.css';
 import './styles/panes.css';
 import './styles/overlays.css';
-import './styles/settings.css';
 import App from './App';
 import { boot } from './state/boot';
 

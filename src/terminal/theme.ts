@@ -28,27 +28,31 @@ const FALLBACK_SCHEME: ColorScheme = {
   brightWhite: '#f1f4f8',
 };
 
-export function allSchemes(settings: LookoutSettings): ColorScheme[] {
+// Settings snapshots are immutable. All panes in a window share the same
+// index until a new snapshot supplies a different list of custom schemes.
+const schemeIndexes = new WeakMap<ColorScheme[], { byName: Map<string, ColorScheme>; list: readonly ColorScheme[] }>();
+
+function schemeIndex({ schemes }: LookoutSettings) {
+  const existing = schemeIndexes.get(schemes);
+  if (existing) return existing;
+
   const byName = new Map<string, ColorScheme>();
-  for (const scheme of BUILTIN_SCHEMES ?? []) {
-    byName.set(scheme.name.toLowerCase(), scheme);
-  }
-  for (const scheme of settings.schemes) {
-    byName.set(scheme.name.toLowerCase(), scheme);
-  }
-  return [...byName.values()];
+  for (const scheme of BUILTIN_SCHEMES) byName.set(scheme.name.toLowerCase(), scheme);
+  for (const scheme of schemes) byName.set(scheme.name.toLowerCase(), scheme);
+  const index = { byName, list: [...byName.values()] };
+  schemeIndexes.set(schemes, index);
+  return index;
+}
+
+export function allSchemes(settings: LookoutSettings): readonly ColorScheme[] {
+  return schemeIndex(settings).list;
 }
 
 export function resolveScheme(settings: LookoutSettings, profile?: ProfileDefinition, appTheme: 'dark' | 'light' = 'dark'): ColorScheme {
+  const { byName } = schemeIndex(settings);
   const name = profile?.colorScheme ?? settings.colorScheme;
-  const schemes = allSchemes(settings);
-  const found = schemes.find((scheme) => scheme.name.toLowerCase() === name.toLowerCase());
-  if (found) {
-    return found;
-  }
-
-  const fallbackName = appTheme === 'light' ? 'lookout day' : (DARK_THEME_INFO[settings.darkTheme]?.scheme ?? 'Lookout Night').toLowerCase();
-  return schemes.find((scheme) => scheme.name.toLowerCase() === fallbackName) ?? FALLBACK_SCHEME;
+  const fallback = appTheme === 'light' ? 'Lookout Day' : DARK_THEME_INFO[settings.darkTheme]?.scheme ?? 'Lookout Night';
+  return byName.get(name.toLowerCase()) ?? byName.get(fallback.toLowerCase()) ?? FALLBACK_SCHEME;
 }
 
 function withAlpha(hex: string, alpha: number): string {

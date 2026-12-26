@@ -3,8 +3,8 @@
 
 import { COMMANDS, isCommandId, type CommandId } from '../../shared/commands';
 import type { KeybindingEntry } from '../../shared/settings';
-import { DEFAULT_KEYBINDINGS, normalizeChord, resolveKeymap } from '../../terminal/keymap';
-import { matchesTerms } from './catalog';
+import { bindingArgsKey, DEFAULT_KEYBINDINGS, normalizeChord, resolveKeymap } from '../../terminal/keymap';
+import { matchTerms } from './catalog';
 import { chordParts } from './chords';
 
 export type BindingArgs = Record<string, string | number | boolean>;
@@ -20,6 +20,8 @@ export interface CommandVariant {
   /** Chords this variant has by default. */
   defaults: string[];
   modified: boolean;
+  /** Includes both canonical and displayed chord names, prepared once per keymap. */
+  searchText: string;
 }
 
 export interface VariantContext {
@@ -32,6 +34,11 @@ export interface VariantContext {
 /** Commands that do nothing useful without arguments; they only appear as variants. */
 const REQUIRES_ARGS = new Set<CommandId>(['newTabProfileIndex', 'switchToTab', 'focusPane', 'resizePane', 'runSnippet', 'sendInput', 'openWorkspace']);
 
+const DEFAULT_BY_CHORD = new Map(DEFAULT_KEYBINDINGS.map((entry) => {
+  const chord = normalizeChord(entry.keys);
+  return [chord, { ...entry, label: chordParts(chord).join('+') }] as const;
+}));
+
 const COMMAND_ORDER = new Map((Object.keys(COMMANDS) as CommandId[]).map((id, index) => [id, index]));
 const CATEGORY_ORDER = new Map<string, number>();
 for (const id of Object.keys(COMMANDS) as CommandId[]) {
@@ -39,18 +46,13 @@ for (const id of Object.keys(COMMANDS) as CommandId[]) {
   if (!CATEGORY_ORDER.has(category)) CATEGORY_ORDER.set(category, CATEGORY_ORDER.size);
 }
 
-export function argsKey(args?: Record<string, unknown>): string {
-  if (!args || !Object.keys(args).length) return '';
-  return JSON.stringify(Object.keys(args).sort().map((key) => [key, args[key]]));
-}
-
 export function variantKey(command: string, args?: Record<string, unknown>): string {
-  return `${command}|${argsKey(args)}`;
+  return `${command}|${bindingArgsKey(args)}`;
 }
 
-function variantTitle(command: CommandId, args: BindingArgs | undefined, context: VariantContext): string {
+function variantTitle(command: CommandId, args: BindingArgs | undefined, context: VariantContext, knownName?: string): string {
   const base: string = COMMANDS[command].title;
-  if (!args || !Object.keys(args).length) return base;
+  if (!args) return base;
   const nameOf = (list: ReadonlyArray<{ id: string; name: string }>, id: unknown) => list.find((entry) => entry.id === id)?.name ?? String(id);
 
   switch (command) {
@@ -65,9 +67,9 @@ function variantTitle(command: CommandId, args: BindingArgs | undefined, context
     case 'resizePane':
       return `${base} ${String(args.direction)}`;
     case 'runSnippet':
-      return `Run snippet: ${nameOf(context.snippets, args.id)}`;
+      return `Run snippet: ${knownName ?? nameOf(context.snippets, args.id)}`;
     case 'openWorkspace':
-      return `Open workspace: ${nameOf(context.workspaces, args.id)}`;
+      return `Open workspace: ${knownName ?? nameOf(context.workspaces, args.id)}`;
     case 'sendInput':
       return `Send “${String(args.input)}”`;
     default:
@@ -78,7 +80,7 @@ function variantTitle(command: CommandId, args: BindingArgs | undefined, context
 
 export function buildVariants(userBindings: KeybindingEntry[], context: VariantContext): CommandVariant[] {
   const variants = new Map<string, CommandVariant>();
-  const ensure = (command: CommandId, args?: BindingArgs): CommandVariant => {
+  const ensure = (command: CommandId, args?: BindingArgs, knownName?: string): CommandVariant => {
     const cleanArgs = args && Object.keys(args).length ? args : undefined;
     const key = variantKey(command, cleanArgs);
     let variant = variants.get(key);
@@ -87,11 +89,12 @@ export function buildVariants(userBindings: KeybindingEntry[], context: VariantC
         key,
         command,
         args: cleanArgs,
-        title: variantTitle(command, cleanArgs, context),
+        title: variantTitle(command, cleanArgs, context, knownName),
         category: COMMANDS[command].category,
         chords: [],
         defaults: [],
         modified: false,
+        searchText: '',
       };
       variants.set(key, variant);
     }
@@ -101,13 +104,14 @@ export function buildVariants(userBindings: KeybindingEntry[], context: VariantC
   for (const id of Object.keys(COMMANDS) as CommandId[]) {
     if (!REQUIRES_ARGS.has(id)) ensure(id);
   }
-  for (const entry of DEFAULT_KEYBINDINGS) {
+  for (const [chord, entry] of DEFAULT_BY_CHORD) {
     if (entry.command && isCommandId(entry.command)) {
-      ensure(entry.command, entry.args).defaults.push(normalizeChord(entry.keys));
+      ensure(entry.command, entry.args).defaults.push(chord);
     }
   }
-  for (const snippet of context.snippets) ensure('runSnippet', { id: snippet.id });
-  for (const workspace of context.workspaces) ensure('openWorkspace', { id: workspace.id });
+  // Use the names already in hand instead of searching each list again for every row.
+  for (const snippet of context.snippets) ensure('runSnippet', { id: snippet.id }, snippet.name);
+  for (const workspace of context.workspaces) ensure('openWorkspace', { id: workspace.id }, workspace.name);
   for (const entry of userBindings) {
     if (entry.command && isCommandId(entry.command)) ensure(entry.command, entry.args);
   }
@@ -117,32 +121,35 @@ export function buildVariants(userBindings: KeybindingEntry[], context: VariantC
 
   const list = [...variants.values()];
   for (const variant of list) {
-    const current = new Set(variant.chords);
-    variant.modified = current.size !== variant.defaults.length || variant.defaults.some((chord) => !current.has(chord));
+    const { chords, defaults } = variant;
+    // The resolved keymap contains each chord once.
+    variant.modified = chords.length !== defaults.length || defaults.some((chord) => !chords.includes(chord));
+    let text = `${variant.title} ${variant.category} ${variant.command}`;
+    for (const chord of chords) {
+      const label = DEFAULT_BY_CHORD.get(chord)?.label ?? chordParts(chord).join('+');
+      text += ` ${chord} ${label}`;
+    }
+    variant.searchText = text.toLowerCase();
   }
 
-  const insertion = new Map(list.map((variant, index) => [variant.key, index]));
+  // Stable sort preserves insertion order for variants of the same command.
   return list.sort((a, b) =>
     (CATEGORY_ORDER.get(a.category) ?? 0) - (CATEGORY_ORDER.get(b.category) ?? 0)
-    || (COMMAND_ORDER.get(a.command) ?? 0) - (COMMAND_ORDER.get(b.command) ?? 0)
-    || (insertion.get(a.key) ?? 0) - (insertion.get(b.key) ?? 0));
+    || (COMMAND_ORDER.get(a.command) ?? 0) - (COMMAND_ORDER.get(b.command) ?? 0));
 }
 
-export function variantMatches(variant: CommandVariant, query: string): boolean {
-  const chords = variant.chords.flatMap((chord) => [chord, chordParts(chord).join('+')]);
-  return matchesTerms([variant.title, variant.category, variant.command, ...chords].join(' '), query);
-}
-
-function defaultFor(chord: string): KeybindingEntry | undefined {
-  return DEFAULT_KEYBINDINGS.find((entry) => normalizeChord(entry.keys) === chord);
+export function filterVariants(variants: CommandVariant[], query: string): CommandVariant[] {
+  if (!query.trim()) return variants;
+  const matches = matchTerms(query);
+  return variants.filter((variant) => matches(variant.searchText));
 }
 
 /** Binds `chord` to the variant, replacing whatever the chord did before. */
 export function addChord(user: KeybindingEntry[], chord: string, command: CommandId, args?: BindingArgs): KeybindingEntry[] {
   const normalized = normalizeChord(chord);
   const next = user.filter((entry) => normalizeChord(entry.keys) !== normalized);
-  const fallback = defaultFor(normalized);
-  const isDefault = fallback?.command === command && argsKey(fallback.args) === argsKey(args);
+  const fallback = DEFAULT_BY_CHORD.get(normalized);
+  const isDefault = fallback?.command === command && bindingArgsKey(fallback.args) === bindingArgsKey(args);
   if (!isDefault) {
     next.push(args && Object.keys(args).length ? { keys: normalized, command, args } : { keys: normalized, command });
   }
@@ -153,7 +160,7 @@ export function addChord(user: KeybindingEntry[], chord: string, command: Comman
 export function removeChord(user: KeybindingEntry[], chord: string): KeybindingEntry[] {
   const normalized = normalizeChord(chord);
   const next = user.filter((entry) => normalizeChord(entry.keys) !== normalized);
-  if (defaultFor(normalized)) {
+  if (DEFAULT_BY_CHORD.has(normalized)) {
     next.push({ keys: normalized, command: null });
   }
   return next;
@@ -162,12 +169,10 @@ export function removeChord(user: KeybindingEntry[], chord: string): KeybindingE
 /** Restores the variant's default chords and drops its user-added ones. */
 export function resetVariant(user: KeybindingEntry[], command: CommandId, args?: BindingArgs): KeybindingEntry[] {
   const key = variantKey(command, args);
-  const defaults = new Set(
-    DEFAULT_KEYBINDINGS.filter((entry) => entry.command && variantKey(entry.command, entry.args) === key).map((entry) => normalizeChord(entry.keys)),
-  );
   return user.filter((entry) => {
     if (entry.command !== null && variantKey(entry.command, entry.args) === key) return false;
-    return !defaults.has(normalizeChord(entry.keys));
+    const fallback = DEFAULT_BY_CHORD.get(normalizeChord(entry.keys));
+    return !fallback?.command || variantKey(fallback.command, fallback.args) !== key;
   });
 }
 
@@ -194,14 +199,14 @@ export function findConflicts(
   for (const entry of user) {
     if (!entry.command || !isCommandId(entry.command)) continue;
     const chord = normalizeChord(entry.keys);
-    const fallback = defaultFor(chord);
+    const fallback = DEFAULT_BY_CHORD.get(chord);
     if (!fallback?.command) continue;
     const winner = variantKey(entry.command, entry.args);
     const loser = variantKey(fallback.command, fallback.args);
     if (winner === loser) continue;
     const loserTitle = byKey.get(loser)?.title ?? fallback.command;
     const winnerTitle = byKey.get(winner)?.title ?? entry.command;
-    const label = chordParts(chord).join('+');
+    const label = fallback.label;
     result.push({ chord, variantKey: winner, message: `${label} replaces its default, ${loserTitle}.` });
     result.push({ chord, variantKey: loser, message: `${label} now runs ${winnerTitle}.` });
   }

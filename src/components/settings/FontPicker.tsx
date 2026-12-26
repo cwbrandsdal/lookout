@@ -1,5 +1,5 @@
 import { ChevronDown } from 'lucide-react';
-import { useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useCallback, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 
 import { fontFamily } from '../../terminal/theme';
 import { cx } from './filter';
@@ -33,12 +33,18 @@ export function FontPicker({ id, value, fonts, onCommit, placeholder, allowEmpty
 
   const query = (draft ?? '').trim().toLowerCase();
   const options = useMemo(() => {
-    const all = fonts ?? [];
-    return (query ? all.filter((name) => name.toLowerCase().includes(query)) : all).slice(0, MAX_OPTIONS);
+    if (!fonts) return [];
+    if (!query) return fonts.slice(0, MAX_OPTIONS);
+    const matches: string[] = [];
+    for (const name of fonts) {
+      if (name.toLowerCase().includes(query)) matches.push(name);
+      if (matches.length === MAX_OPTIONS) break;
+    }
+    return matches;
   }, [fonts, query]);
   const activeIndex = Math.min(active, Math.max(0, options.length - 1));
 
-  const commitSoon = (face: string, immediate: boolean) => {
+  const commitSoon = useCallback((face: string, immediate: boolean) => {
     if (!face.trim() && !allowEmpty) {
       cancel();
       return;
@@ -50,14 +56,14 @@ export function FontPicker({ id, value, fonts, onCommit, placeholder, allowEmpty
         if (generation.current === current) setDraft(null);
       });
     }
-  };
+  }, [allowEmpty, cancel, flush, onCommit, schedule]);
 
-  const choose = (face: string) => {
+  const choose = useCallback((face: string) => {
     generation.current += 1;
     setDraft(face);
     setOpen(false);
     commitSoon(face, true);
-  };
+  }, [commitSoon]);
 
   const type = (text: string) => {
     generation.current += 1;
@@ -145,24 +151,48 @@ export function FontPicker({ id, value, fonts, onCommit, placeholder, allowEmpty
       {showList ? (
         <ul ref={list} id={listId} role="listbox" className="settings-combobox__list">
           {options.map((name, index) => (
-            <li
+            <FontOption
               key={name}
               id={`${listId}-${index}`}
-              role="option"
-              aria-selected={index === activeIndex}
-              className={cx('settings-combobox__option', index === activeIndex && 'is-active', name === value && 'is-current')}
-              onMouseDown={(event) => event.preventDefault()}
-              onMouseEnter={() => setActive(index)}
-              onClick={() => choose(name)}
-            >
-              <span className="truncate" style={{ fontFamily: fontFamily(name) }}>
-                {name}
-              </span>
-              {isPropoFont(name) ? <span className="settings-combobox__tag">proportional</span> : null}
-            </li>
+              index={index}
+              name={name}
+              active={index === activeIndex}
+              current={name === value}
+              onActivate={setActive}
+              onChoose={choose}
+            />
           ))}
         </ul>
       ) : null}
     </span>
   );
 }
+
+interface FontOptionProps {
+  id: string;
+  index: number;
+  name: string;
+  active: boolean;
+  current: boolean;
+  onActivate: (index: number) => void;
+  onChoose: (name: string) => void;
+}
+
+const FontOption = memo(function FontOption({ id, index, name, active, current, onActivate, onChoose }: FontOptionProps) {
+  return (
+    <li
+      id={id}
+      role="option"
+      aria-selected={active}
+      className={cx('settings-combobox__option', active && 'is-active', current && 'is-current')}
+      onMouseDown={(event) => event.preventDefault()}
+      onMouseEnter={() => onActivate(index)}
+      onClick={() => onChoose(name)}
+    >
+      <span className="truncate" style={{ fontFamily: fontFamily(name) }}>
+        {name}
+      </span>
+      {isPropoFont(name) ? <span className="settings-combobox__tag">proportional</span> : null}
+    </li>
+  );
+});

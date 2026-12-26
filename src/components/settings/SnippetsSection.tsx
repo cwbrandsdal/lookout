@@ -1,5 +1,5 @@
 import { CornerDownLeft, Pencil, Plus, Trash2 } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { memo, useState, type FormEvent } from 'react';
 
 import type { Snippet } from '../../shared/settings';
 import { getState, pushToast, useApp } from '../../state/store';
@@ -68,51 +68,9 @@ export function SnippetsSection() {
       {creating ? <NewSnippet onDone={() => setCreating(false)} /> : null}
       {snippets.length ? (
         <ul className="settings-panel settings-list" aria-label="Snippets">
-          {snippets.map((snippet) => {
-            const isEditing = editing === snippet.id;
-            return (
-              <li key={snippet.id} className={cx('settings-item settings-item--snippet', isEditing && 'is-selected')}>
-                <div className="settings-item__row">
-                  <button
-                    type="button"
-                    className="settings-item__main"
-                    aria-expanded={isEditing}
-                    onClick={() => setEditing(isEditing ? null : snippet.id)}
-                  >
-                    <span className="settings-item__title truncate">{snippet.name}</span>
-                    <code className="settings-item__code truncate">{snippet.command.split(/\r?\n/)[0]}</code>
-                    {snippet.run ? (
-                      <span className="chip settings-item__chip" title="Presses Enter after inserting">
-                        <CornerDownLeft size={10} />
-                        runs
-                      </span>
-                    ) : null}
-                  </button>
-                  <span className="settings-item__actions">
-                    <button
-                      type="button"
-                      className="icon-btn icon-btn--sm"
-                      aria-label={`Edit ${snippet.name}`}
-                      title="Edit"
-                      onClick={() => setEditing(isEditing ? null : snippet.id)}
-                    >
-                      <Pencil size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-btn icon-btn--sm icon-btn--danger"
-                      aria-label={`Delete ${snippet.name}`}
-                      title="Delete"
-                      onClick={() => removeSnippet(snippet)}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </span>
-                </div>
-                {isEditing ? <SnippetEditor key={snippet.id} snippet={snippet} /> : null}
-              </li>
-            );
-          })}
+          {snippets.map((snippet) => (
+            <SnippetRow key={snippet.id} {...snippet} isEditing={editing === snippet.id} onEdit={setEditing} />
+          ))}
         </ul>
       ) : !creating ? (
         <div className="settings-panel settings-empty">No snippets yet.</div>
@@ -120,6 +78,56 @@ export function SnippetsSection() {
     </Group>
   );
 }
+
+interface SnippetRowProps extends Snippet {
+  isEditing: boolean;
+  onEdit: (id: string | null) => void;
+}
+
+const SnippetRow = memo(function SnippetRow({ isEditing, onEdit, ...snippet }: SnippetRowProps) {
+  return (
+    <li className={cx('settings-item settings-item--snippet', isEditing && 'is-selected')}>
+      <div className="settings-item__row">
+        <button
+          type="button"
+          className="settings-item__main"
+          aria-expanded={isEditing}
+          onClick={() => onEdit(isEditing ? null : snippet.id)}
+        >
+          <span className="settings-item__title truncate">{snippet.name}</span>
+          <code className="settings-item__code truncate">{snippet.command.split(/\r?\n/, 1)[0]}</code>
+          {snippet.run ? (
+            <span className="chip settings-item__chip" title="Presses Enter after inserting">
+              <CornerDownLeft size={10} />
+              runs
+            </span>
+          ) : null}
+        </button>
+        <span className="settings-item__actions">
+          <button
+            type="button"
+            className="icon-btn icon-btn--sm"
+            aria-label={`Edit ${snippet.name}`}
+            title="Edit"
+            onClick={() => onEdit(isEditing ? null : snippet.id)}
+          >
+            <Pencil size={12} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn icon-btn--sm icon-btn--danger"
+            aria-label={`Delete ${snippet.name}`}
+            title="Delete"
+            onClick={() => removeSnippet(snippet)}
+          >
+            <Trash2 size={12} />
+          </button>
+        </span>
+      </div>
+      {isEditing ? <SnippetEditor key={snippet.id} snippet={snippet} /> : null}
+    </li>
+  );
+});
 
 function SnippetEditor({ snippet }: { snippet: Snippet }) {
   return (

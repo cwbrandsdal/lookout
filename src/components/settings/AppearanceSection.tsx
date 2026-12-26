@@ -78,6 +78,10 @@ function selectDarkTheme(theme: DarkTheme): void {
   });
 }
 
+function selectScheme(name: string): void {
+  save((draft) => { draft.colorScheme = name; });
+}
+
 function deleteScheme(name: string): void {
   const key = name.toLowerCase();
   const { settings } = getState();
@@ -105,21 +109,52 @@ function deleteScheme(name: string): void {
   });
 }
 
+function FontFaceRow({ face }: { face: string }) {
+  const fonts = useInstalledFonts();
+  const advice = fontAdvice(face, fonts);
+  const suggestion = advice?.suggestion;
+  return (
+    <Row
+      id="appearance.fontFace"
+      note={
+        advice ? (
+          <div className="settings-note settings-note--warn">
+            {advice.message}
+            {suggestion ? (
+              <button type="button" className="settings-link" onClick={() => save((draft) => { draft.font.face = suggestion; })}>
+                Use {suggestion}
+              </button>
+            ) : null}
+          </div>
+        ) : null
+      }
+    >
+      {(id) => (
+        <FontPicker
+          id={id}
+          fonts={fonts}
+          value={face}
+          placeholder="Cascadia Mono"
+          onCommit={(face) => updateSettings((draft) => { draft.font.face = face; })}
+        />
+      )}
+    </Row>
+  );
+}
+
 export function AppearanceSection() {
   const settings = useApp((state) => state.settings);
-  const fonts = useInstalledFonts();
   const fileInput = useRef<HTMLInputElement>(null);
   const { font, terminal } = settings;
 
-  const schemes = useMemo(() => allSchemes(settings), [settings]);
+  const schemes = allSchemes(settings);
   const userSchemes = useMemo(() => new Set(settings.schemes.map((scheme) => scheme.name.toLowerCase())), [settings.schemes]);
   const scheme = resolveScheme(settings, undefined, resolveAppTheme(settings));
-  const advice = fontAdvice(font.face, fonts);
-  const suggestion = advice?.suggestion;
+  const fontFaceVisible = useRowVisible('appearance.fontFace');
 
   const previewVisible = [
     useRowVisible('appearance.preview'),
-    useRowVisible('appearance.fontFace'),
+    fontFaceVisible,
     useRowVisible('appearance.colorScheme'),
     useRowVisible('appearance.cursorStyle'),
   ].some(Boolean);
@@ -153,31 +188,7 @@ export function AppearanceSection() {
       ) : null}
 
       <Group section="appearance" title="Font">
-        <Row
-          id="appearance.fontFace"
-          note={
-            advice ? (
-              <div className="settings-note settings-note--warn">
-                {advice.message}
-                {suggestion ? (
-                  <button type="button" className="settings-link" onClick={() => save((draft) => { draft.font.face = suggestion; })}>
-                    Use {suggestion}
-                  </button>
-                ) : null}
-              </div>
-            ) : null
-          }
-        >
-          {(id) => (
-            <FontPicker
-              id={id}
-              fonts={fonts}
-              value={font.face}
-              placeholder="Cascadia Mono"
-              onCommit={(face) => updateSettings((draft) => { draft.font.face = face; })}
-            />
-          )}
-        </Row>
+        {fontFaceVisible ? <FontFaceRow face={font.face} /> : null}
         <Row id="appearance.fontSize">
           {(id) => (
             <NumberField
@@ -284,7 +295,7 @@ export function AppearanceSection() {
           schemes={schemes}
           selected={scheme.name}
           userSchemes={userSchemes}
-          onSelect={(name) => save((draft) => { draft.colorScheme = name; })}
+          onSelect={selectScheme}
           onDelete={deleteScheme}
         />
       </Group>
