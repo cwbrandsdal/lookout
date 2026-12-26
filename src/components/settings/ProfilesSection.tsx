@@ -176,7 +176,7 @@ const ProfileRow = memo(function ProfileRow({
         aria-pressed={Boolean(hidden)}
         aria-label={hidden ? `Show ${name} in menus` : `Hide ${name} from menus`}
         title={hidden ? 'Hidden from menus: click to show' : 'Hide from menus'}
-        onClick={() => void patchProfile(id, (entry) => setOptional(entry, 'hidden', entry.hidden ? undefined : true))}
+        onClick={() => void patchProfile(id, (entry) => setOptional(entry, 'hidden', hidden ? undefined : true))}
       >
         {hidden ? <EyeOff size={13} /> : <Eye size={13} />}
       </button>
