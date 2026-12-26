@@ -161,11 +161,14 @@ describe('StateStore', () => {
     if (backup) await writeFile(primary + '.bak', JSON.stringify({ windows: [win] }));
     const store = await open();
     if (backup) store.setWindow(store.get().windows[0]);
+    store.setFirstRunComplete();
+    expect(store.get().firstRunComplete).toBe(true);
     expect(await store.flush()).toBe(false);
     await rm(primary, { recursive: true });
     expect(await store.flush()).toBe(false);
     store.addRecentDirectory('new');
     expect(await store.flush()).toBe(true);
+    expect((await readState()).firstRunComplete).toBe(true);
     expect((await readState()).recentDirectories).toEqual(['new']);
   });
 

@@ -343,6 +343,7 @@ export class StateStore {
   private readonly errorListeners = new Set<(error: Error) => void>();
   private saveTimer: NodeJS.Timeout | null = null;
   private dirty = false;
+  private primaryUnreadable = false;
   private savePending = false;
   private saving: Promise<boolean> = Promise.resolve(true);
   private lastBufferSave: Promise<void> = Promise.resolve();
@@ -409,7 +410,10 @@ export class StateStore {
     if (read.source === 'backup' && (!read.error || read.corruptPath)) store.dirty = true;
     // An unreadable primary can still refer to buffers outside the backup.
     // A no-op flush must not authorize pruning until a real save succeeds.
-    if (read.error && !read.corruptPath) store.saving = Promise.resolve(false);
+    if (read.error && !read.corruptPath) {
+      store.primaryUnreadable = true;
+      store.saving = Promise.resolve(false);
+    }
     // Persist repaired layouts before writing buffers under newly assigned ids.
     if (read.source === 'primary' && isObj(read.value) && Array.isArray(read.value.windows)
       && !isDeepStrictEqual(read.value.windows, state.windows)) store.dirty = true;
@@ -694,8 +698,14 @@ export class StateStore {
   private commit(state: PersistedState, kind: StateChangeKind): void {
     if (this.disposed) return;
     this.state = state;
-    this.dirty = true;
-    this.scheduleSave();
+    // A tray-only launch marks first run complete even when the primary
+    // was locked. Carry that flag into the next edit without replacing the
+    // unread layout (and pruning its buffers) just to save metadata.
+    if (!this.primaryUnreadable || kind !== 'firstRunComplete') {
+      this.primaryUnreadable = false;
+      this.dirty = true;
+      this.scheduleSave();
+    }
     for (const listener of [...this.changeListeners]) {
       try {
         listener({ kind, state });
