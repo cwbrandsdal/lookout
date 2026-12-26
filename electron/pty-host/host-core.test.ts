@@ -8,6 +8,7 @@ import { FakePort, FakePty, until } from './test/pty-fixtures';
 import { FreshEnvironment, mergeEnvironment, parseRegQuery } from './environment';
 import { PtyHost } from './host-core';
 import type { PtySpawnOptions, StartHandoff } from './host-core';
+import { OUTPUT_FLUSH_CHARS } from './session';
 
 const DA1_QUERY = '\x1b[c';
 const DA1_REPLY = '\x1b[?1;2c';
@@ -129,6 +130,32 @@ describe('PtyHost create', () => {
     const session = await h.create(port, { launch: { profileId: 'x', commandline: 'cmd.exe', cwd: missing, shellIntegration: false } });
     expect(session.cwd).toBe(path.resolve(os.homedir()));
     expect(h.spawns.map((spawn) => spawn.options.useConptyDll)).toEqual([true, undefined]);
+  });
+
+  it.each([
+    { failBundledConpty: false, pauseAt: 11, resumeAt: 7 },
+    { failBundledConpty: true, pauseAt: 31, resumeAt: 3 },
+  ])('only pauses the mirror earlier after a successful bundled spawn (fallback = $failBundledConpty)', async ({ failBundledConpty, pauseAt, resumeAt }) => {
+    const h = harness({ failBundledConpty });
+    const { sessionId } = await h.create(h.connect('w1'));
+    const session = h.host.getSession(sessionId)!;
+    session.detach(); // No renderer credit to bound the mirror.
+    const pty = h.ptys[0];
+    const resume = pty.resume.bind(pty);
+    const pendingAtResume: number[] = [];
+    vi.spyOn(pty, 'resume').mockImplementation(() => {
+      pendingAtResume.push(session.flowState.mirrorPending);
+      resume();
+    });
+    const chunk = 'X' + '\0'.repeat(OUTPUT_FLUSH_CHARS - 1);
+    for (let i = 1; i < pauseAt; i++) pty.emitData(chunk);
+    expect(pty.pauses).toBe(0);
+    pty.emitData(chunk);
+    expect(pty.pauses).toBe(1);
+    expect(session.flowState.mirrorPending).toBe(pauseAt * OUTPUT_FLUSH_CHARS);
+    expect(await session.serialize({})).toBe('X'.repeat(pauseAt));
+    expect(pendingAtResume).toEqual([resumeAt * OUTPUT_FLUSH_CHARS]);
+    expect(session.flowState).toMatchObject({ paused: false, mirrorPending: 0 });
   });
 
   it('reports invalid launches as readable errors', async () => {

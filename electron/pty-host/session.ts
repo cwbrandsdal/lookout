@@ -27,9 +27,10 @@ export const OUTPUT_FLUSH_MS = 4;
 /** ...or once this many characters are pending. */
 export const OUTPUT_FLUSH_CHARS = 64 * 1024;
 const INTERACTIVE_MS = 45;
-// The mirror parses asynchronously; xterm discards writes above 50 MB pending.
-const MIRROR_HIGH_WATERMARK = 2_000_000;
-const MIRROR_LOW_WATERMARK = 200_000;
+// node-pty can discard unread output one second after an inbox ConPTY exit.
+// Keep its prior pause policy. Only the bundled backend can pause earlier here.
+const MIRROR_LIMITS = { high: 2_000_000, low: 200_000 };
+const BUNDLED_MIRROR_LIMITS = { high: 640 * 1024, low: 512 * 1024 };
 // ConPTY can drop input on very large single writes (big pastes): pace them.
 const INPUT_CHUNK_CHARS = 4096;
 // If a killed pty never reports exit, report it ourselves.
@@ -88,6 +89,7 @@ export interface SessionOptions {
   id: string;
   kind: 'shell' | 'handoff';
   pty: PtyLike;
+  bundledConpty?: boolean;
   paneId: string | null;
   shellKind: ShellKind;
   integrated: boolean;
@@ -144,6 +146,7 @@ export class Session {
   private readonly serializer: SerializeAddonInstance;
   private readonly subscriptions: Array<{ dispose(): void }> = [];
   private readonly mirror: MirrorQueue;
+  private readonly mirrorLimits: typeof MIRROR_LIMITS;
   private currentCols: number;
   private currentRows: number;
   private win32Input = false;
@@ -181,6 +184,7 @@ export class Session {
     this.id = options.id;
     this.kind = options.kind;
     this.pty = options.pty;
+    this.mirrorLimits = options.bundledConpty ? BUNDLED_MIRROR_LIMITS : MIRROR_LIMITS;
     this.paneId = options.paneId;
     this.shellKind = options.shellKind;
     this.integrated = options.integrated;
@@ -688,9 +692,9 @@ export class Session {
     } else if (this.rendererPaused && debt < FLOW_LOW_WATERMARK) {
       this.rendererPaused = false;
     }
-    if (!this.mirrorPaused && this.mirror.pending > MIRROR_HIGH_WATERMARK) {
+    if (!this.mirrorPaused && this.mirror.pending > this.mirrorLimits.high) {
       this.mirrorPaused = true;
-    } else if (this.mirrorPaused && this.mirror.pending < MIRROR_LOW_WATERMARK) {
+    } else if (this.mirrorPaused && this.mirror.pending < this.mirrorLimits.low) {
       this.mirrorPaused = false;
     }
     const pause = !this.closing && (this.rendererPaused || this.mirrorPaused);

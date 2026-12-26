@@ -574,11 +574,13 @@ export class PtyHost {
         shellIntegrationDir: this.config.shellIntegrationDir,
         env,
       });
-      pty = this.spawnPty(spawn, shell, cwd, cols, rows, launch.inheritCursor === true);
+      const spawned = this.spawnPty(spawn, shell, cwd, cols, rows, launch.inheritCursor === true);
+      pty = spawned.pty;
       const session = new Session({
         id: sessionId,
         kind: 'shell',
         pty,
+        bundledConpty: spawned.bundledConpty,
         paneId,
         shellKind: shell.shellKind,
         integrated: shell.integrated,
@@ -615,7 +617,7 @@ export class PtyHost {
     }
   }
 
-  private spawnPty(spawn: PtySpawn, shell: ShellLaunch, cwd: string, cols: number, rows: number, inheritCursor = false): PtyLike {
+  private spawnPty(spawn: PtySpawn, shell: ShellLaunch, cwd: string, cols: number, rows: number, inheritCursor = false): { pty: PtyLike; bundledConpty: boolean } {
     const options: PtySpawnOptions = {
       name: 'xterm-256color',
       cols,
@@ -627,10 +629,10 @@ export class PtyHost {
     };
     try {
       // node-pty's bundled ConPTY (OpenConsole) is what Windows Terminal ships.
-      return spawn(shell.file, shell.args, { ...options, useConptyDll: true });
+      return { pty: spawn(shell.file, shell.args, { ...options, useConptyDll: true }), bundledConpty: true };
     } catch (error) {
       this.log('warn', `Bundled ConPTY failed (${describeError(error)}); retrying with the inbox ConPTY`);
-      return spawn(shell.file, shell.args, options);
+      return { pty: spawn(shell.file, shell.args, options), bundledConpty: false };
     }
   }
 
