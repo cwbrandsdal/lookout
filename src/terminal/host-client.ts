@@ -177,7 +177,7 @@ export class HostClient {
     };
   }
 
-  async create(paneId: string, launch: LaunchSpec, cols: number, rows: number): Promise<{ ok: true; session: SessionInfo } | { ok: false; error: string }> {
+  async create(paneId: string, launch: LaunchSpec, cols: number, rows: number, sixel = false): Promise<{ ok: true; session: SessionInfo } | { ok: false; error: string }> {
     const result = await this.request<Extract<HostToRenderer, { type: 'create-result' }>>((requestId) => ({
       type: 'create',
       requestId,
@@ -185,6 +185,7 @@ export class HostClient {
       launch,
       cols,
       rows,
+      sixel,
     }));
     return result.ok ? { ok: true, session: result.session } : { ok: false, error: result.error };
   }
@@ -194,8 +195,9 @@ export class HostClient {
     paneId: string,
     cols: number,
     rows: number,
+    sixel = false,
   ): Promise<({ ok: true } & AttachSnapshot) | { ok: false; error: string; unconfirmed?: boolean }> {
-    const result = await this.request<HostToRenderer>((requestId) => ({ type: 'attach', requestId, sessionId, paneId, cols, rows }));
+    const result = await this.request<HostToRenderer>((requestId) => ({ type: 'attach', requestId, sessionId, paneId, cols, rows, sixel }));
     if (result.type === 'attach-result') return result;
     return { ok: false, unconfirmed: true, error: result.type === 'create-result' && !result.ok ? result.error : 'Attach failed.' };
   }

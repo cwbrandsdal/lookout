@@ -17,12 +17,12 @@ describe('MirrorQueue', () => {
     const other = queue((_, done) => done!());
     try {
       const stale = vi.fn();
-      stall.mirror.enqueue({ data: 'wait', posted: false });
+      stall.mirror.enqueue({ data: 'wait', delivery: 'detached' });
       stall.mirror.enqueue(stale);
       await tick();
-      expect(stall.mirror.replies).toBe(true);
+      expect(stall.mirror.delivery).toBe('detached');
       expect(stall.mirror.pending).toBe(4);
-      other.mirror.enqueue({ data: 'sibling', posted: true });
+      other.mirror.enqueue({ data: 'sibling', delivery: 'renderer' });
       await new Promise<void>((resolve) => other.mirror.enqueue(resolve));
       expect(other.mirror.pending).toBe(0);
       stall.mirror.dispose();
@@ -30,7 +30,7 @@ describe('MirrorQueue', () => {
       await tick();
       expect(stale).not.toHaveBeenCalled();
       expect(stall.mirror.pending).toBe(0);
-      expect(stall.mirror.replies).toBe(false);
+      expect(stall.mirror.delivery).toBeUndefined();
     } finally {
       stall.mirror.dispose();
       other.mirror.dispose();
@@ -44,18 +44,18 @@ describe('MirrorQueue', () => {
       events.push(String(data));
       callbacks.push(done!);
     }, () => mirror.enqueue(() => events.push('resume')));
-    mirror.enqueue({ data: 'A', posted: true });
+    mirror.enqueue({ data: 'A', delivery: 'renderer' });
     mirror.enqueue(() => events.push('cut'));
-    mirror.enqueue({ data: 'B', posted: false });
+    mirror.enqueue({ data: 'B', delivery: 'detached' });
     await tick();
     expect(events).toEqual(['A']);
     expect(mirror.pending).toBe(2);
-    expect(mirror.replies).toBe(false);
+    expect(mirror.delivery).toBe('renderer');
     callbacks.shift()!();
     await tick();
     expect(events).toEqual(['A', 'cut', 'B']);
     expect(mirror.pending).toBe(1);
-    expect(mirror.replies).toBe(true);
+    expect(mirror.delivery).toBe('detached');
     callbacks.shift()!();
     await new Promise<void>((resolve) => mirror.enqueue(resolve));
     expect(events).toEqual(['A', 'cut', 'B', 'resume', 'resume']);
@@ -68,12 +68,12 @@ describe('MirrorQueue', () => {
       if (data === 'lost') throw new Error('write');
       setImmediate(done!);
     }, vi.fn().mockImplementationOnce(() => {}).mockImplementationOnce(() => { throw new Error('resume'); }));
-    mirror.enqueue({ data: 'lost', posted: false });
-    mirror.enqueue({ data: 'valid', posted: true });
+    mirror.enqueue({ data: 'lost', delivery: 'detached' });
+    mirror.enqueue({ data: 'valid', delivery: 'renderer' });
     mirror.enqueue(() => { throw new Error('resize'); });
     await new Promise<void>((resolve) => mirror.enqueue(resolve));
     expect(mirror.failed).toBe(true);
-    expect(mirror.replies).toBe(false);
+    expect(mirror.delivery).toBeUndefined();
     expect(mirror.pending).toBe(0);
     expect(failures.map(String)).toEqual(['Error: write', 'Error: resume', 'Error: resize']);
     mirror.dispose();
@@ -84,7 +84,7 @@ describe('MirrorQueue', () => {
     let last = -1;
     const { mirror, failures } = queue((_, done) => { parsed++; done!(); });
     for (let i = 0; i < 10_000; i++) {
-      mirror.enqueue({ data: 'z', posted: true });
+      mirror.enqueue({ data: 'z', delivery: 'renderer' });
       mirror.enqueue(() => {
         if (parsed !== i + 1 || last !== i - 1) throw new Error('out of order');
         last = i;

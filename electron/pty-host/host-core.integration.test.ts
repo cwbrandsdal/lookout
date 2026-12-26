@@ -4,7 +4,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { splitCommandLine } from '../../src/shared/commandline';
-import { FLOW_ACK_BATCH } from '../../src/shared/host-protocol';
+import { FLOW_ACK_BATCH, HOST_DEVICE_QUERIES } from '../../src/shared/host-protocol';
 import type { HostToMain, HostToRenderer, SessionInfo } from '../../src/shared/host-protocol';
 import type { PtyLike } from '../../src/shared/pty';
 import { ConoutRelay } from './conout-relay';
@@ -32,9 +32,8 @@ async function until<T>(read: () => T | undefined | null | false, timeoutMs = 20
 }
 
 /**
- * Emulates a window's renderer: a real xterm parses the stream, answers
- * terminal queries (DA1) as input and acks parsed data in FLOW_ACK_BATCH
- * steps, exactly like `terminal.write(data, callback)` in production.
+ * A real xterm parses the stream, leaves device reports to the host,
+ * and acknowledges parsed data in FLOW_ACK_BATCH steps.
  * Messages are delivered asynchronously, like a MessagePort.
  */
 class RendererEmulator implements WindowPort {
@@ -50,6 +49,7 @@ class RendererEmulator implements WindowPort {
   private messageListener: ((message: unknown) => void) | null = null;
 
   constructor() {
+    for (const id of HOST_DEVICE_QUERIES) this.term.parser.registerCsiHandler(id, () => true);
     this.term.onData((reply) => {
       if (this.sessionId) this.input(reply);
     });
@@ -229,16 +229,16 @@ async function isRunning(pid: number): Promise<boolean> {
 }
 
 describe.skipIf(!windows)('pty host with real node-pty (cmd.exe /d /q)', () => {
-  it('creates a shell, answers the startup DA1 through the renderer and round-trips echo', async () => {
+  it('creates a shell, answers the startup DA1 through the mirror and round-trips echo', async () => {
     const h = harness();
     const renderer = h.connect('w1');
     const session = await h.startShell(renderer);
 
     expect(session).toMatchObject({ kind: 'shell', paneId: 'pane-1', cols: 80, rows: 24, exited: false, cwd: path.resolve(process.cwd()) });
     expect(session.pid).toBeGreaterThan(0);
-    // Bundled ConPTY asks DA1 and blocks until answered; the renderer answered, the mirror did not.
+    // Bundled ConPTY asks DA1 and blocks until the host mirror answers.
     expect(renderer.raw).toContain(DA1_QUERY);
-    expect(renderer.inputs).toContain(DA1_REPLY);
+    expect(renderer.inputs).not.toContain(DA1_REPLY);
 
     renderer.type('echo hello');
     await until(() => renderer.hasLine('hello'), 10_000, 'hello');

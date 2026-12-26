@@ -20,6 +20,13 @@ export const FLOW_HIGH_WATERMARK = 3 * 64 * 1024;
 export const FLOW_LOW_WATERMARK = 5_000;
 export const FLOW_ACK_BATCH = 5_000;
 
+// ConPTY can block on DA1 even while a window is reloading or moving.
+// Only the host responds to primary/secondary device attributes and status
+// reports. The renderer still handles display-specific requests itself.
+export const HOST_DEVICE_QUERIES = [
+  { final: 'c' }, { prefix: '>', final: 'c' }, { final: 'n' }, { prefix: '?', final: 'n' },
+] as const;
+
 export interface LaunchSpec {
   profileId: string;
   /** Full Windows command line; %VAR% expanded by the host. */
@@ -76,8 +83,8 @@ export interface AttachSnapshot {
 // ---- Renderer -> host -------------------------------------------------------
 
 export type RendererToHost =
-  | { type: 'create'; requestId: string; paneId: string; launch: LaunchSpec; cols: number; rows: number }
-  | { type: 'attach'; requestId: string; sessionId: string; paneId: string; cols: number; rows: number }
+  | { type: 'create'; requestId: string; paneId: string; launch: LaunchSpec; cols: number; rows: number; sixel?: boolean }
+  | { type: 'attach'; requestId: string; sessionId: string; paneId: string; cols: number; rows: number; sixel?: boolean }
   | { type: 'input'; sessionId: string; data: string }
   | { type: 'resize'; sessionId: string; cols: number; rows: number }
   | { type: 'ack'; sessionId: string; chars: number }

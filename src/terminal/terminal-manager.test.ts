@@ -153,7 +153,7 @@ describe('shell launch ownership', () => {
     const listed = { ...session('existing'), cols: 88, rows: 25 };
     vi.spyOn(manager.host, 'attach').mockResolvedValue({ ok: true, session: listed, snapshot: 'same layout', tailChars: 0, target: { cols: 88, rows: 25 } });
     expect(await manager.adopt('p', 'existing', undefined, listed)).toBe('attached');
-    expect(manager.host.attach).toHaveBeenCalledExactlyOnceWith('existing', 'p', 88, 25);
+    expect(manager.host.attach).toHaveBeenCalledExactlyOnceWith('existing', 'p', 88, 25, manager.ensure('p').sixel);
     manager.destroy('p');
     expect(manager.host.kill).toHaveBeenCalledExactlyOnceWith('existing');
   });
@@ -236,6 +236,21 @@ describe('shell launch ownership', () => {
     await new Promise<void>((resolve) => listen.mock.calls[1][1].onData('B', resolve));
     expect(done).toHaveBeenCalledOnce();
     expect(manager.bufferText('p').trim()).toBe('AB');
+  });
+
+  it('leaves device queries to the host while passing through other replies and user input', async () => {
+    const pane = manager.ensure('p');
+    const input = vi.spyOn(manager.host, 'input').mockImplementation(() => {});
+    await manager.start('p', launch);
+    expect(manager.host.create).toHaveBeenCalledWith('p', launch, 120, 30, pane.sixel);
+    const write = (data: string) => new Promise<void>((done) => pane.term.write(data, done));
+    await write('\x1b[c\x1b[>c\x1b[5n\x1b[6n\x1b[?6n');
+    expect(input).not.toHaveBeenCalled();
+    await write('\x1bP$qm\x1b\\');
+    expect(input).toHaveBeenCalledWith('new', expect.stringContaining('\x1bP1$r'));
+    input.mockClear();
+    pane.term.input('\x1b[?1;2c', true);
+    expect(input).toHaveBeenCalledExactlyOnceWith('new', '\x1b[?1;2c');
   });
 
   it('marks ordinary console keys as user input for fast echoes without duplicating or broadcasting them', async () => {

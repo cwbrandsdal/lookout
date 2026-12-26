@@ -379,20 +379,20 @@ describe('PtyHost headless mirror replies', () => {
     expect((await h.create(port, { paneId: 'p2' })).unicodeVersion).toBe('11');
   });
 
-  it('answers terminal queries only while no owner port is attached', async () => {
+  it('answers DA1 with the renderer capability at delivery, even after an owner change', async () => {
     const h = harness();
     const port = h.connect('w1');
-    const { sessionId } = await h.create(port);
+    const { sessionId } = await h.create(port, { sixel: true });
     const [pty] = h.ptys;
 
     pty.emitData(DA1_QUERY);
     await h.mainRequest({ type: 'serialize', scrollbackLines: 100 }, 'serialize-result'); // Mirror has parsed it.
-    expect(pty.writes).toEqual([]); // The attached renderer answers.
+    expect(pty.writes).toEqual(['\x1b[?62;4;9;22c']);
 
     h.host.handleMainMessage({ type: 'disconnect-window', windowId: 'w1', killSessions: false });
     pty.emitData(DA1_QUERY);
-    await until(() => pty.writes.length);
-    expect(pty.writes).toEqual([DA1_REPLY]);
+    await until(() => pty.writes.length === 2);
+    expect(pty.writes).toEqual(['\x1b[?62;4;9;22c', DA1_REPLY]);
     expect(h.host.getSession(sessionId)?.exited).toBe(false);
   });
 
@@ -409,12 +409,12 @@ describe('PtyHost headless mirror replies', () => {
     await until(() => pty.writes.includes(DA1_REPLY));
 
     const port = h.connect('w1');
-    port.send({ type: 'attach', requestId: 'h', sessionId: arrived.session.sessionId, paneId: 'pane-h', cols: 120, rows: 30 });
+    port.send({ type: 'attach', requestId: 'h', sessionId: arrived.session.sessionId, paneId: 'pane-h', cols: 120, rows: 30, sixel: true });
     await until(() => port.ofType('attach-result')[0]);
     pty.emitData(DA1_QUERY);
     await until(() => port.data().includes(DA1_QUERY));
     await h.mainRequest({ type: 'serialize', scrollbackLines: 10 }, 'serialize-result');
-    expect(pty.writes).toEqual([DA1_REPLY]);
+    expect(pty.writes).toEqual([DA1_REPLY, '\x1b[?62;4;9;22c']);
   });
 
   it('logs and survives a handoff server that fails to start', () => {

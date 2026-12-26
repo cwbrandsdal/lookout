@@ -12,7 +12,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal, type IDisposable, type ITerminalOptions, type ITheme } from '@xterm/xterm';
 
-import type { LaunchSpec, SessionInfo, TerminalSize } from '../shared/host-protocol';
+import { HOST_DEVICE_QUERIES, type LaunchSpec, type SessionInfo, type TerminalSize } from '../shared/host-protocol';
 import type { LookoutSettings, ProfileDefinition } from '../shared/settings';
 import { selectUnicode } from '../shared/xterm-unicode';
 import { CommandTracker, type CommandRecord, type StickyCommand } from './command-tracker';
@@ -56,6 +56,7 @@ interface PaneTerminal {
   paneId: string;
   term: Terminal;
   fit: FitAddon;
+  sixel: boolean;
   search?: SearchAddon;
   serialize?: SerializeAddon;
   webgl: WebglAddon | null;
@@ -234,8 +235,10 @@ export class TerminalManager {
         writeText: (_selection, text) => navigator.clipboard.writeText(text).catch(() => undefined),
       }),
     );
+    let sixel = false;
     try {
       term.loadAddon(new ImageAddon({ sixelSupport: true, iipSupport: true, storageLimit: 64, pixelLimit: 16_777_216, showPlaceholder: true }));
+      sixel = true;
     } catch {
       // Image support is optional.
     }
@@ -244,6 +247,7 @@ export class TerminalManager {
       paneId,
       term,
       fit,
+      sixel,
       webgl: null,
       host,
       opened: false,
@@ -326,6 +330,10 @@ export class TerminalManager {
       term.onScroll(() => this.updateSticky(pane)),
       term.onRender(() => this.updateSticky(pane)),
       term.onSelectionChange(() => this.handleSelectionChange(pane)),
+
+      // Register after the image addon. Suppress only parser-generated
+      // device reports, never keyboard or paste text that resembles one.
+      ...HOST_DEVICE_QUERIES.map((id) => parser.registerCsiHandler(id, () => true)),
 
       // win32-input-mode (CSI ? 9001 h/l), requested by ConPTY.
       parser.registerCsiHandler({ prefix: '?', final: 'h' }, (params) => this.handleWin32Mode(pane, params, true)),
@@ -730,7 +738,7 @@ export class TerminalManager {
     }
 
     pane.startedAt = Date.now();
-    const creating = this.host.create(paneId, spawnLaunch, size.cols, size.rows);
+    const creating = this.host.create(paneId, spawnLaunch, size.cols, size.rows, pane.sixel);
     pane.creating = creating;
     const result = await creating;
     if (pane.creating === creating) pane.creating = undefined;
@@ -766,7 +774,7 @@ export class TerminalManager {
     // Do not reflow hidden scrollback to an arbitrary default size. The
     // first mounted view will fit it to the real container.
     const size = !pane.opened && previousSize ? previousSize : this.currentSize(pane);
-    const result = await this.host.attach(sessionId, paneId, size.cols, size.rows);
+    const result = await this.host.attach(sessionId, paneId, size.cols, size.rows, pane.sixel);
     if (!this.current(pane, generation)) return 'cancelled';
     if (!result.ok && result.unconfirmed) {
       // Ownership may have transferred even if the snapshot timed out.

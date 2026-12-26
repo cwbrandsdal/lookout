@@ -1,10 +1,10 @@
 import type { Terminal } from '@xterm/headless';
 
-/** A write belongs to the renderer only after the port accepted it. An
- * abandoned batch still reaches the mirror, which then answers its queries. */
+/** Capture delivery and image capability at the output boundary. The
+ * current owner can change before the mirror actually parses these bytes. */
 export interface OutputBatch {
   data: string;
-  posted: boolean;
+  delivery: 'restored' | 'detached' | 'renderer' | 'sixel';
 }
 
 type Operation = OutputBatch | (() => void);
@@ -49,7 +49,7 @@ export class MirrorQueue {
   private writing = false;
   private disposed = false;
   pending = 0;
-  replies = false;
+  delivery?: OutputBatch['delivery'];
   failed = false;
 
   constructor(terminal: Terminal, progress: () => void, fail: (error: unknown) => void) {
@@ -70,7 +70,7 @@ export class MirrorQueue {
     this.disposed = true;
     this.operations.length = 0;
     this.pending = 0;
-    this.replies = false;
+    this.delivery = undefined;
   }
 
   /** Called by the shared pump, or the previous write within its time slice. */
@@ -106,7 +106,7 @@ export class MirrorQueue {
   }
 
   private write(batch: OutputBatch, deadline: number): void {
-    this.replies = !batch.posted;
+    this.delivery = batch.delivery;
     this.writing = true;
     const length = batch.data.length;
     let completed = false;
@@ -114,7 +114,7 @@ export class MirrorQueue {
       if (this.disposed || completed) return;
       completed = true;
       this.pending -= length;
-      this.replies = false;
+      this.delivery = undefined;
       // Keep the busy flag set while progress may synchronously resume a pty.
       try {
         this.progress();

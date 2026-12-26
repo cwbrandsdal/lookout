@@ -574,7 +574,7 @@ export class PtyHost {
         session.primeMirror(launch.restoredBuffer);
       }
       this.sessions.set(sessionId, session);
-      session.attachNew(connection.port, connection.windowId);
+      session.attachNew(connection.port, connection.windowId, message.sixel === true);
       this.postToPort(connection.port, { type: 'create-result', requestId, ok: true, session: session.info() });
     } catch (error) {
       if (pty) {
@@ -642,6 +642,7 @@ export class PtyHost {
       requestId,
       isValidDimension(message.cols) ? message.cols : session.cols,
       isValidDimension(message.rows) ? message.rows : session.rows,
+      message.sixel === true,
     );
   }
 

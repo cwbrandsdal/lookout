@@ -1,6 +1,6 @@
 import * as unicode11Module from '@xterm/addon-unicode11';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { FLOW_HIGH_WATERMARK } from '../../src/shared/host-protocol';
+import { FLOW_HIGH_WATERMARK, HOST_DEVICE_QUERIES } from '../../src/shared/host-protocol';
 import { HeadlessTerminal, OUTPUT_FLUSH_CHARS, SerializeAddon, Session } from './session';
 import { FakePort, FakePty, until } from './test/pty-fixtures';
 
@@ -118,6 +118,14 @@ describe('ordered headless mirror', () => {
   it.each([
     ['\x1b', '[c', '', [DA1_REPLY]],
     ['\x1b[', 'c', '', [DA1_REPLY]],
+    ['\x1b\0', '[c', '', [DA1_REPLY]],
+    ['\x1b[\0', 'c', '', [DA1_REPLY]],
+    ['\x1b[\x7f', 'c', '', [DA1_REPLY]],
+    ['ABC\x1b[6\r', 'n', 'ABC', ['\x1b[1;1R']],
+    ['ABC\x1b[\n6', 'n', 'ABC', ['\x1b[2;4R']],
+    ['ABC\x1b[\x076', 'n', 'ABC', ['\x1b[1;4R']],
+    ['\x1b[6\x18', 'n', 'n', []],
+    ['\x1b[6\x1a', 'n', 'n', []],
     ['\x1b[6', 'n', '', ['\x1b[1;1R']],
     ['\x1b[38;2;0;', '32;64mTEXT', 'TEXT', []],
     ['\x1b[?9001', 'h', '', []],
@@ -135,6 +143,7 @@ describe('ordered headless mirror', () => {
     expect(reply.session.win32Input ?? false).toBe(before.includes('9001h'));
     const renderer = reference();
     try {
+      for (const id of HOST_DEVICE_QUERIES) renderer.term.parser.registerCsiHandler(id, () => true);
       const answers: string[] = [];
       renderer.term.onData((answer) => answers.push(answer));
       await renderer.write(reply.snapshot);
@@ -149,7 +158,28 @@ describe('ordered headless mirror', () => {
 });
 
 describe('session delivery and flow control', () => {
-  it('answers only unposted queries, including abandoned and failed deliveries', async () => {
+  it('answers device queries once, with the posted SIXEL capability and no replies from restored text', async () => {
+    const { session, pty, port } = setup();
+    const queries = '\x1b[c\x1b[>c\x1b[5n\x1b[6n\x1b[?6n';
+    session.primeMirror(queries);
+    session.attachNew(port, 'w', true);
+    pty.emitData(queries);
+    const cut = session.serialize({});
+    // Transfer before xterm parses the old batch.
+    session.detach();
+    await cut;
+    expect(pty.writes).toEqual(['\x1b[?62;4;9;22c', '\x1b[>0;276;0c', '\x1b[0n', '\x1b[1;1R', '\x1b[?1;1R']);
+    pty.emitData(DA1_QUERY);
+    await session.serialize({});
+    expect(pty.writes.slice(5)).toEqual([DA1_REPLY]);
+    // A status-string request still belongs to an attached renderer.
+    session.attach(port, 'b', 'p', 'attach', 80, 24);
+    pty.emitData('\x1bP$qm\x1b\\' + DA1_QUERY);
+    await session.serialize({});
+    expect(pty.writes.slice(6)).toEqual([DA1_REPLY]);
+  });
+
+  it('answers posted, abandoned and failed queries, excluding primed output', async () => {
     const { session, pty, port } = setup();
     session.primeMirror(DA1_QUERY);
     session.attachNew(port, 'w');
@@ -160,13 +190,13 @@ describe('session delivery and flow control', () => {
     await cut;
     await session.serialize({});
     expect(port.data()).toBe(DA1_QUERY);
-    expect(pty.writes).toEqual([DA1_REPLY]);
+    expect(pty.writes).toEqual([DA1_REPLY, DA1_REPLY]);
     session.attachNew({ post() { throw new Error('closed'); } }, 'w');
     pty.emitData(DA1_QUERY);
     await session.serialize({});
     expect(session.attached).toBe(false);
     expect(session.flowState.unacked).toBe(0);
-    expect(pty.writes).toEqual([DA1_REPLY, DA1_REPLY]);
+    expect(pty.writes).toEqual([DA1_REPLY, DA1_REPLY, DA1_REPLY]);
   });
 
   it('resolves each interrupted attach once and answers queries from abandoned tails', async () => {

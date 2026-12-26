@@ -34,6 +34,9 @@ const INPUT_CHUNK_CHARS = 4096;
 // If a killed pty never reports exit, report it ourselves.
 const KILL_EXIT_GRACE_MS = 5_000;
 const MAX_DIMENSION = 32767;
+// Only inspect replies produced by headless xterm, never user input.
+const DEVICE_REPLY = /^\x1b\[(?:[?>][\d;]+c|0n|\??\d+;\d+R)$/;
+const SIXEL_DA1 = '\x1b[?62;4;9;22c'; // Match @xterm/addon-image with SIXEL enabled.
 
 /** The `@xterm/headless` Terminal constructor (CJS/ESM safe). */
 export const HeadlessTerminal = xtermModule(headlessModule, 'Terminal').Terminal;
@@ -60,15 +63,24 @@ function isHighSurrogate(code: number): boolean {
 function replayPrefix(previous: string, data: string): string {
   const last = data.charCodeAt(data.length - 1);
   if (isHighSurrogate(last)) return data.slice(-1);
-  if ((last < 0x20 && last !== 0x1b) || (last > 0x3f && last !== 0x5b && last !== 0x9b)) return '';
+  if (last > 0x3f && last !== 0x5b && last !== 0x7f && last !== 0x9b) return '';
   const tail = data.length >= 256 ? data.slice(-256) : previous + data;
   const start = Math.max(tail.lastIndexOf('\x1b'), tail.lastIndexOf('\x9b'));
   if (start < 0 || tail.length - start > 256) return '';
-  const suffix = tail.slice(start);
-  if (suffix.startsWith('\x1b[') || suffix.startsWith('\x9b')) {
-    return /^[ -?]*$/.test(suffix.slice(suffix[0] === '\x1b' ? 2 : 1)) ? suffix : '';
+  // Copy only valid prefix characters. Keeping a substring (even via the
+  // last RegExp match) can retain a large PTY read after the queue drains.
+  let suffix = tail[start];
+  let csi = suffix === '\x9b';
+  for (let i = start + 1; i < tail.length; i++) {
+    const code = tail.charCodeAt(i);
+    if (code === 0x18 || code === 0x1a) return ''; // CAN or SUB
+    // Other C0 controls have already executed, and DEL is ignored.
+    if (code < 0x20 || code === 0x7f) continue;
+    if (!csi && suffix.length === 1 && code === 0x5b) csi = true;
+    else if (code > (csi ? 0x3f : 0x2f)) return '';
+    suffix += tail[i];
   }
-  return /^[ -/]*$/.test(suffix.slice(1)) ? suffix : '';
+  return suffix;
 }
 
 export interface SessionOptions {
@@ -124,6 +136,7 @@ export class Session {
   exitCode: number | undefined;
 
   private port: OutputPort | null = null;
+  private sixel = false;
   private pendingAttach: PendingAttach | null = null;
   private disposed = false;
   private readonly terminal: HeadlessTerminalType;
@@ -195,10 +208,14 @@ export class Session {
     this.mirror = new MirrorQueue(this.terminal, () => this.updatePause(), (error) => {
       this.log('error', `Session ${this.id}: mirror update failed: ${describeError(error)}`);
     });
-    // ConPTY may wait for DA1 before starting a shell. Answer queries only
-    // for bytes never posted to a renderer, even if ownership has changed.
+    // A successful post does not mean the renderer can still reply. The
+    // mirror alone answers DA1/DA2 and DSR, even across transfers. For other
+    // reports defer to the renderer unless these bytes never reached one.
     this.subscriptions.push(this.terminal.onData((reply) => {
-      if (this.mirror.replies && !this.exited && !this.disposed) this.writePty(reply);
+      const { delivery } = this.mirror;
+      if (!delivery || delivery === 'restored' || this.exited || this.disposed) return;
+      if (delivery !== 'detached' && !DEVICE_REPLY.test(reply)) return;
+      this.writePty(delivery === 'sixel' && reply === '\x1b[?1;2c' ? SIXEL_DA1 : reply);
     }));
     // SerializeAddon does not include ConPTY's keyboard protocol in snapshots.
     for (const final of ['h', 'l']) {
@@ -268,7 +285,8 @@ export class Session {
   }
 
   /** Streams to the creating port. No snapshot is needed. */
-  attachNew(port: OutputPort, windowId: string): void {
+  attachNew(port: OutputPort, windowId: string, sixel = false): void {
+    this.sixel = sixel;
     this.ownerWindowId = windowId;
     this.port = port;
     this.interactiveUntil = performance.now() + INTERACTIVE_MS;
@@ -277,7 +295,7 @@ export class Session {
 
   /** Cut the mirror at the exact point requested. A synchronous resume or
    * a callback from the previous owner can only append data after that cut. */
-  attach(port: OutputPort, windowId: string, paneId: string | null, requestId: string, cols: number, rows: number): void {
+  attach(port: OutputPort, windowId: string, paneId: string | null, requestId: string, cols: number, rows: number, sixel = false): void {
     if (this.disposed) {
       this.safePost(port, { type: 'attach-result', requestId, ok: false, error: 'The session has closed' });
       return;
@@ -288,6 +306,7 @@ export class Session {
     this.ownerWindowId = windowId;
     if (paneId !== null) this.paneId = paneId;
     this.port = port;
+    this.sixel = sixel;
     this.exitReported = false;
     const token: PendingAttach = {
       port, requestId, prefix: this.prefix,
@@ -589,7 +608,7 @@ export class Session {
     for (let offset = 0; offset < data.length;) {
       let end = Math.min(offset + OUTPUT_FLUSH_CHARS, data.length);
       if (end < data.length && isHighSurrogate(data.charCodeAt(end - 1))) end--;
-      const batch = { data: data.slice(offset, end), posted: primed };
+      const batch: OutputBatch = { data: data.slice(offset, end), delivery: primed ? 'restored' : 'detached' };
       this.mirror.enqueue(batch);
       if (this.port && !primed) {
         this.outgoing.push(batch);
@@ -601,7 +620,7 @@ export class Session {
 
   private abandonOutput(): void {
     // The bytes are part of the next snapshot. Never post them to a stale
-    // port, and leave posted=false so the mirror can still answer DA1/DSR.
+    // port. Leave them marked detached for any terminal queries.
     this.queueOutput();
     this.outgoing.length = 0;
     this.unsent = 0;
@@ -622,9 +641,9 @@ export class Session {
         // Reserve credit before posting. An in-process adapter can ACK or
         // produce new bytes synchronously, even in the middle of this call.
         this.unacked += batch.data.length;
-        batch.posted = true;
+        batch.delivery = this.sixel ? 'sixel' : 'renderer';
         if (!this.safePost(port, { type: 'data', sessionId: this.id, data: batch.data })) {
-          batch.posted = false;
+          batch.delivery = 'detached';
           if (this.port === port) this.detach();
         }
       }
