@@ -4,7 +4,30 @@ import type { PtyHostClient } from './pty-host-client';
 import type { StateStore } from './state-store';
 
 type Store = Pick<StateStore, 'get' | 'setWindow' | 'removeWindow' | 'pushClosedTab' | 'flush' | 'saveBuffers'>;
-type Host = Pick<PtyHostClient, 'serialize' | 'disconnectWindow' | 'killAll'>;
+type LiveSessions = { ownerWindowId: string | null; paneId: string | null; exited: boolean }[];
+type Host = Pick<PtyHostClient, 'serialize' | 'disconnectWindow' | 'killAll'> & { list(timeoutMs: number): Promise<LiveSessions> };
+
+// A renderer can disappear before delivering an exit, or a shell can exit
+// after its final layout reply. Never infer that a transferred command is
+// still running from that reply alone. An unavailable host is unconfirmed.
+const TRANSFER_CHECK_MS = 150;
+function protectTransfers(spec: WindowSpec, moved: readonly string[], sessions: LiveSessions): WindowSpec {
+  const unconfirmed = new Set(moved);
+  for (const session of sessions) {
+    if (session.ownerWindowId === spec.id && session.paneId && !session.exited) unconfirmed.delete(session.paneId);
+  }
+  if (!unconfirmed.size) return spec;
+  const tabs = spec.tabs.map((tab) => {
+    let panes = tab.panes;
+    for (const id of Object.keys(panes)) {
+      if (!unconfirmed.has(id) || panes[id].requiresRestart) continue;
+      if (panes === tab.panes) panes = { ...panes };
+      panes[id] = { ...panes[id], requiresRestart: true };
+    }
+    return panes === tab.panes ? tab : { ...tab, panes };
+  });
+  return { ...spec, tabs };
+}
 
 function paneIds(windows: readonly WindowSpec[]): Set<string> {
   const ids = new Set<string>();
@@ -48,14 +71,20 @@ export class SessionPersistence {
     return pending.length ? Promise.all(pending) : undefined;
   }
 
-  close(spec: WindowSpec, last: boolean, policyReady?: Promise<void>): Promise<void> {
+  close(spec: WindowSpec, last: boolean, policyReady?: Promise<void>, moved?: readonly string[]): Promise<void> {
     const previous = this.closing.get(spec.id);
     if (previous?.spec === spec) return previous.saved;
 
     // Register immediately. A tray reopen can reuse this id even before a
     // pending settings write determines whether to keep the last window.
     policyReady ??= previous?.policyReady;
-    const begin = () => this.saveClose(spec, last, !!previous);
+    let confirmed = spec;
+    if (moved?.length) {
+      policyReady = Promise.all([policyReady, this.host.list(TRANSFER_CHECK_MS)]).then(([, live]) => {
+        confirmed = protectTransfers(spec, moved, live);
+      });
+    }
+    const begin = () => this.saveClose(confirmed, last, !!previous);
     const saved = (policyReady ? policyReady.then(begin) : begin()).finally(() => {
       if (this.closing.get(spec.id)?.saved === saved) this.closing.delete(spec.id);
     });
@@ -80,11 +109,15 @@ export class SessionPersistence {
     return this.save(captured);
   }
 
-  async shutdown(open: WindowSpec[]): Promise<void> {
+  async shutdown(open: WindowSpec[], moved: readonly string[] = []): Promise<void> {
     // All closes must have posted their captures before kill-all. Do not
     // wait for replies, which can overlap process cleanup.
     const pending = this.pendingPolicy();
     if (pending) await pending;
+    if (moved.length) {
+      const live = await this.host.list(TRANSFER_CHECK_MS);
+      open = open.map((spec) => protectTransfers(spec, moved, live));
+    }
     const { restoreSession } = this.settings().window;
     const retained = open.filter((spec) => spec.kind === 'quake' || restoreSession);
     for (const spec of retained) this.state.setWindow(spec);

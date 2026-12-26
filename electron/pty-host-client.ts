@@ -179,8 +179,8 @@ export class PtyHostClient {
     return result?.type === 'serialize-result' ? result.buffers : null;
   }
 
-  async list(): Promise<ListedSession[]> {
-    const result = await this.request((requestId) => ({ type: 'list', requestId }));
+  async list(timeoutMs = REQUEST_TIMEOUT_MS): Promise<ListedSession[]> {
+    const result = await this.request((requestId) => ({ type: 'list', requestId }), timeoutMs);
     return result?.type === 'list-result' ? result.sessions : [];
   }
 

@@ -301,6 +301,10 @@ function clearGitSubscriptions(windowId: string): void {
   gitSubscriptions.delete(windowId);
 }
 
+function transferredPanes(managed: ManagedWindow): string[] {
+  return managed.movedPaneIds ?? Object.keys(managed.transferredSessions ?? {});
+}
+
 async function handleWindowClosed(managed: ManagedWindow, last: boolean): Promise<void> {
   clearGitSubscriptions(managed.id);
   if (quitting) {
@@ -309,7 +313,7 @@ async function handleWindowClosed(managed: ManagedWindow, last: boolean): Promis
   }
 
   if (last) settingsStore.reconcile();
-  await sessions.close(managed.spec, last, last ? waitForSettings() : undefined);
+  await sessions.close(managed.spec, last, last ? waitForSettings() : undefined, transferredPanes(managed));
   if (!quitting && last && !settings().window.keepRunningInTray && !windows.lastFocusedNormal()) {
     app.quit();
   }
@@ -1073,7 +1077,7 @@ async function shutdownWindows(): Promise<void> {
   settingsStore.beginShutdown();
   await waitForSettings(deadline);
   settingsStore.dispose();
-  await sessions.shutdown([...open.map((managed) => managed.spec), ...finalMoves]);
+  await sessions.shutdown([...open.map((managed) => managed.spec), ...finalMoves], open.flatMap(transferredPanes));
 }
 
 app.on('before-quit', (event) => {

@@ -28,6 +28,7 @@ let state: StateStore;
 let sessions: SessionPersistence;
 let settings: ReturnType<typeof createDefaultSettings>;
 const host = {
+  list: vi.fn<() => Promise<{ ownerWindowId: string; paneId: string; exited: boolean }[]>>(),
   serialize: vi.fn<() => Promise<SerializedBuffer[] | null>>(),
   disconnectWindow: vi.fn(),
   killAll: vi.fn<() => Promise<void>>(),
@@ -42,6 +43,7 @@ beforeEach(async () => {
   settings.window.restoreBuffers = true;
   settings.terminal.scrollback = 10_000;
   host.serialize.mockReset().mockResolvedValue([first]);
+  host.list.mockReset().mockResolvedValue([]);
   host.killAll.mockReset().mockResolvedValue();
   host.disconnectWindow.mockReset();
   sessions = new SessionPersistence(state, host, () => settings);
@@ -54,6 +56,32 @@ afterEach(async () => {
 });
 
 describe('session persistence', () => {
+  it.each(['quit', 'tray'])('guards stopped transfers after the final renderer reply on %s', async (mode) => {
+    const moved = spec('a', 'p1');
+    moved.tabs[0].panes.p1.startupCommand = 'once';
+    host.list.mockResolvedValue([
+      { ownerWindowId: 'a', paneId: 'p1', exited: true },
+      { ownerWindowId: 'other', paneId: 'p1', exited: false },
+    ]);
+    if (mode === 'tray') await sessions.close(moved, true, undefined, ['p1']);
+    else await sessions.shutdown([moved], ['p1']);
+    expect(host.list).toHaveBeenCalledExactlyOnceWith(150);
+    expect(state.get().windows[0].tabs[0].panes.p1).toMatchObject({ startupCommand: 'once', requiresRestart: true });
+    expect(moved.tabs[0].panes.p1.requiresRestart).toBeUndefined();
+    expect(await state.readBuffer('p1')).toBe('first');
+  });
+
+  it('restores confirmed transfers normally and holds missing ones without requiring a buffer save', async () => {
+    settings.window.restoreBuffers = false;
+    host.list.mockResolvedValue([{ ownerWindowId: 'a', paneId: 'p1', exited: false }]);
+    await sessions.shutdown([a, b], ['p1', 'p2']);
+    expect(host.list).toHaveBeenCalledOnce();
+    const [first, second] = state.get().windows;
+    expect(first.tabs[0].panes.p1.requiresRestart).toBeUndefined();
+    expect(second.tabs[0].panes.p2.requiresRestart).toBe(true);
+    expect(host.serialize).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])('respects a pending edit on last close and immediate quit (buffers=%s)', async (buffers) => {
     settings.window.restoreSession = false;
     let ready!: () => void;
