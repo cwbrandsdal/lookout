@@ -6,34 +6,37 @@ import { joinCommandLine } from '../src/shared/commandline';
 
 const SYSTEM32 = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
 
-let cachedElevated: boolean | null = null;
-
 /**
- * True when this process runs with a high (administrator) or system integrity
- * level. Uses `whoami /groups` once; it is fast (~30 ms) and needs no native code.
+ * The main process can read its own integrity level before app readiness.
+ * Retain the token query for older Electron builds and unclassified levels
+ * (including System). Never infer elevation from command-line arguments.
  */
-export function isProcessElevated(): boolean {
-  if (cachedElevated !== null) {
-    return cachedElevated;
+export function isProcessElevated(readIntegrity: () => string | undefined, fallback = queryElevation): boolean {
+  if (process.platform !== 'win32') return false;
+  try {
+    switch (readIntegrity()) {
+      case 'high': return true;
+      case 'medium':
+      case 'low':
+      case 'untrusted': return false;
+    }
+  } catch {
+    // The browser process may not yet appear in the process metrics.
   }
+  return fallback();
+}
 
-  if (process.platform !== 'win32') {
-    cachedElevated = false;
-    return cachedElevated;
-  }
-
+function queryElevation(): boolean {
   try {
     const output = execFileSync(path.join(SYSTEM32, 'whoami.exe'), ['/groups'], {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 3000,
     });
-    cachedElevated = /S-1-16-12288|S-1-16-16384/.test(output);
+    return /S-1-16-12288|S-1-16-16384/.test(output);
   } catch {
-    cachedElevated = false;
+    return false;
   }
-
-  return cachedElevated;
 }
 
 const psQuote = (value: string) => `'${value.replace(/'/g, "''")}'`;

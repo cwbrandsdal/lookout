@@ -145,6 +145,39 @@ describe('SettingsStore.update', () => {
   });
 });
 
+describe('SettingsStore.replace', () => {
+  it('validates against preceding writes and returns warnings without reapplying a no-op', async () => {
+    const store = await open(undefined, false);
+    const changes: SettingsChange[] = [];
+    store.onChange((event) => changes.push(event));
+    const first = store.update((draft) => { draft.gitStatus = false; });
+    const second = store.replace({ font: { size: 99 } });
+    await first;
+    const result = await second;
+    expect(result.settings.gitStatus).toBe(false);
+    expect(result.settings.font.size).toBe(72);
+    expect(result.warnings.some((warning) => warning.includes('font.size'))).toBe(true);
+    expect(changes.map(({ settings }) => settings.font.size)).toEqual([13, 72]);
+    const same = await store.replace({ font: { size: 99 } });
+    expect(same.settings).toBe(result.settings);
+    expect(same.warnings).toEqual(result.warnings);
+    expect(changes).toHaveLength(2);
+    expect(JSON.parse(await readFile(store.path, 'utf8'))).toEqual(result.settings);
+    expect(JSON.parse(await readFile(store.path + '.bak', 'utf8')).font.size).toBe(13);
+  });
+
+  it('preserves the user’s comments on a semantically unchanged snapshot', async () => {
+    const file = join(dir, 'settings.json');
+    const source = '// user edit\n{"gitStatus":false,}\n';
+    await writeFile(file, source);
+    const store = await open(undefined, false);
+    const previous = store.get();
+    const { settings } = await store.replace(structuredClone(previous));
+    expect(settings).toBe(previous);
+    expect(await readFile(file, 'utf8')).toBe(source);
+  });
+});
+
 describe('SettingsStore external edits', () => {
   it('picks up an external edit (comments allowed) and refreshes the backup', async () => {
     const store = await open();

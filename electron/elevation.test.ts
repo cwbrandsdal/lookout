@@ -3,9 +3,25 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { elevatedLaunchScript, isInstanceMarkerLive, removeInstanceMarker, writeInstanceMarker } from './elevation';
+import { elevatedLaunchScript, isInstanceMarkerLive, isProcessElevated, removeInstanceMarker, writeInstanceMarker } from './elevation';
+
+describe.runIf(process.platform === 'win32')('process integrity', () => {
+  it('uses the Electron metric for known integrity levels without a subprocess', () => {
+    const fallback = vi.fn(() => false);
+    expect(isProcessElevated(() => 'high', fallback)).toBe(true);
+    for (const level of ['medium', 'low', 'untrusted']) expect(isProcessElevated(() => level, fallback)).toBe(false);
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it('falls back to a token query for unavailable, unclassified or failed metrics', () => {
+    const fallback = vi.fn(() => true);
+    for (const level of [undefined, 'unknown', 'system']) expect(isProcessElevated(() => level, fallback)).toBe(true);
+    expect(isProcessElevated(() => { throw new Error('not ready'); }, fallback)).toBe(true);
+    expect(fallback).toHaveBeenCalledTimes(4);
+  });
+});
 
 describe('elevatedLaunchScript', () => {
   it('passes one quoted command line to Start-Process', () => {

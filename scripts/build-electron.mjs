@@ -7,12 +7,15 @@ const sharedOptions = {
   // main + preload run in Electron; pty-host runs as an Electron utilityProcess.
   entryPoints: {
     main: 'electron/main.ts',
+    // Keep the updater and its dependencies out of the first window's startup.
+    'auto-updater': 'electron-updater',
     preload: 'electron/preload.ts',
     'pty-host': 'electron/pty-host/host.ts',
   },
   external: ['electron', 'node-pty'],
   format: 'cjs',
   logLevel: 'info',
+  minify: !watchMode,
   outExtension: { '.js': '.cjs' },
   outdir: 'dist-electron',
   platform: 'node',

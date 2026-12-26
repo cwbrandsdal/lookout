@@ -68,6 +68,8 @@ export class SettingsStore {
   private readonly dir: string;
   private readonly debounceMs: number;
   private settings: LookoutSettings;
+  // Canonical text may differ from the user's commented file on disk.
+  private canonical: string | undefined;
   private readonly loadWarnings: string[];
   private readonly changeListeners = new Set<(change: SettingsChange) => void>();
   private readonly errorListeners = new Set<(error: SettingsError) => void>();
@@ -132,6 +134,7 @@ export class SettingsStore {
 
     const store = new SettingsStore(dir, settings, warnings, options.debounceMs ?? 150);
     if (textToWrite !== null) {
+      store.canonical = textToWrite;
       store.diskHash = hash(textToWrite);
       try {
         await writeFileAtomic(path, textToWrite, { isGood: isGoodSettingsText });
@@ -162,13 +165,25 @@ export class SettingsStore {
    * throws or the file cannot be written.
    */
   update(mutator: (draft: LookoutSettings) => void): Promise<LookoutSettings> {
-    const run = async (): Promise<LookoutSettings> => {
-      if (this.disposed) throw new Error('SettingsStore is disposed.');
-      const draft = structuredClone(this.settings);
+    return this.write((current) => {
+      const draft = structuredClone(current);
       mutator(draft);
-      const { settings, warnings } = sanitizeSettings(draft);
+      return sanitizeSettings(draft);
+    }).then((result) => result.settings);
+  }
+
+  /** Full IPC snapshots already arrive as independent objects. Validate once inside the write queue. */
+  replace(input: unknown): Promise<ReturnType<typeof sanitizeSettings>> {
+    return this.write((current) => sanitizeSettings(input, current));
+  }
+
+  private write(build: (current: LookoutSettings) => ReturnType<typeof sanitizeSettings>): Promise<ReturnType<typeof sanitizeSettings>> {
+    const run = async () => {
+      if (this.disposed) throw new Error('SettingsStore is disposed.');
+      const { settings, warnings } = build(this.settings);
       const text = serialize(settings);
-      if (text === serialize(this.settings) && !this.diskBroken) return this.settings;
+      this.canonical ??= serialize(this.settings);
+      if (text === this.canonical && !this.diskBroken) return { settings: this.settings, warnings };
 
       if (this.diskBroken) await this.preserveBrokenFile();
       const previousHash = this.diskHash;
@@ -181,8 +196,8 @@ export class SettingsStore {
         throw error;
       }
       this.diskBroken = false;
-      this.apply(settings, 'update', warnings);
-      return settings;
+      this.apply(settings, 'update', warnings, text);
+      return { settings: this.settings, warnings };
     };
 
     const result = this.queue.then(run, run);
@@ -295,8 +310,10 @@ export class SettingsStore {
     }
   }
 
-  private apply(settings: LookoutSettings, source: SettingsChange['source'], warnings: string[]): void {
-    if (serialize(settings) === serialize(this.settings)) return;
+  private apply(settings: LookoutSettings, source: SettingsChange['source'], warnings: string[], text = serialize(settings)): void {
+    this.canonical ??= serialize(this.settings);
+    if (text === this.canonical) return;
+    this.canonical = text;
     const previous = this.settings;
     this.settings = settings;
     for (const listener of [...this.changeListeners]) {

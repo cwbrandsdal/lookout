@@ -20,7 +20,7 @@ export interface ManagedWindow {
 
 export interface WindowManagerDeps {
   getSettings: () => LookoutSettings;
-  onWindowReady: (managed: ManagedWindow) => void;
+  onRendererDetached: (managed: ManagedWindow) => void;
   onSpecChanged: (managed: ManagedWindow) => void;
   /** Called after a window is gone. `last` is true when it was the last normal window. */
   onWindowClosed: (managed: ManagedWindow, last: boolean) => void;
@@ -220,12 +220,14 @@ export class WindowManager {
       }
       return { action: 'deny' };
     });
-    webContents.on('did-start-loading', () => {
+    const detachRenderer = () => {
       managed.rendererReady = false;
+      this.deps.onRendererDetached(managed);
+    };
+    webContents.on('did-start-navigation', (event) => {
+      if (event.isMainFrame && !event.isSameDocument) detachRenderer();
     });
-    webContents.on('render-process-gone', () => {
-      managed.rendererReady = false;
-    });
+    webContents.on('render-process-gone', detachRenderer);
 
     let boundsTimer: NodeJS.Timeout | null = null;
     const trackBounds = () => {
@@ -295,7 +297,6 @@ export class WindowManager {
 
   markReady(managed: ManagedWindow): void {
     managed.rendererReady = true;
-    this.deps.onWindowReady(managed);
   }
 
   sendFlags(managed: ManagedWindow): void {

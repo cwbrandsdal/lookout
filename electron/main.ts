@@ -29,7 +29,6 @@ import { SettingsStore } from './settings-store';
 import { readWorkspaces, StateStore } from './state-store';
 import { createUpdater } from './updater';
 import { WindowManager, type ManagedWindow } from './window-manager';
-import { sanitizeSettings } from '../src/shared/settings-defaults';
 import type {
   AppUpdateState,
   BootstrapPayload,
@@ -53,7 +52,8 @@ import { newId, type LayoutNode, type PaneSpec, type TabSpec, type WindowSpec, t
 /** Automated UI tests: isolated data, no tray/hotkeys/handoff/updates. */
 const testMode = process.env.LOOKOUT_TEST === '1';
 /** Tests can stand in for the administrator instance without a UAC prompt. */
-const elevated = (testMode && process.env.LOOKOUT_TEST_ELEVATED === '1') || isProcessElevated();
+const elevated = (testMode && process.env.LOOKOUT_TEST_ELEVATED === '1')
+  || isProcessElevated(() => app.getAppMetrics().find((metric) => metric.pid === process.pid)?.integrityLevel);
 const defaultUserData = app.getPath('userData');
 const adminDataDir = path.join(app.getPath('appData'), 'Lookout-Admin');
 if (process.env.LOOKOUT_USER_DATA_DIR) {
@@ -92,7 +92,7 @@ let quitReady = false;
 let notices: string[] = [];
 let lastSettingsWarnings: string[] = [];
 const activeNotifications = new Set<Notification>();
-const gitSubscriptions = new Map<string, () => void>();
+const gitSubscriptions = new Map<string, Map<string, () => void>>();
 
 function settings(): LookoutSettings {
   return settingsStore.get();
@@ -114,17 +114,22 @@ function integrationContext() {
 
 async function bootstrap(): Promise<void> {
   const userDataDir = app.getPath('userData');
-  stateStore = await StateStore.open(userDataDir);
-  settingsStore = await SettingsStore.open({
-    userDataDir: userInstanceDir,
-    firstRun: async () => {
-      const result = await runFirstRun({ v1: stateStore.getV1Migration() });
-      notices = result.summary;
-      importWtLayouts(result.wtLayouts ?? []);
-      return result.settings;
-    },
-  });
-  lastSettingsWarnings = sanitizeSettings(settingsStore.get()).warnings;
+  // Only first-run import needs migration results. Read the two files concurrently.
+  const openingState = StateStore.open(userDataDir);
+  [stateStore, settingsStore] = await Promise.all([
+    openingState,
+    SettingsStore.open({
+      userDataDir: userInstanceDir,
+      firstRun: async () => {
+        const store = await openingState;
+        const result = await runFirstRun({ v1: store.getV1Migration() });
+        notices = result.summary;
+        importWtLayouts(store, result.wtLayouts ?? []);
+        return result.settings;
+      },
+    }),
+  ]);
+  lastSettingsWarnings = settingsStore.getLoadWarnings();
 
   host = new PtyHostClient({
     type: 'init',
@@ -154,7 +159,7 @@ async function bootstrap(): Promise<void> {
   windows = new WindowManager({
     getSettings: settings,
     isQuitting: () => quitting,
-    onWindowReady: () => {},
+    onRendererDetached: (managed) => clearGitSubscriptions(managed.id),
     onSpecChanged: (managed) => {
       if (!quitting) {
         stateStore.setWindow(managed.spec);
@@ -164,13 +169,15 @@ async function bootstrap(): Promise<void> {
   });
 
   registerIpc();
-  settingsStore.onChange((change) => applySettings(change.settings, false, change.warnings));
+  settingsStore.onChange((change) => applySettings(change.settings, change.previous, change.warnings));
   settingsStore.onError((error) => {
     const message = error.kind === 'parse' ? `settings.json has a syntax error; keeping the last good settings. ${error.message}` : error.message;
     broadcast('lookout:settings', settings(), [message, ...(error.details ?? [])]);
   });
-  nativeTheme.on('updated', () => windows.applyTheme(settings()));
-  applySettings(settings(), true);
+  nativeTheme.on('updated', () => {
+    if (settings().appTheme === 'system') windows.applyTheme(settings());
+  });
+  applySettings(settings());
 
   if (!stateStore.get().firstRunComplete) {
     stateStore.setFirstRunComplete();
@@ -181,7 +188,7 @@ async function bootstrap(): Promise<void> {
         .then(async (detected) => {
           const current = settings().profiles;
           const merged = mergeDetectedProfiles(current, detected);
-          if (JSON.stringify(merged) !== JSON.stringify(current)) {
+          if (merged !== current) {
             await settingsStore.update((draft) => {
               draft.profiles = merged;
             });
@@ -220,7 +227,7 @@ async function importUserWorkspaces(actions: WindowAction[]): Promise<void> {
 }
 
 /** Windows Terminal's saved tabs become workspaces, so the old session is one click away. */
-function importWtLayouts(layouts: NonNullable<Awaited<ReturnType<typeof runFirstRun>>['wtLayouts']>): void {
+function importWtLayouts(store: StateStore, layouts: NonNullable<Awaited<ReturnType<typeof runFirstRun>>['wtLayouts']>): void {
   const now = new Date().toISOString();
   layouts.forEach((wtTab, index) => {
     const first: PaneSpec = { id: newId(), profileId: wtTab.profileId ?? 'pwsh', cwd: wtTab.startingDirectory, commandline: wtTab.commandline };
@@ -233,7 +240,7 @@ function importWtLayouts(layouts: NonNullable<Awaited<ReturnType<typeof runFirst
       layout = splitLayoutPane(layout, anchor, pane.id, wtPane.split === 'down' ? 'down' : 'right');
       anchor = pane.id;
     }
-    stateStore.upsertWorkspace({
+    store.upsertWorkspace({
       id: newId(),
       name: `Windows Terminal · ${wtTab.title ?? `tab ${index + 1}`}`,
       rootPath: wtTab.startingDirectory,
@@ -274,14 +281,15 @@ function openQuakeWindow(): ManagedWindow {
   return openWindow(saved ?? { kind: 'quake' }, saved?.tabs.length ? [] : [{ type: 'new-tab' }]);
 }
 
-async function handleWindowClosed(managed: ManagedWindow, last: boolean): Promise<void> {
-  for (const [key, unsubscribe] of gitSubscriptions) {
-    if (key.startsWith(`${managed.id}|`)) {
-      unsubscribe();
-      gitSubscriptions.delete(key);
-    }
-  }
+function clearGitSubscriptions(windowId: string): void {
+  const watches = gitSubscriptions.get(windowId);
+  if (!watches) return;
+  for (const unsubscribe of watches.values()) unsubscribe();
+  gitSubscriptions.delete(windowId);
+}
 
+async function handleWindowClosed(managed: ManagedWindow, last: boolean): Promise<void> {
+  clearGitSubscriptions(managed.id);
   if (quitting) {
     return;
   }
@@ -331,24 +339,43 @@ async function persistBuffers(windowIds?: string[]): Promise<void> {
 // Settings side effects
 // ---------------------------------------------------------------------------
 
-function applySettings(next: LookoutSettings, initial = false, warnings: string[] = []): void {
-  if (!initial) {
+function applySettings(next: LookoutSettings, previous?: LookoutSettings, warnings: string[] = []): void {
+  if (previous) {
     lastSettingsWarnings = warnings;
     broadcast('lookout:settings', next, lastSettingsWarnings);
-    host.setScrollback(next.terminal.scrollback);
+    if (previous.terminal.scrollback !== next.terminal.scrollback) host.setScrollback(next.terminal.scrollback);
   }
 
-  windows.applyTheme(next);
-  if (testMode) {
-    return;
-  }
+  if (!previous || next.appTheme !== previous.appTheme || next.darkTheme !== previous.darkTheme) windows.applyTheme(next);
+  if (testMode) return;
 
-  if (app.isPackaged) {
+  if (app.isPackaged && previous?.window.launchOnLogin !== next.window.launchOnLogin) {
     app.setLoginItemSettings({ openAtLogin: next.window.launchOnLogin, args: ['--background'] });
   }
+  if (!previous || previous.quake.enabled !== next.quake.enabled || previous.quake.hotkey !== next.quake.hotkey
+    || previous.window.summonHotkey !== next.window.summonHotkey) {
+    registerHotkeys(next);
+  }
+  if (!previous || previous.window.keepRunningInTray !== next.window.keepRunningInTray
+    || (next.window.keepRunningInTray && trayProfilesChanged(previous, next))) {
+    updateTray(next);
+  }
+}
 
-  registerHotkeys(next);
-  updateTray(next);
+function trayProfilesChanged(previous: LookoutSettings, next: LookoutSettings): boolean {
+  if (previous.profiles === next.profiles) return false;
+  const before = trayProfiles(previous);
+  const after = trayProfiles(next);
+  return before.length !== after.length || after.some((profile, index) => profile.id !== before[index].id || profile.name !== before[index].name);
+}
+
+function trayProfiles(settings: LookoutSettings) {
+  const visible = [];
+  for (const profile of settings.profiles) {
+    if (!profile.hidden) visible.push(profile);
+    if (visible.length === 12) break;
+  }
+  return visible;
 }
 
 /**
@@ -432,17 +459,14 @@ function updateTray(next: LookoutSettings): void {
     tray.on('click', showMain);
   }
 
-  const profileItems = next.profiles
-    .filter((profile) => !profile.hidden)
-    .slice(0, 12)
-    .map((profile) => ({
-      label: profile.name,
-      click: () => {
-        const target = windows.lastFocusedNormal() ?? openWindow({});
-        windows.dispatch(target, { type: 'new-tab', profileId: profile.id });
-        windows.reveal(target);
-      },
-    }));
+  const profileItems = trayProfiles(next).map((profile) => ({
+    label: profile.name,
+    click: () => {
+      const target = windows.lastFocusedNormal() ?? openWindow({});
+      windows.dispatch(target, { type: 'new-tab', profileId: profile.id });
+      windows.reveal(target);
+    },
+  }));
 
   tray.setContextMenu(
     Menu.buildFromTemplate([
@@ -639,7 +663,7 @@ function registerIpc(): void {
       elevated,
       isPackaged: app.isPackaged,
       homeDir: os.homedir(),
-      restoredPaneIds: await listRestoredPaneIds(),
+      restoredPaneIds: settings().window.restoreBuffers && managed.spec.tabs.length ? await listRestoredPaneIds() : [],
       pendingActions: windows.takePendingActions(managed),
       notices,
     };
@@ -737,13 +761,7 @@ function registerIpc(): void {
   ipcMain.on('lookout:quit', () => app.quit());
 
   // Settings
-  ipcMain.handle('lookout:set-settings', async (_event, next: LookoutSettings) => {
-    const { settings: sanitized, warnings } = sanitizeSettings(next, settings());
-    const saved = await settingsStore.update((draft) => {
-      Object.assign(draft, sanitized);
-    });
-    return { settings: saved, warnings };
-  });
+  ipcMain.handle('lookout:set-settings', (_event, next: LookoutSettings) => settingsStore.replace(next));
   ipcMain.on('lookout:open-settings-file', () => {
     void shell.openPath(settingsStore.path);
   });
@@ -754,8 +772,7 @@ function registerIpc(): void {
     });
   });
   ipcMain.handle('lookout:import-wt', async () => {
-    const detected = await detectProfiles();
-    const result = await importWindowsTerminal({ detected });
+    const result = await importWindowsTerminal();
     if (!result) {
       return { settings: settings(), summary: ['No Windows Terminal settings were found.'] };
     }
@@ -809,8 +826,10 @@ function registerIpc(): void {
   });
   ipcMain.on('lookout:add-recent-directory', (_event, dir: string) => {
     if (typeof dir === 'string' && dir) {
+      const before = stateStore.get().recentDirectories;
       stateStore.addRecentDirectory(dir);
-      broadcast('lookout:recent-directories', stateStore.get().recentDirectories);
+      const recent = stateStore.get().recentDirectories;
+      if (before !== recent) broadcast('lookout:recent-directories', recent);
     }
   });
   ipcMain.on('lookout:push-closed-tab', (_event, tab: TabSpec) => stateStore.pushClosedTab(tab));
@@ -849,15 +868,20 @@ function registerIpc(): void {
   // Git
   ipcMain.on('lookout:git-watch', (event, cwd: string) => {
     const managed = senderWindow(event);
-    if (!managed || typeof cwd !== 'string' || !cwd) {
+    if (!managed?.rendererReady || typeof cwd !== 'string' || !cwd) {
       return;
     }
-    const key = `${managed.id}|${cwd.toLowerCase()}`;
-    if (gitSubscriptions.has(key)) {
+    const key = cwd.toLowerCase();
+    let watches = gitSubscriptions.get(managed.id);
+    if (!watches) {
+      watches = new Map();
+      gitSubscriptions.set(managed.id, watches);
+    }
+    if (watches.has(key)) {
       return;
     }
     const sender = event.sender;
-    gitSubscriptions.set(
+    watches.set(
       key,
       gitService.watch(cwd, (status) => {
         if (!sender.isDestroyed()) {
@@ -871,9 +895,10 @@ function registerIpc(): void {
     if (!managed || typeof cwd !== 'string') {
       return;
     }
-    const key = `${managed.id}|${cwd.toLowerCase()}`;
-    gitSubscriptions.get(key)?.();
-    gitSubscriptions.delete(key);
+    const key = cwd.toLowerCase();
+    const watches = gitSubscriptions.get(managed.id);
+    watches?.get(key)?.();
+    watches?.delete(key);
   });
   ipcMain.on('lookout:git-refresh', (_event, cwd: string) => {
     if (typeof cwd === 'string' && cwd) {

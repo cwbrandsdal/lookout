@@ -6,7 +6,8 @@
 // force-close the normal one.
 
 import { app } from 'electron';
-import { autoUpdater } from 'electron-updater';
+import { createRequire } from 'node:module';
+import type { AppUpdater } from 'electron-updater';
 
 export type AppUpdatePhase =
   | 'idle'
@@ -74,7 +75,15 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function createUpdater(options: UpdaterOptions): Updater {
+// A separate esbuild entry keeps this a single local read at the first check.
+// The main process and this bundle are both CommonJS, including under asar.
+function loadProvider(): AppUpdater {
+  const provider = createRequire(__filename)('./auto-updater.cjs') as typeof import('electron-updater');
+  return provider.autoUpdater;
+}
+
+export function createUpdater(options: UpdaterOptions, load = loadProvider): Updater {
+  let provider: AppUpdater | undefined;
   const currentVersion = options.currentVersion ?? app.getVersion();
   const packaged = (options.isPackaged ?? app.isPackaged) && !options.disabledReason;
   let state: AppUpdateState = packaged
@@ -95,7 +104,7 @@ export function createUpdater(options: UpdaterOptions): Updater {
     // Re-checking while downloading would restart nothing useful; a downloaded update waits for quit.
     if (state.phase === 'checking' || state.phase === 'downloading' || state.phase === 'downloaded') return state;
     try {
-      await autoUpdater.checkForUpdates();
+      await getProvider().checkForUpdates();
     } catch (error) {
       setState({ ...state, phase: 'error', currentVersion, error: errorMessage(error) });
     }
@@ -106,7 +115,7 @@ export function createUpdater(options: UpdaterOptions): Updater {
     if (!packaged || disposed) return state;
     if (state.phase !== 'available' && state.phase !== 'error') return state;
     try {
-      await autoUpdater.downloadUpdate();
+      await getProvider().downloadUpdate();
     } catch (error) {
       setState({ ...state, phase: 'error', currentVersion, error: errorMessage(error) });
     }
@@ -120,7 +129,7 @@ export function createUpdater(options: UpdaterOptions): Updater {
       setState({ ...state, error: blocked });
       return;
     }
-    setImmediate(() => autoUpdater.quitAndInstall(false, true));
+    setImmediate(() => getProvider().quitAndInstall(false, true));
   };
 
   const dispose = () => {
@@ -129,7 +138,9 @@ export function createUpdater(options: UpdaterOptions): Updater {
     timers.length = 0;
   };
 
-  if (packaged) {
+  function getProvider(): AppUpdater {
+    if (provider) return provider;
+    const autoUpdater = load();
     autoUpdater.autoDownload = true;
     autoUpdater.autoInstallOnAppQuit = true;
     // electron-updater reads the flag on 'quit', which comes after 'will-quit'.
@@ -184,6 +195,11 @@ export function createUpdater(options: UpdaterOptions): Updater {
       setState({ ...state, phase: 'error', currentVersion, error: error?.message ?? String(error) });
     });
 
+    provider = autoUpdater;
+    return provider;
+  }
+
+  if (packaged) {
     const initialDelay = options.initialCheckDelayMs ?? 10_000;
     const interval = options.checkIntervalMs ?? 6 * 60 * 60 * 1000;
     const first = setTimeout(() => {
