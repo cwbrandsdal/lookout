@@ -1,8 +1,6 @@
-import type { LookoutBridge } from '../src/shared/ipc';
+import type { WindowSavePhase } from '../src/shared/ipc';
 import type { WindowSpec } from '../src/shared/session';
 import type { ManagedWindow } from './window-manager';
-
-type SavePhase = Parameters<LookoutBridge['saveWindow']>[1];
 
 /** A quit takes one final layout per renderer. Late saves and moves from a
  * finished window cannot change it while other windows are still draining. */
@@ -26,7 +24,7 @@ export class WindowSnapshots {
   }
 
   /** A move is accepted only when its source snapshot is accepted. */
-  save(managed: ManagedWindow, spec: WindowSpec, phase?: SavePhase): boolean {
+  save(managed: ManagedWindow, spec: WindowSpec, phase?: WindowSavePhase): boolean {
     const reply = this.pending.get(managed);
     if ((this.closing && !reply) || !spec || typeof spec !== 'object') return false;
     managed.spec = {

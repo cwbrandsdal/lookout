@@ -1,7 +1,7 @@
 import { COMMANDS, isCommandId, type CommandId } from '../shared/commands';
 import { expandEnvVars } from '../shared/commandline';
 import type { LaunchSpec, SessionInfo } from '../shared/host-protocol';
-import type { TransferredSessions, WindowAction } from '../shared/ipc';
+import { SETTINGS_DRAIN_MS, type TransferredSessions, type WindowAction } from '../shared/ipc';
 import {
   autoSplitEdge,
   buildGrid,
@@ -22,6 +22,7 @@ import type { ProfileDefinition } from '../shared/settings';
 import { HANDOFF_PROFILE_ID, isRestorableTab, newId, type LayoutNode, type PaneSpec, type TabSpec, type WindowSpec, type WorkspaceTemplate } from '../shared/session';
 import { resolveKeymap, type ResolvedBinding } from '../terminal/keymap';
 import { formatDuration, initRuntime, terminals, type CommandRecord } from '../terminal/terminal-manager';
+import { flushSettingsEdits } from './settings-sync';
 import { createRuntime, findTabOfPane, getState, patchRuntime, patchUi, pushToast, selectActiveTab, setState, updateTab, useApp, type PaneDropTarget, type PaneRuntime, type TabRuntime } from './store';
 
 // ---------------------------------------------------------------------------
@@ -583,7 +584,7 @@ function removeTab(tabId: string, transfer?: { tab: TabSpec; sessions: Transferr
     if (state.windowKind === 'quake') {
       newTab();
     } else {
-      window.lookout.closeConfirmed();
+      confirmWindowClose();
     }
     return;
   }
@@ -645,12 +646,28 @@ export function closeOtherTabs(tabId?: string): void {
   );
 }
 
+/** Keep the renderer alive for edits still held here, including the last
+ * keystrokes in a debounced field. A stalled IPC must not trap the window. */
+export function confirmWindowClose(): void {
+  const pending = flushSettingsEdits();
+  if (!pending) return window.lookout.closeConfirmed();
+  const timeout = window.setTimeout(finish, SETTINGS_DRAIN_MS);
+  let closed = false;
+  function finish() {
+    if (closed) return;
+    closed = true;
+    window.clearTimeout(timeout);
+    window.lookout.closeConfirmed();
+  }
+  void pending.then(finish, finish);
+}
+
 export function requestWindowClose(): void {
   const { ready, tabs, settings } = getState();
   const close = () => {
     // Until hydration completes main has the only reliable snapshot.
     if (getState().ready) window.lookout.saveWindow(snapshotWindow());
-    window.lookout.closeConfirmed();
+    confirmWindowClose();
   };
   if (!ready && tabs.length && settings.window.confirmCloseRunning) {
     patchUi({
@@ -1159,9 +1176,15 @@ export function snapshotWindow(): WindowSpec {
 
 export function handleWindowAction(action: WindowAction): void {
   switch (action.type) {
-    case 'save-window':
-      window.lookout.saveWindow(snapshotWindow(), true);
+    case 'save-window': {
+      const pending = flushSettingsEdits();
+      const finish = () => window.lookout.saveWindow(snapshotWindow(), true);
+      if (pending) {
+        window.lookout.saveWindow(snapshotWindow(), 'draining-settings');
+        void pending.then(finish, finish);
+      } else finish();
       return;
+    }
     case 'new-tab':
       newTab({ profileId: action.profileId, cwd: action.cwd, title: action.title, tabColor: action.tabColor, commandline: action.commandline });
       return;

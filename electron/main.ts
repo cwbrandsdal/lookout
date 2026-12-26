@@ -31,6 +31,7 @@ import { readWorkspaces, StateStore } from './state-store';
 import { createUpdater } from './updater';
 import { WindowManager, type ManagedWindow } from './window-manager';
 import { WindowSnapshots } from './window-snapshots';
+import { SETTINGS_DRAIN_MS, type WindowSavePhase } from '../src/shared/ipc';
 import type {
   AppUpdateState,
   BootstrapPayload,
@@ -307,7 +308,8 @@ async function handleWindowClosed(managed: ManagedWindow, last: boolean): Promis
     return;
   }
 
-  await sessions.close(managed.spec, last, last && settingsStore.pending ? waitForSettings() : undefined);
+  if (last) settingsStore.reconcile();
+  await sessions.close(managed.spec, last, last ? waitForSettings() : undefined);
   if (!quitting && last && !settings().window.keepRunningInTray && !windows.lastFocusedNormal()) {
     app.quit();
   }
@@ -742,7 +744,7 @@ function registerIpc(): void {
       managed.win.close();
     }
   });
-  ipcMain.on('lookout:save-window', (event, spec: WindowSpec, final?: boolean | 'draining-settings') => {
+  ipcMain.on('lookout:save-window', (event, spec: WindowSpec, final?: WindowSavePhase) => {
     const managed = senderWindow(event);
     if (managed) snapshots.save(managed, spec, final);
   });
@@ -1050,13 +1052,13 @@ const snapshots = new WindowSnapshots((spec) => stateStore.setWindow(spec));
 const finalMoves: WindowSpec[] = [];
 
 /** Leave room inside the five-second exit budget for capture, cleanup and disk I/O. */
-async function waitForSettings(): Promise<void> {
+async function waitForSettings(deadline = performance.now() + SETTINGS_DRAIN_MS): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<void>((resolve) => {
     timer = setTimeout(() => {
       console.warn('[lookout] settings still pending, using the last committed session policy');
       resolve();
-    }, 750);
+    }, Math.max(0, deadline - performance.now()));
   });
   await Promise.race([settingsStore.idle(), timeout]);
   clearTimeout(timer);
@@ -1064,9 +1066,12 @@ async function waitForSettings(): Promise<void> {
 
 async function shutdownWindows(): Promise<void> {
   const open = windows.all();
-  const policyReady = settingsStore.pending ? waitForSettings() : undefined;
-  await snapshots.collect(open, (managed) => windows.dispatch(managed, { type: 'save-window' }), performance.now() + 750);
-  if (policyReady) await policyReady;
+  const deadline = performance.now() + SETTINGS_DRAIN_MS;
+  // Renderers may still have queued edits or need to retry a rejected revision.
+  await snapshots.collect(open, (managed) => windows.dispatch(managed, { type: 'save-window' }), deadline);
+  settingsStore.reconcile();
+  settingsStore.beginShutdown();
+  await waitForSettings(deadline);
   settingsStore.dispose();
   await sessions.shutdown([...open.map((managed) => managed.spec), ...finalMoves]);
 }
@@ -1084,7 +1089,6 @@ app.on('before-quit', (event) => {
 
   quitting = true;
   profileRescanner?.dispose();
-  settingsStore.beginShutdown();
   host.beginShutdown();
   const shutdown = shutdownWindows();
   let deadline: NodeJS.Timeout | undefined;

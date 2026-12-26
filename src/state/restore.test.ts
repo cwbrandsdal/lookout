@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionInfo } from '../shared/host-protocol';
 import { terminals } from '../terminal/terminal-manager';
-import { activateTab, closePane, hydrateWindow, isPaneBusy, moveTabToNewWindow, newTab, requestWindowClose, restartPane, snapshotWindow } from './actions';
+import { activateTab, closePane, handleWindowAction, hydrateWindow, isPaneBusy, moveTabToNewWindow, newTab, requestWindowClose, restartPane, snapshotWindow } from './actions';
+import { queueSettingsEdit } from './settings-sync';
 import { createRuntime, getState, setState, useApp, type TabRuntime } from './store';
 
 vi.mock('../terminal/terminal-manager', () => ({
@@ -192,6 +193,29 @@ describe('tab transfer', () => {
 });
 
 describe('window restore', () => {
+  it('acknowledges quit only after pending Settings edits have settled', async () => {
+    let finish!: () => void;
+    const edit = queueSettingsEdit(() => new Promise<void>((resolve) => { finish = resolve; }));
+    handleWindowAction({ type: 'save-window' });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(window.lookout.saveWindow).toHaveBeenCalledExactlyOnceWith(snapshotWindow(), 'draining-settings');
+    finish();
+    await edit;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(window.lookout.saveWindow).toHaveBeenLastCalledWith(snapshotWindow(), true);
+  });
+
+  it.each([10, 1000])('defers window close for queued edits with a bounded timeout (%i ms)', async (delay) => {
+    const edit = queueSettingsEdit(() => new Promise<void>((resolve) => setTimeout(resolve, delay)));
+    requestWindowClose();
+    expect(window.lookout.closeConfirmed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(Math.min(delay, 750));
+    expect(window.lookout.closeConfirmed).toHaveBeenCalledOnce();
+    await vi.runAllTimersAsync();
+    await edit;
+    expect(window.lookout.closeConfirmed).toHaveBeenCalledOnce();
+  });
+
   it('protects a retained SSH session after an attach error but skips a failed launch', () => {
     const failed = { ...createRuntime(), status: 'error' as const, shellKind: 'ssh' as const };
     setState({ ready: true, tabs: [tab('remote')], runtime: { remote: { ...failed, sessionId: 'live' }, failed } });

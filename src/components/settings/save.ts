@@ -1,14 +1,12 @@
 import type { LookoutSettings } from '../../shared/settings';
 import type { SettingsPatch, SettingsReply } from '../../shared/settings-update';
-import { catchUpSettings } from '../../state/settings-sync';
+import { catchUpSettings, queueSettingsEdit } from '../../state/settings-sync';
 import { getState, pushToast } from '../../state/store';
 import { bridge } from './bridge';
 
 type DirectEdit = Omit<SettingsPatch, 'profileEdit' | 'snippets' | 'keybindings' | 'schemes'>;
 type Edit = DirectEdit | ((current: Readonly<LookoutSettings>) => SettingsPatch | false);
 type Saved = Extract<SettingsReply, { stale: false }>;
-
-let queue: Promise<unknown> = Promise.resolve();
 
 /**
  * Serialize local edits. Rebuild collection changes from the latest revision when
@@ -37,7 +35,5 @@ export function updateSettings(edit: Edit): Promise<Saved | false> {
     }
   };
 
-  const result = queue.then(run, run);
-  queue = result.catch(() => undefined);
-  return result;
+  return queueSettingsEdit(run);
 }

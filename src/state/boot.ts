@@ -8,6 +8,7 @@ import {
   closePane,
   commandFinished,
   confirmPaste,
+  confirmWindowClose,
   findProfile,
   getActiveTab,
   getKeymap,
@@ -196,7 +197,7 @@ export async function boot(): Promise<void> {
     // finishResume reply was in flight. Don't open a replacement shell.
     if (tabs.length && payload.windowKind !== 'quake') {
       bridge.saveWindow(snapshotWindow());
-      bridge.closeConfirmed();
+      confirmWindowClose();
       return;
     }
     newTab();

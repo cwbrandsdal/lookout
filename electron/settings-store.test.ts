@@ -31,6 +31,29 @@ afterEach(async () => {
 });
 
 describe('revisioned Settings edits', () => {
+  it.each([true, false])('reconciles committed peer policy before shutdown (watch=%s)', async (watch) => {
+    const store = await open(undefined, watch);
+    const peer = await open(undefined, false);
+    const next = !store.get().window.restoreSession;
+    await peer.patch({ window: { restoreSession: next, restoreBuffers: next } }, peer.revision);
+    const backup = await readFile(store.path + '.bak');
+    store.reconcile();
+    store.beginShutdown();
+    await store.idle();
+    expect(store.get().window).toMatchObject({ restoreSession: next, restoreBuffers: next });
+    expect(await readFile(store.path + '.bak')).toEqual(backup);
+  });
+
+  it('orders a close-time policy read after local edits and keeps a tray store writable', async () => {
+    const store = await open(undefined, false);
+    const edit = store.patch({ window: { restoreBuffers: false } }, store.revision);
+    store.reconcile();
+    await store.idle();
+    expect(await edit).toMatchObject({ stale: false });
+    expect(store.get().window.restoreBuffers).toBe(false);
+    await expect(store.patch({ window: { restoreBuffers: true } }, store.revision)).resolves.toMatchObject({ stale: false });
+  });
+
   it('does not commit a staged edit after the shutdown wait expires', async () => {
     const store = await open(undefined, false);
     const before = await readFile(store.path);

@@ -2,6 +2,25 @@ import { applySettingsDelta, type SettingsUpdate } from '../shared/settings-upda
 import { getState, pushToast, setState } from './store';
 
 let refresh: Promise<void> | undefined;
+let edits: Promise<void> | undefined;
+
+/** Fields with an outstanding typing delay. They unregister on flush or cancellation. */
+export const pendingSettingsFields = new Set<() => Promise<unknown>>();
+
+export function queueSettingsEdit<T>(run: () => Promise<T>): Promise<T> {
+  const result = (edits ?? Promise.resolve()).then(run);
+  const clear = () => { if (edits === settled) edits = undefined; };
+  const settled = result.then(clear, clear);
+  edits = settled;
+  return result;
+}
+
+/** Include edits enqueued by a field's commit, including revision retries. */
+export function flushSettingsEdits(): Promise<void> | undefined {
+  if (!pendingSettingsFields.size) return edits;
+  const saves = [...pendingSettingsFields].map((flush) => flush());
+  return Promise.allSettled(saves).then(() => edits);
+}
 
 /** A missed event or an acknowledgement arriving first needs an authoritative copy. */
 export async function catchUpSettings(revision: number): Promise<void> {

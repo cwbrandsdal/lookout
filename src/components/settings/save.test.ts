@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultSettings, sanitizeSettingsPatch } from '../../shared/settings-defaults';
 import type { SettingsPatch, SettingsReply, SettingsSnapshot } from '../../shared/settings-update';
-import { catchUpSettings, receiveSettings } from '../../state/settings-sync';
+import { catchUpSettings, flushSettingsEdits, pendingSettingsFields, receiveSettings } from '../../state/settings-sync';
 import { getState, setState } from '../../state/store';
 import { updateSettings } from './save';
 
@@ -21,12 +21,44 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  pendingSettingsFields.clear();
   vi.unstubAllGlobals();
   vi.resetAllMocks();
   vi.useRealTimers();
 });
 
 describe('Settings save queue and revision recovery', () => {
+  it('drains a stale retry, a queued change and a last debounced input before quit', async () => {
+    let rejectRevision!: () => void;
+    patchSettings.mockImplementationOnce(() => new Promise((resolve) => {
+      rejectRevision = () => {
+        receiveSettings({ revision: 1, warnings: [], delta: { gitStatus: false } });
+        resolve({ stale: true, revision: 1 });
+      };
+    }));
+    const first = updateSettings({ window: { restoreSession: false } });
+    const second = updateSettings({ window: { restoreBuffers: false } });
+    const field = async () => {
+      pendingSettingsFields.delete(field);
+      await Promise.resolve();
+      void updateSettings({ font: { size: 17 } });
+    };
+    pendingSettingsFields.add(field);
+    const drained = flushSettingsEdits();
+    expect(drained).toBeDefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(patchSettings).toHaveBeenCalledOnce();
+    rejectRevision();
+    await drained;
+    expect(patchSettings).toHaveBeenCalledTimes(4);
+    expect(getState().settings).toMatchObject({
+      gitStatus: false, window: { restoreSession: false, restoreBuffers: false }, font: { size: 17 },
+    });
+    expect(flushSettingsEdits()).toBeUndefined();
+    expect(await first).toMatchObject({ stale: false });
+    expect(await second).toMatchObject({ stale: false });
+  });
+
   it('sends only the edited fields and builds each queued edit on the preceding one', async () => {
     const profiles = getState().settings.profiles;
     await Promise.all([

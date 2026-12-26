@@ -10,6 +10,8 @@ import type { SettingsPatch, SettingsReply, SettingsSnapshot, SettingsUpdate } f
 import type { TabSpec, WindowSpec, WorkspaceTemplate } from './session';
 
 export const HOST_PORT_MESSAGE = 'lookout:host-port';
+export const SETTINGS_DRAIN_MS = 750;
+export type WindowSavePhase = boolean | 'draining-settings';
 
 export interface ProfileScanSummary {
   added: number;
@@ -149,7 +151,7 @@ export interface LookoutBridge {
   /** Main asks before closing; reply with `closeConfirmed()` or ignore to cancel. */
   onCloseRequested(listener: () => void): Unsubscribe;
   closeConfirmed(): void;
-  saveWindow(spec: WindowSpec, final?: boolean | 'draining-settings'): void;
+  saveWindow(spec: WindowSpec, final?: WindowSavePhase): void;
   newWindow(actions?: WindowAction[]): void;
   moveTabToNewWindow(source: WindowSpec, tab: TabSpec, sessions: TransferredSessions, screenPoint?: { x: number; y: number }): void;
   openAdminWindow(actions?: WindowAction[]): void;

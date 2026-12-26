@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react';
+import { pendingSettingsFields } from '../../state/settings-sync';
 
 interface Pending<T> {
   value: T;
@@ -15,7 +16,8 @@ export function useDebouncedCommit<T>(delay = 300) {
   const timer = useRef<number | undefined>(undefined);
   const last = useRef<Promise<unknown>>(Promise.resolve());
 
-  const flush = useCallback((): Promise<unknown> => {
+  const flush = useCallback(function commitPending(): Promise<unknown> {
+    pendingSettingsFields.delete(commitPending);
     window.clearTimeout(timer.current);
     timer.current = undefined;
     const entry = pending.current;
@@ -31,6 +33,7 @@ export function useDebouncedCommit<T>(delay = 300) {
   const schedule = useCallback(
     (value: T, commit: (value: T) => unknown) => {
       pending.current = { value, commit };
+      pendingSettingsFields.add(flush);
       window.clearTimeout(timer.current);
       timer.current = window.setTimeout(() => void flush(), delay);
     },
@@ -38,10 +41,11 @@ export function useDebouncedCommit<T>(delay = 300) {
   );
 
   const cancel = useCallback(() => {
+    pendingSettingsFields.delete(flush);
     window.clearTimeout(timer.current);
     timer.current = undefined;
     pending.current = null;
-  }, []);
+  }, [flush]);
 
   useEffect(() => () => void flush(), [flush]);
 

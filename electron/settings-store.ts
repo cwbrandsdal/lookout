@@ -283,6 +283,17 @@ export class SettingsStore {
     return () => this.errorListeners.delete(listener);
   }
 
+  /** A peer can commit just before the last window closes, even before the
+   * watcher reports a change. Order this read after any accepted local edits. */
+  reconcile(): void {
+    if (this.stopping) return;
+    if (this.reloadTimer) clearTimeout(this.reloadTimer);
+    this.reloadTimer = null;
+    void this.enqueue(() => this.reloadFromDisk(false)).catch((error: unknown) => {
+      if (!this.disposed) this.emitError({ kind: 'io', message: `Could not refresh ${this.path}: ${errorMessage(error)}` });
+    });
+  }
+
   /** Freeze admission while allowing already queued edits to reach disk. */
   beginShutdown(): void {
     this.stopping = true;
@@ -299,7 +310,7 @@ export class SettingsStore {
     this.errorListeners.clear();
   }
 
-  /** Allows window close to capture output synchronously when nothing is queued. */
+  /** Whether a write or reload is in progress. */
   get pending(): boolean {
     return this.queue !== undefined;
   }
@@ -338,7 +349,7 @@ export class SettingsStore {
     }, this.debounceMs);
   }
 
-  private async reloadFromDisk(): Promise<void> {
+  private async reloadFromDisk(backup = true): Promise<void> {
     if (this.disposed) return;
     let bytes: Buffer;
     try {
@@ -371,8 +382,8 @@ export class SettingsStore {
     if (warnings.length) {
       this.emitError({ kind: 'validation', message: 'Some values in settings.json are invalid; defaults are used for them.', details: warnings });
     }
-    // The user's file is now the last good version: keep it as the backup.
-    await writeFileAtomic(`${this.path}.bak`, bytes, { backup: false }).catch(() => undefined);
+    // A close-time policy check must not block on rotating a peer's backup.
+    if (backup) await writeFileAtomic(`${this.path}.bak`, bytes, { backup: false }).catch(() => undefined);
     if (!this.disposed) this.apply(settings, 'external', warnings);
   }
 
