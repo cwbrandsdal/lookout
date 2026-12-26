@@ -17,7 +17,7 @@ import type { LookoutSettings, ProfileDefinition } from '../shared/settings';
 import { selectUnicode } from '../shared/xterm-unicode';
 import { CommandTracker, type CommandRecord, type StickyCommand } from './command-tracker';
 import { HostClient } from './host-client';
-import { createFileLinkProvider, type FileLinkTarget } from './links';
+import { createFileLinkProvider, type FileLinkCache, type FileLinkTarget } from './links';
 import { preparePaste } from './paste';
 import { fontFamily, resolveAppTheme, resolveScheme, schemeToXtermTheme } from './theme';
 import { isLightScheme } from '../shared/color-schemes';
@@ -135,6 +135,7 @@ function fileUrlToPath(url: string): string | null {
 export class TerminalManager {
   readonly host = new HostClient();
   private readonly panes = new Map<string, PaneTerminal>();
+  private readonly fileLinks: FileLinkCache = new Map();
   private readonly reserved = new Map<string, string>();
   private webglCount = 0;
   private readonly idleWebgl = new Map<PaneTerminal, number>();
@@ -395,6 +396,7 @@ export class TerminalManager {
     pane.disposables.push(
       pane.term.registerLinkProvider(
         createFileLinkProvider(pane.term, {
+          cache: this.fileLinks,
           getCwd: () => getState().runtime[pane.paneId]?.cwd,
           probe: (inputs, cwd) => window.lookout.probePaths(inputs, cwd),
           activate: (event, target) => this.openFileLink(event, target),
