@@ -154,6 +154,33 @@ describe('shell launch ownership', () => {
     expect(getState().runtime.p).toMatchObject({ sessionId: 'new', status: 'running', restored: false });
   });
 
+  it('starts ConPTY on the fitted grid if the pane mounts during a scrollback write', async () => {
+    const pane = manager.ensure('p');
+    const write = pane.term.write.bind(pane.term);
+    vi.spyOn(pane.term, 'write').mockImplementationOnce((data, done) => {
+      // The initial read completed before React mounted the split. The
+      // first fit runs before xterm parses the queued history.
+      openPane('p');
+      Object.assign(pane.host, { clientWidth: 600, clientHeight: 400 });
+      vi.spyOn(pane.fit, 'proposeDimensions').mockReturnValue({ cols: 70, rows: 21 });
+      manager.layout('p');
+      write(data, done);
+    });
+    vi.mocked(manager.host.create).mockImplementationOnce(async (_id, _spec, cols, rows) => ({
+      ok: true, session: { ...session('new'), cols, rows },
+    }));
+    const history = Array.from({ length: 7 }, (_, i) => 'line' + i + '-'.repeat(85)).join('\r\n');
+    await manager.start('p', launch, undefined, Promise.resolve(history));
+
+    const [, spec, cols, rows] = vi.mocked(manager.host.create).mock.calls[0];
+    const mirror = manager.ensure('q').term;
+    mirror.resize(cols, rows);
+    await new Promise<void>((done) => mirror.write(spec.restoredBuffer!, done));
+    expect(mirror.buffer.active.cursorY).toBe(pane.term.buffer.active.cursorY);
+    expect([cols, rows]).toEqual([70, 21]);
+    expect(spec.inheritCursor).toBe(true);
+  });
+
   it('disposes a fresh shell that completes after a newer restart', async () => {
     const stale = delayed<{ ok: true; session: SessionInfo }>();
     vi.mocked(manager.host.create).mockReturnValueOnce(stale.promise);

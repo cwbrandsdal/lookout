@@ -297,7 +297,13 @@ try {
   app = await launchApp();
   const restoredPage = await app.firstWindow();
   await restoredPage.waitForSelector('.xterm', { timeout: 60_000 });
-  await restoredPage.waitForTimeout(3000);
+  // The saved history is visible before the new shells start. Wait until
+  // the first prompts have been parsed, so cursor overwrites are observable.
+  await restoredPage.waitForFunction(() => {
+    const debug = window.__lookoutDebug;
+    const tab = debug?.state().tabs[0];
+    return tab && Object.keys(tab.panes).every((id) => debug.info(id)?.sessionId && debug.info(id).commands > 0);
+  }, null, { timeout: 30_000 });
   const restored = await restoredPage.evaluate(() => {
     const state = window.__lookoutDebug.state();
     const firstTab = state.tabs[0];
@@ -305,6 +311,9 @@ try {
     return {
       tabs: state.tabs.length,
       panes: paneIds.length,
+      sessions: paneIds.map((id) => [id, state.runtime[id].sessionId]),
+      focused: firstTab.focusedPaneId,
+      focusedText: window.__lookoutDebug.bufferText(firstTab.focusedPaneId),
       text: paneIds.map((id) => window.__lookoutDebug.bufferText(id)).join('\n'),
       cwds: paneIds.map((id) => state.runtime[id]?.cwd ?? ''),
     };
@@ -312,29 +321,29 @@ try {
   check(restored.tabs === 2, `tabs are restored after quitting (${restored.tabs})`);
   check(restored.panes === 3, `the split layout is restored (${restored.panes} panes)`);
   check(restored.text.includes('after-restart') && restored.text.includes('restored'), 'scrollback is restored after quitting');
+  check(restored.focusedText.includes('restored'), 'the new shell starts below the focused pane’s restored history');
   check(restored.cwds.some((cwd) => /temp/i.test(cwd)), 'panes reopen in their last folder');
   await restoredPage.screenshot({ path: path.join(shots, '08-restored-after-quit.png') });
 
   // Tear the active tab off into its own window: the live session moves with it.
-  const movedPaneText = await restoredPage.evaluate(() => {
-    const state = window.__lookoutDebug.state();
-    const tab = state.tabs.find((entry) => entry.id === state.activeTabId);
-    return window.__lookoutDebug.bufferText(tab.focusedPaneId);
-  });
   const secondWindow = app.waitForEvent('window', { timeout: 20_000 });
   await restoredPage.evaluate(() => window.__lookoutDebug.run('moveTabToNewWindow'));
   const torn = await secondWindow.catch(() => null);
   check(Boolean(torn), 'moving a tab opens a new window');
   if (torn) {
     await torn.waitForSelector('.xterm', { timeout: 30_000 });
-    await torn.waitForTimeout(1500);
+    await torn.waitForFunction(({ sessions, focused }) => {
+      const debug = window.__lookoutDebug;
+      return debug?.state().ready && sessions.every(([id, session]) => debug.info(id)?.sessionId === session)
+        && debug.bufferText(focused).includes('restored');
+    }, { sessions: restored.sessions, focused: restored.focused }, { timeout: 20_000 });
     const moved = await torn.evaluate(() => {
       const state = window.__lookoutDebug.state();
       const tab = state.tabs[0];
       return { tabs: state.tabs.length, panes: Object.keys(tab?.panes ?? {}).length, text: window.__lookoutDebug.bufferText(tab?.focusedPaneId), running: state.runtime[tab?.focusedPaneId]?.status };
     });
     check(moved.tabs === 1 && moved.panes === 3, `the moved tab keeps its panes (${moved.tabs} tab, ${moved.panes} panes)`);
-    check(moved.running === 'running' && moved.text.trim().length > 0 && movedPaneText.includes(moved.text.trim().split('\n')[0]), 'the moved tab keeps its live shells and scrollback');
+    check(moved.running === 'running' && moved.text.trim().length > 0 && restored.focusedText.includes(moved.text.trim().split('\n')[0]), 'the moved tab keeps its live shells and scrollback');
     check(moved.text.includes('restored'), 'restored scrollback survives moving the tab to another window');
     const originalTabs = await restoredPage.evaluate(() => window.__lookoutDebug.state().tabs.length);
     check(originalTabs === 1, 'the original window no longer has the tab');

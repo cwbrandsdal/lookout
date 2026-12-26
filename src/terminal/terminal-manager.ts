@@ -902,7 +902,9 @@ export class TerminalManager {
     }
 
     pane.startedAt = Date.now();
-    const creating = this.host.create(paneId, spawnLaunch, size.cols, size.rows, pane.sixel);
+    // The first fit can run while xterm is parsing the restored buffer.
+    // Use its actual grid so the mirror reports the same cursor to ConPTY.
+    const creating = this.host.create(paneId, spawnLaunch, pane.term.cols, pane.term.rows, pane.sixel);
     pane.creating = creating;
     const result = await creating;
     if (pane.creating === creating) pane.creating = undefined;
