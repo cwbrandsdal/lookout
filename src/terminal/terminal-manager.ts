@@ -62,6 +62,7 @@ interface PaneTerminal {
   win32: boolean;
   encoder: Win32InputEncoder;
   suppressKeypress: boolean;
+  localWin32Key?: boolean;
   tracker: CommandTracker;
   fontDelta: number;
   profile?: ProfileDefinition;
@@ -299,7 +300,7 @@ export class TerminalManager {
     const parser = term.parser;
 
     pane.disposables.push(
-      term.onData((data) => this.sendInput(pane.paneId, data, true)),
+      term.onData((data) => this.sendInput(pane.paneId, data, !pane.localWin32Key)),
       term.onBinary((data) => this.sendInput(pane.paneId, data, true)),
       term.onTitleChange((title) => patchRuntime(pane.paneId, { title })),
       term.onBell(() => this.handleBell(pane)),
@@ -425,7 +426,19 @@ export class TerminalManager {
       pane.suppressKeypress = true;
     }
     if (sequence) {
-      this.sendInput(pane.paneId, sequence, event.type === 'keydown' && event.key === 'Enter');
+      if (event.type === 'keydown' && !event.ctrlKey && !event.altKey && !event.metaKey
+        && (event.key.length === 1 || event.key === 'Backspace')) {
+        // Let xterm process the next echo synchronously, just as for a
+        // regular keypress. Keep encoded console keys local to this pane.
+        pane.localWin32Key = true;
+        try {
+          pane.term.input(sequence);
+        } finally {
+          pane.localWin32Key = false;
+        }
+      } else {
+        this.sendInput(pane.paneId, sequence, event.type === 'keydown' && event.key === 'Enter');
+      }
     }
     event.preventDefault();
     return false;
@@ -443,21 +456,30 @@ export class TerminalManager {
     return flat.length === 1;
   }
 
+  private sendInputToPane(paneId: string, data: string, markEnter: boolean): void {
+    const pane = this.panes.get(paneId);
+    if (!pane?.sessionId) {
+      return;
+    }
+    this.host.input(pane.sessionId, data);
+    if (markEnter) {
+      const runtime = getState().runtime[paneId];
+      if (runtime && !runtime.inputSincePrompt) {
+        patchRuntime(paneId, { inputSincePrompt: true });
+      }
+    }
+  }
+
   /** Sends user input to the pane's session (and its broadcast peers). */
   sendInput(paneId: string, data: string, fromUser: boolean): void {
-    const targets = fromUser ? [paneId, ...this.hooks.broadcastTargets(paneId)] : [paneId];
-    for (const target of targets) {
-      const pane = this.panes.get(target);
-      if (!pane?.sessionId) {
-        continue;
-      }
-      this.host.input(pane.sessionId, data);
-      if (fromUser && /\r/.test(data)) {
-        const runtime = getState().runtime[target];
-        if (runtime && !runtime.inputSincePrompt) {
-          patchRuntime(target, { inputSincePrompt: true });
-        }
-      }
+    const markEnter = fromUser && data.includes('\r');
+    this.sendInputToPane(paneId, data, markEnter);
+    if (!fromUser) {
+      return;
+    }
+    const peers = this.hooks.broadcastTargets(paneId);
+    for (const peer of peers) {
+      this.sendInputToPane(peer, data, markEnter);
     }
   }
 

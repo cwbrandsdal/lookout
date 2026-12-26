@@ -32,7 +32,7 @@ beforeEach(async () => {
   onCommandFinished = vi.fn();
   manager.init({
     settings: createDefaultSettings(), windowsBuild: 26100,
-    hooks: { isPaneVisible: () => true, closePane: vi.fn(), onCommandFinished } as unknown as ManagerHooks,
+    hooks: { isPaneVisible: () => true, closePane: vi.fn(), onCommandFinished, broadcastTargets: () => ['q'] } as unknown as ManagerHooks,
   });
   vi.spyOn(manager.host, 'kill').mockImplementation(() => {});
   vi.spyOn(manager.host, 'create').mockResolvedValue({ ok: true, session: session('new') });
@@ -183,6 +183,41 @@ describe('shell launch ownership', () => {
     expect(manager.bufferText('p').trim()).toBe('ABCDE');
     await new Promise<void>((done) => listener.onData('\x1b[?9001l', done));
     expect(manager.debugInfo('p')?.win32).toBe(false);
+  });
+
+  it('marks ordinary console keys as user input for fast echoes without duplicating or broadcasting them', async () => {
+    const sibling = manager.ensure('q');
+    const prototype: typeof sibling.term = Object.getPrototypeOf(sibling.term);
+    const keyboard = vi.spyOn(prototype, 'attachCustomKeyEventHandler');
+    const hostInput = vi.spyOn(manager.host, 'input').mockImplementation(() => {});
+    const listen = vi.spyOn(manager.host, 'listen');
+    vi.mocked(manager.host.create).mockResolvedValueOnce({ ok: true, session: session('other') });
+    await manager.start('q', launch);
+    await manager.start('p', launch);
+    const pane = manager.ensure('p');
+    const input = vi.spyOn(pane.term, 'input');
+    const listener = listen.mock.calls[1][1];
+    await new Promise<void>((done) => listener.onData('\x1b[?9001h', done));
+    const onKey = keyboard.mock.calls[0][0];
+    const fire = (type: string) => onKey({
+      type, key: 'a', keyCode: 65, code: 'KeyA', preventDefault: vi.fn(), getModifierState: () => false,
+    } as unknown as KeyboardEvent);
+    expect(fire('keydown')).toBe(false);
+    expect(fire('keypress')).toBe(false);
+    expect(fire('keyup')).toBe(false);
+    expect(input).toHaveBeenCalledExactlyOnceWith('\x1b[65;30;97;1;0;1_');
+    expect(hostInput.mock.calls).toEqual([
+      ['new', '\x1b[65;30;97;1;0;1_'],
+      ['new', '\x1b[65;30;97;0;0;1_'],
+    ]);
+    // xterm now parses the next echo without waiting for a timer.
+    const done = vi.fn();
+    listener.onData('a', done);
+    expect(done).toHaveBeenCalledOnce();
+    expect(manager.bufferText('p').trim()).toBe('a');
+    pane.term.input('command\r');
+    expect(hostInput.mock.calls.slice(2)).toEqual([['new', 'command\r'], ['other', 'command\r']]);
+    expect(getState().runtime.q.inputSincePrompt).toBe(true);
   });
 
   it('only requests a replacement on confirmed attach failure', async () => {

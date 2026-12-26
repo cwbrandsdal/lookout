@@ -14,6 +14,7 @@ const { values } = parseArgs({
     exe: { type: 'string' },
     'verify-package': { type: 'boolean', default: false },
     switches: { type: 'string', default: '0' },
+    keys: { type: 'string', default: '0' },
     tabs: { type: 'string', default: '8' },
     panes: { type: 'string', default: '1' },
     lines: { type: 'string', default: '4000' },
@@ -25,15 +26,17 @@ const { values } = parseArgs({
 });
 const root = path.resolve(values.root ?? path.join(path.dirname(fileURLToPath(import.meta.url)), '..'));
 const switches = Number(values.switches);
+const keys = Number(values.keys);
 const tabs = Number(values.tabs);
 const panes = Number(values.panes);
 const lines = Number(values.lines);
 const cycles = Number(values.cycles);
 const idle = Number(values.idle);
 const soak = Number(values.soak);
-assert.ok([tabs, panes, lines, cycles, idle, soak, switches].every(Number.isSafeInteger));
+assert.ok([tabs, panes, lines, cycles, idle, soak, switches, keys].every(Number.isSafeInteger));
 assert.ok(tabs > 0 && panes > 0 && panes <= 8 && tabs * panes <= 128);
 assert.ok(lines > 0 && lines <= 200_000 && cycles > 0 && idle >= 0 && soak >= 0 && switches >= 0);
+assert.ok(keys >= 0 && keys <= 1000);
 assert.ok(['auto', 'off'].includes(values.gpu));
 assert.ok(!values['verify-package'] || values.exe, '--verify-package needs a packaged --exe');
 const total = tabs * panes;
@@ -169,6 +172,48 @@ async function command(input) {
   return { paneId, ms: round(elapsedMs) };
 }
 
+// Measure a real keydown through ConPTY and xterm. The first animation frame
+// observing the parsed echo is a paint opportunity, not GPU presentation time.
+async function keyFrames(count) {
+  const paneId = await page.evaluate(() => {
+    const state = window.__lookoutDebug.state();
+    return state.tabs.find((tab) => tab.id === state.activeTabId).focusedPaneId;
+  });
+  await page.locator('[data-pane-id="' + paneId + '"] .xterm').click();
+  const times = [];
+  await page.waitForTimeout(250);
+  for (let i = 0; i < count + 5; i++) {
+    const key = 'jksldfnacm'[i % 10];
+    const probe = await page.evaluateHandle(({ paneId, key }) => {
+      const read = () => window.__lookoutDebug.bufferText(paneId).replace(/\s/g, '');
+      const suffix = read().slice(-9) + key;
+      // Return the promise in an object so the test driver can press the key.
+      return { result: new Promise((resolve) => {
+        const timeout = setTimeout(() => resolve(null), 5000);
+        window.addEventListener('keydown', () => {
+          const start = performance.now();
+          const frame = () => {
+            const elapsed = performance.now() - start;
+            if (read().endsWith(suffix)) {
+              clearTimeout(timeout);
+              resolve(elapsed);
+            } else if (elapsed < 5000) requestAnimationFrame(frame);
+          };
+          requestAnimationFrame(frame);
+        }, { capture: true, once: true });
+      }) };
+    }, { paneId, key });
+    await page.keyboard.press(key);
+    const elapsed = await probe.evaluate(({ result }) => result);
+    await probe.dispose();
+    assert.ok(elapsed !== null, 'Missing keystroke echo');
+    if (i >= 5) times.push(round(elapsed));
+    await page.waitForTimeout(12 + (i * 13) % 40);
+  }
+  await page.keyboard.press('Escape');
+  return times;
+}
+
 async function switchTab() {
   const { commit, elapsed } = await page.evaluate(async () => {
     const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
@@ -236,6 +281,7 @@ try {
     await page.waitForTimeout(idle * 1000);
     result.afterIdle = await metrics();
   }
+  if (keys) result.keyFrameMs = await keyFrames(keys);
   const written = new Set();
   for (let i = 0; i < cycles; i++) written.add(await cycle(i));
   if (soak || switches) {
