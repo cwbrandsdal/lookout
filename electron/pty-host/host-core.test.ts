@@ -98,7 +98,7 @@ afterEach(async () => {
   await Promise.all(hosts.splice(0).map((host) => host.dispose()));
 });
 
-function harness(options: { failBundledConpty?: boolean; startHandoff?: StartHandoff } = {}): Harness {
+function harness(options: { failBundledConpty?: boolean; startHandoff?: StartHandoff; killTree?: (pid: number) => Promise<void> } = {}): Harness {
   const main: HostToMain[] = [];
   const ptys: FakePty[] = [];
   const spawns: Harness['spawns'] = [];
@@ -120,7 +120,10 @@ function harness(options: { failBundledConpty?: boolean; startHandoff?: StartHan
       return { file: 'C:\\Windows\\System32\\cmd.exe', args: ['/d'], env: input.env, shellKind: 'cmd', integrated: false };
     },
     readEnvironment: async () => ({ Path: 'C:\\Windows', USERPROFILE: os.homedir(), LOOKOUT_PANE_ID: 'stale-parent-pane' }),
-    killTree: async (pid) => { killedTrees.push(pid); },
+    killTree: async (pid) => {
+      killedTrees.push(pid);
+      await options.killTree?.(pid);
+    },
     startHandoff: options.startHandoff ?? ((handoffOptions) => {
       handoff.onSession = handoffOptions.onSession;
       handoff.pipeName = handoffOptions.pipeName;
@@ -195,6 +198,70 @@ describe('PtyHost create', () => {
     port.send({ type: 'create', requestId: 'bad', paneId: 'p', cols: 80, rows: 24, launch: { commandline: '' } });
     const reply = await until(() => port.ofType('create-result')[0]);
     expect(reply).toMatchObject({ ok: false, error: expect.stringMatching(/command line/i) });
+  });
+});
+
+describe('PtyHost retirement', () => {
+  it('hides a cancelled shell immediately, and waits for tree cleanup even after the shell exits', async () => {
+    let finish!: () => void;
+    const cleaning = new Promise<void>((resolve) => { finish = resolve; });
+    const h = harness({ killTree: () => cleaning });
+    const port = h.connect('a');
+    const stale = await h.create(port);
+    const current = await h.create(port);
+    h.ptys[0].emitData('stale');
+    h.ptys[1].emitData('current');
+    port.send({ type: 'kill', sessionId: stale.sessionId });
+    expect(h.host.sessionIds).toEqual([current.sessionId]);
+    port.send({ type: 'list', requestId: 'l' });
+    expect(port.ofType('list-result')[0].sessions).toEqual([current]);
+    port.send({ type: 'attach', requestId: 'a', sessionId: stale.sessionId });
+    expect(port.ofType('attach-result')[0].ok).toBe(false);
+    const snapshot = await h.mainRequest({ type: 'serialize' }, 'serialize-result');
+    expect(snapshot.buffers).toEqual([expect.objectContaining({ sessionId: current.sessionId, data: 'current' })]);
+    h.ptys[0].emitExit(7);
+    expect(port.ofType('exit')).toEqual([{ type: 'exit', sessionId: stale.sessionId, exitCode: 7 }]);
+    h.ptys[1].emitExit(0);
+    const stop = h.mainRequest({ type: 'kill-all' }, 'kill-all-result');
+    await sleep(10);
+    expect(h.main.some((event) => event.type === 'kill-all-result')).toBe(false);
+    expect(h.connect('late').closed).toBe(true);
+    finish();
+    await stop;
+    expect(h.killedTrees).toEqual([stale.pid]);
+  });
+
+  it('serializes routine closures and skips a queued shell that exited on its own', async () => {
+    let finish!: () => void;
+    const cleaning = new Promise<void>((resolve) => { finish = resolve; });
+    const h = harness({ killTree: () => cleaning });
+    const port = h.connect('a');
+    const first = await h.create(port);
+    await h.create(port);
+    const last = await h.create(port);
+    port.send({ type: 'kill', sessionId: first.sessionId });
+    h.host.handleMainMessage({ type: 'disconnect-window', windowId: 'a', killSessions: true });
+    expect(h.host.sessionIds).toEqual([]);
+    expect(h.killedTrees).toEqual([first.pid]);
+    h.ptys[1].emitExit(0);
+    finish();
+    await until(() => h.ptys[2].kills);
+    expect(h.killedTrees).toEqual([first.pid, last.pid]);
+    expect(h.ptys[1].kills).toBe(0);
+  });
+
+  it('keeps an attached exit until its pending snapshot and buffered output are delivered', async () => {
+    const h = harness();
+    const session = await h.create(h.connect('a'));
+    const next = h.connect('b');
+    next.send({ type: 'attach', sessionId: session.sessionId, requestId: 'a' });
+    h.ptys[0].emitData('tail');
+    h.ptys[0].emitExit(1);
+    next.send({ type: 'list', requestId: 'l' });
+    await until(() => next.ofType('exit').length);
+    expect(next.ofType('attach-result')[0].ok).toBe(true);
+    expect(next.data()).toBe('tail');
+    expect(h.host.sessionIds).toEqual([]);
   });
 });
 

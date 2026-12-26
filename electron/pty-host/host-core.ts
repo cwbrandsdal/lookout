@@ -175,7 +175,8 @@ async function isDirectory(candidate: string): Promise<boolean> {
 export class PtyHost {
   private readonly sessions = new Map<string, Session>();
   private readonly windows = new Map<string, WindowConnection>();
-  private readonly pendingKills = new Set<Promise<void>>();
+  private readonly pendingKills = new Set<Session>();
+  private shutdown: Promise<void> | null = null;
   private config: HostConfig = {
     shellIntegrationDir: '',
     handoffPipeName: null,
@@ -200,13 +201,22 @@ export class PtyHost {
   }
 
   /** Closes the handoff server and kills every session. */
-  async dispose(): Promise<void> {
+  dispose(): Promise<void> {
+    return this.shutdown ??= this.stop();
+  }
+
+  private async stop(): Promise<void> {
     this.closeHandoffServer();
     for (const connection of [...this.windows.values()]) {
       this.closeConnection(connection);
     }
-    await this.killSessions([...this.sessions.values()]);
-    await Promise.allSettled(this.pendingKills);
+    // Final quit has a bounded deadline. Start all remaining tree cleanups
+    // now, joining any already in flight via Session.kill's shared promise.
+    const pending = [...this.pendingKills, ...this.sessions.values()];
+    this.sessions.clear();
+    await Promise.allSettled(pending.map((session) => session.kill()));
+    for (const session of pending) session.dispose();
+    this.pendingKills.clear();
   }
 
   /** @internal For tests and diagnostics. */
@@ -228,6 +238,10 @@ export class PtyHost {
   private dispatchMain(message: unknown, ports: readonly WindowPort[]): void {
     if (!isRecord(message) || typeof message.type !== 'string') {
       this.log('warn', 'Ignoring a malformed message from main');
+      this.closeUnusedPorts(ports);
+      return;
+    }
+    if (this.shutdown && message.type !== 'kill-all') {
       this.closeUnusedPorts(ports);
       return;
     }
@@ -365,7 +379,9 @@ export class PtyHost {
       this.closeConnection(connection);
     }
     if (message.killSessions === true) {
-      this.background('disconnect-window', this.killSessions([...this.sessions.values()].filter((session) => session.ownerWindowId === windowId)));
+      for (const session of this.sessions.values()) {
+        if (session.ownerWindowId === windowId) this.retire(session);
+      }
     }
   }
 
@@ -443,7 +459,7 @@ export class PtyHost {
         const session = typeof message.sessionId === 'string' ? this.sessions.get(message.sessionId) : undefined;
         // Only the owner may kill: a window that lost a tab must not kill it.
         if (session && session.ownerWindowId === connection.windowId) {
-          this.background('kill', session.kill());
+          this.retire(session);
         }
         break;
       }
@@ -602,9 +618,9 @@ export class PtyHost {
   private rendererList(connection: WindowConnection, requestId: string): void {
     const owned = [...this.sessions.values()].filter((session) => session.ownerWindowId === connection.windowId);
     this.postToPort(connection.port, { type: 'list-result', requestId, sessions: owned.map((session) => session.info()) });
-    // The window has now seen these exits.
+    // A pending attach still owes its owner the final data and exit.
     for (const session of owned) {
-      if (session.exited) {
+      if (session.exited && !session.attached) {
         this.removeSession(session);
       }
     }
@@ -622,6 +638,10 @@ export class PtyHost {
     if (!pty || typeof pty.onData !== 'function' || typeof pty.onExit !== 'function'
       || typeof pty.write !== 'function' || typeof pty.kill !== 'function') {
       this.log('warn', 'Ignoring an invalid handoff offer');
+      return;
+    }
+    if (this.shutdown) {
+      pty.kill();
       return;
     }
     const title = typeof offer.title === 'string' ? offer.title : undefined;
@@ -653,7 +673,7 @@ export class PtyHost {
   private handleSessionExit(session: Session): void {
     // Reported to an attached owner: done. Otherwise keep it listed as exited
     // until a window attaches to it or lists it.
-    if (session.attached) {
+    if (session.attached || this.pendingKills.has(session)) {
       this.removeSession(session);
     }
   }
@@ -665,17 +685,26 @@ export class PtyHost {
     session.dispose();
   }
 
-  private async killSessions(sessions: Session[]): Promise<void> {
-    // A disconnect removes sessions immediately. Track the remaining tree
-    // cleanup so a subsequent kill-all waits for it before the host exits.
-    const kills = sessions.map((session) => {
-      const killed = session.kill();
-      this.pendingKills.add(killed);
-      this.removeSession(session);
-      return killed;
-    });
-    await Promise.allSettled(kills);
-    for (const kill of kills) this.pendingKills.delete(kill);
+  private retire(session: Session): void {
+    // A cancelled launch must never win a later list, attach or save while
+    // its process tree is shutting down. Still deliver its real exit event.
+    this.sessions.delete(session.id);
+    this.pendingKills.add(session);
+    if (this.pendingKills.size === 1) this.background('kill', this.drainKills());
+  }
+
+  private async drainKills(): Promise<void> {
+    // Avoid overlapping Windows tree walks and simultaneous native exits
+    // during ordinary pane/window closes. The UI never waits on this queue.
+    for (const session of this.pendingKills) {
+      if (this.shutdown) return;
+      try {
+        await session.kill();
+      } finally {
+        this.pendingKills.delete(session);
+        if (!session.attached) session.dispose();
+      }
+    }
   }
 
   private closeConnection(connection: WindowConnection): void {
