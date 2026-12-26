@@ -1,6 +1,6 @@
 import type { LookoutBridge, TaskbarProgress } from '../shared/ipc';
-import { snapshotWindow, tabTitle } from './actions';
-import { getState, gitKey, selectActiveTab, setState, useApp, type AppState } from './store';
+import { requiresRestart, snapshotWindow, tabTitle } from './actions';
+import { findTabOfPane, getState, gitKey, selectActiveTab, setState, useApp, type AppState } from './store';
 
 type Bridge = Pick<LookoutBridge, 'saveWindow' | 'setTitle' | 'setProgress' | 'gitWatch' | 'gitUnwatch' | 'onGit'>;
 
@@ -109,17 +109,25 @@ export function installWindowEffects(bridge: Bridge): () => void {
       if (previousRuntime) {
         let cwdChanged = false;
         let shellChanged = false;
+        let restartChanged = false;
         for (const id in runtime) {
           const prior = previousRuntime[id];
           const next = runtime[id];
           if (prior === next) continue;
-          if (prior?.cwd !== next.cwd) {
-            cwdChanged = true;
-            break;
+          if (prior?.cwd !== next.cwd) cwdChanged = true;
+          if (!restartChanged && (prior?.status !== next.status || prior?.transferred !== next.transferred)) {
+            const spec = findTabOfPane(id)?.panes[id];
+            restartChanged = !!spec && requiresRestart(spec, prior) !== requiresRestart(spec, next);
           }
           if (prior?.shellKind !== next.shellKind) shellChanged = true;
+          if (cwdChanged && restartChanged) break;
         }
-        if (cwdChanged) scheduleSave();
+        // A stopped transfer must survive even if this renderer disappears
+        // before the next debounced layout save or the final quit request.
+        if (restartChanged) {
+          clearTimeout(saveTimer);
+          save();
+        } else if (cwdChanged) scheduleSave();
         if (state.settings.gitStatus && (cwdChanged || shellChanged)) scheduleGit();
       }
       previousRuntime = runtime;

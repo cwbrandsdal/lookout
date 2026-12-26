@@ -1118,13 +1118,17 @@ export function newGridTab(count: number, columns: number, profileId?: string): 
 // Snapshots for persistence / transfer
 // ---------------------------------------------------------------------------
 
+export function requiresRestart(spec: PaneSpec, runtime: PaneRuntime | undefined): boolean {
+  return runtime?.status !== 'running' && !!(runtime?.transferred || spec.requiresRestart);
+}
+
 export function snapshotTab(tab: TabRuntime): TabSpec {
   const panes: Record<string, PaneSpec> = {};
   for (const [paneId, spec] of Object.entries(tab.panes)) {
     const runtime = runtimeOf(paneId);
     panes[paneId] = { ...spec, cwd: runtime?.cwd ?? spec.cwd };
-    if (runtime?.status === 'running') delete panes[paneId].requiresRestart;
-    else if (runtime?.transferred) panes[paneId].requiresRestart = true;
+    if (requiresRestart(spec, runtime)) panes[paneId].requiresRestart = true;
+    else delete panes[paneId].requiresRestart;
   }
   return {
     id: tab.id,

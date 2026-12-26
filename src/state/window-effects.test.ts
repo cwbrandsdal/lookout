@@ -107,6 +107,32 @@ describe('window effects', () => {
     expect(bridge.setTitle).toHaveBeenLastCalledWith('one');
   });
 
+  it('publishes a stopped transfer and its successful restart without waiting for another layout change', () => {
+    patchRuntime('b', { status: 'running', transferred: true });
+    vi.advanceTimersByTime(16);
+    expect(bridge.saveWindow).toHaveBeenCalledOnce();
+    // A folder update in an earlier pane must not hide the stop.
+    patchRuntime('a', { cwd: 'D:\\Work' });
+    patchRuntime('b', { status: 'exited' });
+    vi.advanceTimersByTime(16);
+    expect(bridge.saveWindow.mock.calls[1][0].tabs[1].panes.b.requiresRestart).toBe(true);
+    patchRuntime('b', { status: 'starting' });
+    vi.advanceTimersByTime(16);
+    patchRuntime('b', { status: 'running' });
+    vi.advanceTimersByTime(500);
+    expect(bridge.saveWindow).toHaveBeenCalledTimes(3);
+    expect(bridge.saveWindow.mock.calls[2][0].tabs[1].panes.b.requiresRestart).toBeUndefined();
+  });
+
+  it('publishes a restart from a saved stop marker without a live transfer', () => {
+    updateTab('a', (tab) => ({ ...tab, panes: { a: { ...tab.panes.a, requiresRestart: true } } }));
+    vi.advanceTimersByTime(500);
+    expect(bridge.saveWindow.mock.calls[1][0].tabs[0].panes.a.requiresRestart).toBe(true);
+    patchRuntime('a', { status: 'running' });
+    vi.advanceTimersByTime(16);
+    expect(bridge.saveWindow.mock.calls[2][0].tabs[0].panes.a.requiresRestart).toBeUndefined();
+  });
+
   it('shares case-insensitive watches, excludes SSH, evicts stale status and ignores late replies', () => {
     const onGit = bridge.onGit.mock.calls[0][0];
     onGit('C:\\ONE', null);
