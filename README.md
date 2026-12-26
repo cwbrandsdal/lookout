@@ -88,6 +88,8 @@ Everything lives in `%APPDATA%\Lookout`:
 
 The administrator window keeps its own `state.json` and `buffers\` in `%APPDATA%\Lookout-Admin`, but uses the same `settings.json`. Workspaces marked "Run as administrator" are copied into it whenever they're opened. A copy edited in the administrator window is kept until the original changes.
 
+Settings edits are saved immediately or after a short typing delay. If another window or an external editor changed the settings first, Lookout rebuilds the pending edit against the latest revision. Revisions are local to the running app and never added to the JSON file. A save rotates the previous valid file to `.bak`. A broken file is set aside with a `.corrupt-<timestamp>` suffix during recovery.
+
 A v1 `lookout-state.json` is migrated on first launch: project spaces become workspaces and open spaces become tabs. The old file is kept as `lookout-state.v1-migrated.json`.
 
 ## Development
@@ -108,12 +110,29 @@ The UI scripts run the dev build; set `$env:LOOKOUT_EXE` to a packaged `Lookout.
 
 If port 5173 is busy, set `$env:LOOKOUT_DEV_PORT=5187` first.
 
-The default-terminal helper is native C++ (MSVC + Windows SDK):
+The native build needs the x64 MSVC desktop C++ workload, Windows SDK 10.0.26100 or newer, CMake, Python and Node headers for node-gyp.
 
 ```powershell
-npm run build:native   # builds native/handoff/bin/LookoutHandoff.exe + proxy DLL
+npm run build:native   # handoff helper, proxy DLL, environment reader and its native tests
 .\native\handoff\bin\LookoutHandoffSelfTest.exe   # COM + pipe self-test, no system changes
 ```
+
+The native environment reader uses Node-API. Development builds work without it using `reg.exe`. A restore can share a recent fallback read for up to ten seconds. New interactive tabs and restarts request fresh values. Run the native build before packaging so the Windows x64 app includes the reader.
+
+### Local performance checks
+
+Build once, then use the same driver, settings and machine for both revisions. The driver launches real `cmd.exe /d /q` shells in an isolated temporary profile, checks retained output order, reloads the renderer, verifies session IDs, quits, and validates the saved history on restart. It prints JSON to stdout and memory samples to stderr.
+
+```powershell
+node scripts/perf.mjs --tabs 8 --cycles 8 --lines 4000 --keys 32 --switches 48
+node scripts/perf.mjs --tabs 1 --panes 4 --cycles 5 --lines 4000
+node scripts/perf.mjs --tabs 1 --lines 100000 --producer node
+node scripts/perf.mjs --tabs 8 --lines 512 --cycles 8 --soak 2700
+```
+
+Use `--root <checkout>` for another built checkout with its own dependencies, or `--exe <path-to-Lookout.exe> --verify-package` to exercise a local package, its runtime resources and the updater module without requesting an update. Use `--gpu off` for the DOM renderer. `--idle` and `--soak` take seconds. The soak switches tabs and sends output about every five seconds, sampling memory after garbage collection.
+
+Compare like producers. The default `type` includes many small console writes. `--producer node` sends the same transcript in bulk and includes starting Node. `keyFrameMs` measures keydown to the first animation frame that observes the parsed echo. `tabCommitMs` measures the DOM change. Neither is a measurement of physical display latency. Compare medians across alternating runs, and check `historyReattachMs` alongside `reattachMs` when testing large histories.
 
 ### Default terminal
 
@@ -134,8 +153,13 @@ node scripts/handoff-e2e.mjs --i-consent        # Windows → helper → the rea
 | `electron/pty-host/*` (utilityProcess) | Every shell: node-pty + ConPTY, headless xterm mirror for reattach snapshots, flow control, process-tree kill, default-terminal handoff server |
 | `src/` (renderer) | React UI, xterm.js terminals, keymap, shell-integration parsing, win32-input-mode encoder |
 | `native/handoff` | COM server implementing `ITerminalHandoff3` for Windows default-terminal delegation |
+| `native/environment` | Asynchronous read-only Node-API reader for the Windows system and user environment |
 
 Each window gets its own MessagePort straight to the pty host; terminal data never passes through the main process.
+
+The focused restored pane starts first. Other panes start in a bounded queue. The host keeps a headless terminal for each shell, including stopped sessions retained across reloads and tab moves. A missing transferred shell needs an explicit restart to avoid replaying the original startup command.
+
+The Windows console relay shares one worker across compatible node-pty 1.1.0 sessions. A different node-pty version uses its own implementation. When upgrading node-pty, recheck natural exits, fallback to Windows' built-in ConPTY, process cleanup and reattachment under load. The snapshot fast path also depends on the pinned xterm serializer. Compare its output with the upstream serializer on wrapped, colored and wide text before updating it.
 
 ## Releases
 
