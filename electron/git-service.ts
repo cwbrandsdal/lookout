@@ -4,8 +4,8 @@
 // user's own git commands fail with "index.lock exists".
 
 import { spawn } from 'node:child_process';
-import { watch, type FSWatcher } from 'node:fs';
-import { lstat } from 'node:fs/promises';
+import { watch, type BigIntStats, type FSWatcher } from 'node:fs';
+import { lstat, realpath } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -139,11 +139,15 @@ interface RepoInfo {
   key: string;
   root: string;
   gitDir: string;
+  marker: string;
 }
 
 interface RepoEntry extends RepoInfo {
   folders: Set<Folder>;
+  recheck: Set<Folder>;
   watcher: FSWatcher | null;
+  watcherRetry: NodeJS.Timeout | null;
+  retryDelayMs: number;
   timer: NodeJS.Timeout | null;
   running: boolean;
   pending: boolean;
@@ -153,6 +157,7 @@ interface RepoEntry extends RepoInfo {
 
 interface Folder {
   cwd: string;
+  marker?: string;
   listeners: Set<GitStatusListener>;
   repo: RepoEntry | null;
   status: GitStatus | null | undefined;
@@ -163,25 +168,44 @@ interface Folder {
 
 class GitTimeout extends Error {}
 
-async function exists(file: string): Promise<boolean> {
+async function metadata(file: string): Promise<BigIntStats | undefined> {
   try {
-    await lstat(file);
-    return true;
+    return await lstat(file, { bigint: true });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
 }
 
-// Find a shared probe location, not the git dir itself: Git still validates
-// the checkout and resolves linked worktrees, submodules and gitfiles. Leave
-// bare repositories, links and ambiguous paths to Git from the original cwd.
-async function probeLocation(cwd: string): Promise<string | null> {
-  let device: number | undefined;
-  for (let dir = cwd; ; dir = dirname(dir)) {
-    const [stat, marker, head] = await Promise.all([lstat(dir), exists(join(dir, '.git')), exists(join(dir, 'HEAD'))]);
-    if (!stat.isDirectory() || head || (device !== undefined && device !== stat.dev)) return cwd;
-    if (marker) return dir;
+interface ProbeLocation {
+  path: string;
+  rootKey: string;
+  marker: string;
+}
+
+function fromCwd(cwd: string): ProbeLocation {
+  return { path: cwd, rootKey: cwd.toLowerCase(), marker: cwd.toLowerCase() };
+}
+
+// Git validates the actual checkout. The marker only determines whether we can
+// share an existing discovery, including across a junction or a linked worktree.
+async function probeLocation(cwd: string): Promise<ProbeLocation | null> {
+  const canonical = await realpath(cwd);
+  if (canonical.startsWith('\\\\')) return fromCwd(cwd);
+  const aliased = canonical.toLowerCase() !== cwd.toLowerCase();
+  let device: bigint | undefined;
+  for (let dir = canonical; ; dir = dirname(dir)) {
+    const [stat, marker, head] = await Promise.all([lstat(dir, { bigint: true }), metadata(join(dir, '.git')), metadata(join(dir, 'HEAD'))]);
+    if (!stat.isDirectory() || (device !== undefined && device !== stat.dev)) return fromCwd(cwd);
+    if (head?.isFile() && (await metadata(join(dir, 'objects')))?.isDirectory()) return fromCwd(cwd);
+    if (marker && (!marker.isDirectory() || await metadata(join(dir, '.git', 'HEAD')))) {
+      const rootKey = dir.toLowerCase();
+      // Directory mtimes change on every index update. A gitfile, on the
+      // other hand, can be rewritten in place to point at another git dir.
+      const id = `${rootKey}|${marker.dev}:${marker.ino}:${marker.birthtimeNs}`;
+      const stamp = marker.isDirectory() ? id : `${id}:${marker.size}:${marker.mtimeNs}:${marker.ctimeNs}`;
+      return { path: aliased ? cwd : dir, rootKey, marker: stamp };
+    }
     if (dir === dirname(dir)) return null;
     device = stat.dev;
   }
@@ -194,7 +218,7 @@ export class GitService {
   private readonly env: NodeJS.ProcessEnv;
   private readonly repos = new Map<string, RepoEntry>();
   private readonly folders = new Map<string, Folder>();
-  private readonly probes = new Map<string, { folders: Folder[]; result: Promise<RepoInfo | null> }>();
+  private readonly probes = new Map<string, { marker: string; folders: Folder[]; result: Promise<RepoInfo | null> }>();
   private readonly useGitDiscovery: boolean;
   private readonly shutdown = new AbortController();
   private readonly statusQueue: Array<() => void> = [];
@@ -245,7 +269,7 @@ export class GitService {
       queueMicrotask(() => {
         if (folder.listeners.has(notify) && folder.status === status) notify(status);
       });
-      if (status === null) this.refresh(path);
+      if (status === null && !folder.repo) this.refresh(path);
     }
     return () => {
       if (!folder.listeners.delete(notify) || folder.listeners.size) return;
@@ -263,11 +287,10 @@ export class GitService {
     if (folder.resolving) {
       // A command may have run git init after discovery started.
       folder.pending = true;
-    } else if (folder.repo && folder.status !== null) {
-      // Recheck local markers: git init, moving a checkout or removing .git
-      // can change which repository owns a pane without changing its cwd.
-      if (this.canShareProbe(folder.cwd)) void this.attach(folder);
-      else this.schedule(folder.repo);
+    } else if (folder.repo) {
+      // Debounce the directory walks with status, including across siblings.
+      if (this.canShareProbe(folder.cwd) || !folder.repo.watcher) folder.repo.recheck.add(folder);
+      this.schedule(folder.repo);
     } else if (folder.timer) {
       folder.timer.refresh();
     } else {
@@ -305,13 +328,9 @@ export class GitService {
     const info = await this.resolveRepo(folder);
     folder.resolving = false;
     if (!folder.listeners.size || this.shutdown.signal.aborted) return;
-    if (info && folder.repo?.key === info.key && folder.status !== null) {
-      this.schedule(folder.repo);
-    } else {
-      this.detach(folder);
-      if (info) this.connect(folder, info);
-      else this.publish(folder, null);
-    }
+    if (folder.repo && folder.repo.key !== info?.key) this.detach(folder);
+    if (info) this.connect(folder, info);
+    else this.publish(folder, null);
     if (folder.pending && folder.listeners.size) {
       folder.pending = false;
       this.refresh(folder.cwd);
@@ -319,20 +338,29 @@ export class GitService {
   }
 
   private connect(folder: Folder, info: RepoInfo): void {
-    const rechecking = folder.status !== undefined;
+    const joining = !folder.repo;
+    const rechecking = joining && folder.status !== undefined;
     let repo = this.repos.get(info.key);
     if (!repo) {
       repo = {
-        ...info, folders: new Set(), watcher: null, timer: null, running: false,
-        pending: false, status: undefined, controller: new AbortController(),
+        ...info, folders: new Set(), recheck: new Set(), watcher: null, watcherRetry: null, retryDelayMs: 0,
+        timer: null, running: false, pending: false, status: undefined, controller: new AbortController(),
       };
       this.repos.set(info.key, repo);
-      this.startWatcher(repo);
+    } else if (repo.gitDir !== info.gitDir || (info.marker && repo.marker !== info.marker)) {
+      // A new .git at the same root affects every pane in this checkout.
+      this.closeWatcher(repo);
+      repo.gitDir = info.gitDir;
+      repo.marker = info.marker;
+      repo.status = undefined;
     }
+    if (!repo.watcher && !repo.watcherRetry) this.startWatcher(repo);
     folder.repo = repo;
     repo.folders.add(folder);
-    if (repo.status !== undefined) this.publish(folder, repo.status);
-    if (!repo.status && !repo.running && !repo.timer) void this.run(repo);
+    if (joining && repo.status !== undefined) this.publish(folder, repo.status);
+    // A timeout can leave us with a known checkout but no status. Let the
+    // next change retry it instead of launching another command per sibling.
+    if (repo.status === undefined && !repo.running && !repo.timer) void this.run(repo);
     else if (rechecking) this.schedule(repo);
   }
 
@@ -341,6 +369,7 @@ export class GitService {
     if (!repo) return;
     folder.repo = null;
     repo.folders.delete(folder);
+    repo.recheck.delete(folder);
     if (!repo.folders.size) {
       this.closeRepo(repo);
       this.repos.delete(repo.key);
@@ -349,11 +378,11 @@ export class GitService {
 
   private closeRepo(repo: RepoEntry): void {
     repo.controller.abort();
-    repo.watcher?.close();
-    repo.watcher = null;
+    this.closeWatcher(repo);
     if (repo.timer) clearTimeout(repo.timer);
     repo.timer = null;
     repo.folders.clear();
+    repo.recheck.clear();
   }
 
   private canShareProbe(cwd: string): boolean {
@@ -363,14 +392,21 @@ export class GitService {
   private async resolveRepo(folder: Folder): Promise<RepoInfo | null> {
     if (Date.now() < this.gitMissingUntil) return null;
     const { cwd } = folder;
-    const location = this.canShareProbe(cwd) ? await probeLocation(cwd).catch(() => cwd) : cwd;
+    const location = this.canShareProbe(cwd) ? await probeLocation(cwd).catch(() => fromCwd(cwd)) : fromCwd(cwd);
     if (!location || !folder.listeners.size || this.shutdown.signal.aborted) return null;
-    const key = location.toLowerCase();
-    if (folder.repo?.root.toLowerCase() === key && folder.status) return folder.repo;
-    const active = this.repos.get(join(location, '.git').toLowerCase());
-    if (active?.root.toLowerCase() === key && active.status !== null) return active;
+    const unchanged = folder.marker === location.marker;
+    folder.marker = location.marker;
+    const active = this.repos.get(location.rootKey);
+    if (active?.watcher && active.marker === location.marker) return active;
+    // In ambiguous folders Git can find a different root than the local hint.
+    if (unchanged && folder.repo?.watcher && folder.repo.key !== location.rootKey) return folder.repo;
+    const key = location.path.toLowerCase();
     const cached = this.probes.get(key);
     if (cached) {
+      if (cached.marker !== location.marker) {
+        await cached.result;
+        return this.resolveRepo(folder);
+      }
       cached.folders.push(folder);
       return cached.result;
     }
@@ -378,42 +414,66 @@ export class GitService {
     const folders = [folder];
     const result = this.probe(location, folders)
       .catch(() => null)
-      .finally(() => this.probes.delete(key));
-    this.probes.set(key, { folders, result });
+      .finally(() => this.releaseProbe(key, folders));
+    this.probes.set(key, { marker: location.marker, folders, result });
     return result;
   }
 
-  private async probe(location: string, folders: Folder[]): Promise<RepoInfo | null> {
+  private releaseProbe(key: string, folders: Folder[]): void {
+    if (this.probes.get(key)?.folders === folders) this.probes.delete(key);
+  }
+
+  private async probe(location: ProbeLocation, folders: Folder[]): Promise<RepoInfo | null> {
     const chunks: Buffer[] = [];
     let size = 0;
-    await this.launchGit(['-C', location, 'rev-parse', '--show-toplevel', '--absolute-git-dir'], (chunk) => {
+    await this.launchGit(['-C', location.path, 'rev-parse', '--show-toplevel', '--absolute-git-dir'], (chunk) => {
       size += chunk.length;
       if (size > MAX_FIELD_BYTES) throw new Error('Invalid git paths');
       chunks.push(chunk);
     }, folders);
     const [root, gitDir] = Buffer.concat(chunks).toString('utf8').split(/\r?\n/);
     if (!root || !gitDir) return null;
-    const resolvedGitDir = resolve(gitDir);
-    return { key: resolvedGitDir.toLowerCase(), root: resolve(root), gitDir: resolvedGitDir };
+    const key = resolve(root).toLowerCase();
+    return { key, root: resolve(root), gitDir: resolve(gitDir), marker: key === location.rootKey ? location.marker : '' };
+  }
+
+  private closeWatcher(repo: RepoEntry): void {
+    repo.watcher?.close();
+    repo.watcher = null;
+    if (repo.watcherRetry) clearTimeout(repo.watcherRetry);
+    repo.watcherRetry = null;
+    repo.retryDelayMs = 0;
   }
 
   private startWatcher(repo: RepoEntry): void {
+    const retry = () => {
+      // Rediscover once immediately (a move can expose a parent checkout).
+      // Back off if the filesystem keeps rejecting watch requests.
+      repo.watcherRetry = setTimeout(() => {
+        repo.watcherRetry = null;
+        for (const folder of repo.folders) this.refresh(folder.cwd);
+      }, repo.retryDelayMs).unref();
+      repo.retryDelayMs = Math.min(60_000, repo.retryDelayMs * 2 || 1_000);
+    };
     try {
       // Non-recursive on the git dir: HEAD, index, FETCH_HEAD, ORIG_HEAD... For a
       // worktree --absolute-git-dir is .git/worktrees/<name>, which has its own HEAD and index.
-      repo.watcher = watch(repo.gitDir, { persistent: false }, (_event, filename) => {
+      const watcher = watch(repo.gitDir, { persistent: false }, (_event, filename) => {
+        if (watcher !== repo.watcher) return;
+        repo.retryDelayMs = 0;
         const name = filename?.toString().toLowerCase();
         if (name && !RELEVANT_GIT_FILES.has(name)) return;
         this.schedule(repo);
       });
-      repo.watcher.on('error', () => {
-        // A deleted/moved git dir can expose a containing repository.
-        repo.watcher?.close();
+      repo.watcher = watcher;
+      watcher.on('error', () => {
+        if (watcher !== repo.watcher) return;
+        watcher.close();
         repo.watcher = null;
-        for (const folder of repo.folders) this.refresh(folder.cwd);
+        retry();
       });
     } catch {
-      repo.watcher = null;
+      retry();
     }
   }
 
@@ -437,7 +497,15 @@ export class GitService {
     repo.running = true;
     repo.pending = false;
     let status: GitStatus | null | undefined;
+    let marker: string | undefined;
     try {
+      if (repo.recheck.size) {
+        const folders = [...repo.recheck];
+        repo.recheck.clear();
+        await Promise.all(folders.map((folder) => this.attach(folder)));
+        if (repo.controller.signal.aborted) return;
+      }
+      marker = repo.marker;
       const reader = porcelainReader();
       await this.launchGit(['-C', repo.root, 'status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal'], reader.write, repo);
       status = { repoRoot: repo.root, ...reader.finish() };
@@ -448,11 +516,14 @@ export class GitService {
     repo.running = false;
     if (repo.controller.signal.aborted) return;
 
-    if (status !== undefined && (repo.status === undefined || !sameStatus(status, repo.status))) {
+    if (marker !== undefined && marker !== repo.marker) {
+      // A sibling discovered a different gitfile while this command was running.
+      repo.pending = true;
+    } else if (status !== undefined && (repo.status === undefined || !sameStatus(status, repo.status))) {
       repo.status = status;
       for (const folder of repo.folders) this.publish(folder, status);
     }
-    if (repo.pending) this.schedule(repo);
+    if (repo.pending || repo.recheck.size) this.schedule(repo);
   }
 
   // Creating a Windows process blocks Electron's main thread for several ms.
@@ -483,8 +554,12 @@ export class GitService {
       this.scheduleLaunch();
     });
     try {
-      // All windows interested in a shared discovery may have closed while queued.
-      if (Array.isArray(owner) && !owner.some((folder) => folder.listeners.size)) return;
+      // Retire the cancelled discovery before yielding. A new watch must not
+      // join a skipped command, and later cleanup must leave its replacement alone.
+      if (Array.isArray(owner) && !owner.some((folder) => folder.listeners.size)) {
+        this.releaseProbe(args[1].toLowerCase(), owner); // All probes use git -C <location>.
+        return;
+      }
       const signal = (repo?.controller ?? this.shutdown).signal;
       signal.throwIfAborted();
       if (repo) repo.pending = false; // The command will already see changes made while queued.

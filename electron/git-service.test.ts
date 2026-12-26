@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import type { FSWatcher } from 'node:fs';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -88,6 +89,12 @@ function git(cwd: string, ...args: string[]): string {
 // Count actual process launches without depending on wall-clock performance.
 function traceGit(service: GitService) {
   return vi.spyOn(service as unknown as { git(args: string[], signal: AbortSignal, write: (chunk: Buffer) => void): Promise<void> }, 'git');
+}
+
+function onlyRepo(service: GitService) {
+  const entries = (service as unknown as { repos: Map<string, { gitDir: string; watcher: FSWatcher | null }> }).repos;
+  expect(entries.size).toBe(1);
+  return [...entries.values()][0];
 }
 
 function nextStatus(service: GitService, cwd: string, predicate: (status: GitStatus | null) => boolean, timeout = 5000): Promise<GitStatus | null> {
@@ -210,6 +217,14 @@ describe('GitService (live)', () => {
     expect(subStatus!.repoRoot).toBe(rootStatus!.repoRoot);
     expect(worktreeStatus).toMatchObject({ branch: 'side', repoRoot: resolve(join(temp, 'wt')) });
 
+    const commands = traceGit(service);
+    const keepWorktree = service.watch(join(temp, 'wt'), () => {});
+    await nextStatus(service, join(temp, 'wt'), () => true);
+    commands.mockClear();
+    await expect(nextStatus(service, join(temp, 'wt', 'sub'), () => true)).resolves.toMatchObject({ branch: 'side' });
+    expect(commands).not.toHaveBeenCalled();
+    keepWorktree();
+
     // Two watchers on one repo share state; after both unsubscribe the entry is released.
     const first = vi.fn();
     const second = vi.fn();
@@ -229,6 +244,9 @@ describe('GitService (live)', () => {
     git(temp, 'init', '-q', '-b', 'main');
     const folders = Array.from({ length: 24 }, (_, index) => join(temp, 'src', String(index)));
     await Promise.all(folders.map((cwd) => mkdir(cwd, { recursive: true })));
+    // On NTFS, src/head/ also matches a lookup for src/HEAD.
+    await mkdir(join(temp, 'src', 'head'));
+    await mkdir(join(folders[0], '.git')); // Empty fixture, not a checkout.
     const commands = traceGit(service);
     const stop = service.watch(temp, () => {});
     const results = await Promise.all(folders.map((cwd) => nextStatus(service, cwd, () => true)));
@@ -236,6 +254,42 @@ describe('GitService (live)', () => {
     await expect(nextStatus(service, join(temp, 'src'), () => true)).resolves.toMatchObject({ branch: 'main' });
     expect(commands.mock.calls.map(([args]) => args[2])).toEqual(['rev-parse', 'status']);
     stop();
+  });
+
+  it('debounces folder discovery and status together across command bursts', async () => {
+    const cwd = join(temp, 'src', 'head', 'nested');
+    await mkdir(cwd, { recursive: true });
+    git(temp, 'init', '-q', '-b', 'main');
+    const seen = vi.fn();
+    service.watch(cwd, seen);
+    await vi.waitFor(() => expect(seen).toHaveBeenCalled(), { timeout: 5000 });
+    const commands = traceGit(service);
+    const resolveRepo = vi.spyOn(service as unknown as { resolveRepo(folder: unknown): Promise<unknown> }, 'resolveRepo');
+    await writeFile(join(cwd, 'new.txt'), 'changed');
+    for (let i = 0; i < 15; i++) service.refresh(cwd);
+    expect(resolveRepo).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(seen).toHaveBeenLastCalledWith(expect.objectContaining({ dirty: true })), { timeout: 5000 });
+    expect(resolveRepo).toHaveBeenCalledTimes(1);
+    expect(commands.mock.calls.map(([args]) => args[2])).toEqual(['status']);
+  });
+
+  it('does not let a replacement subscription join a skipped discovery during cleanup', async () => {
+    git(temp, 'init', '-q', '-b', 'replacement');
+    service.dispose();
+    service = new GitService({ gitPath: 'git' });
+    const core = service as unknown as { launchGit(...args: unknown[]): Promise<void> };
+    const launch = core.launchGit.bind(service);
+    const next = vi.fn();
+    vi.spyOn(core, 'launchGit').mockImplementationOnce((...args) => {
+      const queued = launch(...args);
+      // Join after the cancelled queue item resolves, before its outer promise settles.
+      void queued.then(() => service.watch(temp, next));
+      return queued;
+    });
+    const stop = service.watch(temp, () => {});
+    stop();
+    await vi.waitFor(() => expect(next).toHaveBeenCalledWith(expect.objectContaining({ branch: 'replacement' })), { timeout: 5000 });
+    expect(next).toHaveBeenCalledTimes(1);
   });
 
   it('skips Git in ordinary folders, coalesces nulls, and discovers a new checkout on refresh', async () => {
@@ -295,6 +349,103 @@ describe('GitService (live)', () => {
     await vi.waitFor(() => expect(inner).toHaveBeenLastCalledWith(expect.objectContaining({ branch: 'outer', repoRoot: temp })), { timeout: 5000 });
   });
 
+  it('moves all sibling watches when an equal-length gitfile is retargeted in place', async () => {
+    const one = join(temp, 'one');
+    const two = join(temp, 'two');
+    const sub = join(one, 'sub');
+    await Promise.all([mkdir(sub, { recursive: true }), mkdir(two)]);
+    git(one, 'init', '-q', '-b', 'alpha', '--separate-git-dir', join(temp, 'meta-a'));
+    git(two, 'init', '-q', '-b', 'beta', '--separate-git-dir', join(temp, 'meta-b'));
+    const marker = join(one, '.git');
+    const stamp = new Date('2026-01-01');
+    await utimes(marker, stamp, stamp);
+    const first = vi.fn();
+    const second = vi.fn();
+    service.watch(one, first);
+    service.watch(sub, second);
+    await vi.waitFor(() => expect(second).toHaveBeenCalledWith(expect.objectContaining({ branch: 'alpha' })), { timeout: 5000 });
+    await writeFile(marker, await readFile(join(two, '.git')), { flag: 'r+' });
+    await utimes(marker, stamp, stamp);
+    service.refresh(sub);
+    await vi.waitFor(() => expect(first).toHaveBeenLastCalledWith(expect.objectContaining({ branch: 'beta' })), { timeout: 5000 });
+    expect(onlyRepo(service).gitDir).toBe(join(temp, 'meta-b'));
+    git(one, 'symbolic-ref', 'HEAD', 'refs/heads/gamma');
+    await vi.waitFor(() => expect(second).toHaveBeenLastCalledWith(expect.objectContaining({ branch: 'gamma' })), { timeout: 5000 });
+  });
+
+  it('discards a failed status from the old gitfile when a sibling detects a retarget', async () => {
+    const repo = join(temp, 'repo');
+    const sibling = join(repo, 'src');
+    await mkdir(sibling, { recursive: true });
+    git(repo, 'init', '-q', '-b', 'first', '--separate-git-dir', join(temp, 'first'));
+    const seen = vi.fn();
+    service.watch(repo, seen);
+    await vi.waitFor(() => expect(seen).toHaveBeenCalledWith(expect.objectContaining({ branch: 'first' })), { timeout: 5000 });
+
+    let fail!: (error: Error) => void;
+    const commands = traceGit(service).mockImplementationOnce(() => new Promise<void>((_resolve, reject) => { fail = reject; }));
+    service.refresh(repo);
+    await vi.waitFor(() => expect(commands).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    await rm(join(repo, '.git'));
+    git(repo, 'init', '-q', '-b', 'next', '--separate-git-dir', join(temp, 'next'));
+    const second = vi.fn();
+    service.watch(sibling, second);
+    await vi.waitFor(() => expect(onlyRepo(service).gitDir).toBe(join(temp, 'next')), { timeout: 5000 });
+    fail(new Error('old git dir no longer exists'));
+    await vi.waitFor(() => expect(seen).toHaveBeenLastCalledWith(expect.objectContaining({ branch: 'next' })), { timeout: 5000 });
+    expect(seen).toHaveBeenCalledTimes(2);
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledWith(expect.objectContaining({ branch: 'next' }));
+  });
+
+  it('reacquires repeatedly failed watchers and receives later branch changes', async () => {
+    git(temp, 'init', '-q', '-b', 'initial');
+    const seen = vi.fn();
+    service.watch(temp, seen);
+    await vi.waitFor(() => expect(seen).toHaveBeenCalled(), { timeout: 5000 });
+    for (let i = 0; i < 2; i++) {
+      const old = onlyRepo(service).watcher!;
+      old.emit('error', new Error('lost directory handle'));
+      await vi.waitFor(() => {
+        expect(onlyRepo(service).watcher).not.toBeNull();
+        expect(onlyRepo(service).watcher).not.toBe(old);
+      }, { timeout: 5000 });
+    }
+    git(temp, 'symbolic-ref', 'HEAD', 'refs/heads/recovered');
+    await vi.waitFor(() => expect(seen).toHaveBeenLastCalledWith(expect.objectContaining({ branch: 'recovered' })), { timeout: 5000 });
+  });
+
+  it('keeps discovery and the watcher through a first status timeout', async () => {
+    git(temp, 'init', '-q', '-b', 'timed-out');
+    const sub = join(temp, 'sub');
+    await mkdir(sub);
+    const core = service as unknown as { gitPath: string; timeoutMs: number };
+    const commands = traceGit(service);
+    const run = commands.getMockImplementation()!;
+    // Exercise the real child timeout without relying on Git being slow.
+    commands.mockImplementationOnce(run).mockImplementationOnce((_args, signal, write) => {
+      const { gitPath, timeoutMs } = core;
+      core.gitPath = process.execPath;
+      core.timeoutMs = 50;
+      try {
+        return run.call(service, ['-e', 'setTimeout(() => {}, 5000)'], signal, write);
+      } finally {
+        Object.assign(core, { gitPath, timeoutMs });
+      }
+    });
+    const seen = vi.fn();
+    service.watch(temp, seen);
+    await vi.waitFor(() => expect(seen).toHaveBeenCalledWith(null), { timeout: 5000 });
+    const watcher = onlyRepo(service).watcher;
+    commands.mockClear();
+    await expect(nextStatus(service, sub, () => true)).resolves.toBeNull();
+    expect(commands).not.toHaveBeenCalled();
+    service.refresh(temp);
+    await vi.waitFor(() => expect(seen).toHaveBeenLastCalledWith(expect.objectContaining({ branch: 'timed-out' })), { timeout: 5000 });
+    expect(onlyRepo(service).watcher).toBe(watcher);
+    expect(commands.mock.calls.map(([args]) => args[2])).toEqual(['status']);
+  });
+
   it('lets Git decide the checkout for a path through a junction', async () => {
     const repo = join(temp, 'target');
     const link = join(temp, 'link');
@@ -304,8 +455,15 @@ describe('GitService (live)', () => {
     const cwd = join(link, 'src');
     const root = resolve(git(cwd, 'rev-parse', '--show-toplevel'));
     const commands = traceGit(service);
-    await expect(nextStatus(service, cwd, () => true)).resolves.toMatchObject({ repoRoot: root, branch: 'target' });
+    const seen = vi.fn();
+    service.watch(cwd, seen);
+    await vi.waitFor(() => expect(seen).toHaveBeenCalledWith(expect.objectContaining({ repoRoot: root, branch: 'target' })), { timeout: 5000 });
     expect(commands.mock.calls[0][0].slice(0, 3)).toEqual(['-C', cwd, 'rev-parse']);
+    commands.mockClear();
+    await writeFile(join(cwd, 'new.txt'), 'changed');
+    service.refresh(cwd);
+    await vi.waitFor(() => expect(seen).toHaveBeenLastCalledWith(expect.objectContaining({ dirty: true })), { timeout: 5000 });
+    expect(commands.mock.calls.map(([args]) => args[2])).toEqual(['status']);
   });
 
   it.skipIf(process.platform !== 'win32')('delegates UNC discovery directly to Git', async () => {
