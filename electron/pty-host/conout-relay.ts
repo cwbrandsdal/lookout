@@ -3,8 +3,9 @@
 // Use a single, prestarted relay for Lookout's own synchronous spawns.
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import type { Socket } from 'node:net';
+import { Socket } from 'node:net';
 import { Worker } from 'node:worker_threads';
+import type { PtyLike } from '../../src/shared/pty';
 import { CANCELLED, CONNECTING, PENDING, READY, type RelayRequest } from './conout-channel';
 import type { PtySpawn } from './host-core';
 import type { Logger } from './session';
@@ -31,6 +32,20 @@ const START_TIMEOUT_MS = 1500;
 
 function send(worker: Worker, message: RelayRequest): void {
   worker.postMessage(message);
+}
+
+// In node-pty 1.1.0 the write-only pipe never sees EOF. An explicit kill
+// destroys it, but a natural exit leaves the handle open. Let all existing
+// exit listeners run first. Never call kill on a PID that may have been reused.
+function releaseInputOnExit(pty: PtyLike): void {
+  const input = (pty as { _agent?: { inSocket?: unknown } })._agent?.inSocket;
+  if (!(input instanceof Socket)) return;
+  const subscription = pty.onExit(() => queueMicrotask(() => {
+    subscription.dispose();
+    if (input.destroyed) return;
+    input.once('error', () => {}); // A pending write may fail as the pipe closes.
+    input.destroy();
+  }));
 }
 
 /** @internal A late worker must not open a pipe already given to node-pty. */
@@ -165,7 +180,10 @@ export class ConoutRelay {
       });
       try {
         const pty = spawn(file, args, options);
-        if (current.relay) pty.drainOnClose = current.relay.drain;
+        if (current.relay) {
+          pty.drainOnClose = current.relay.drain;
+          releaseInputOnExit(pty);
+        }
         return pty;
       } catch (error) {
         current.relay?.abort();

@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CANCELLED, CONNECTING, FAILED, PENDING, READY } from './conout-channel';
 import { awaitConnection, ConoutRelay } from './conout-relay';
+import { FakePty } from './test/pty-fixtures';
 
 describe('console relay startup', () => {
   it('cancels an unclaimed request before falling back to the original reader', () => {
@@ -27,6 +28,20 @@ describe('console relay startup', () => {
 
 const entry = new URL('./conout-worker.ts', import.meta.url);
 const makePipe = () => '\\\\.\\pipe\\lookout-test-' + randomUUID();
+
+class Stock {
+  onReady() {}
+  connectSocket() {}
+  dispose() {}
+}
+
+function fakeModule() {
+  return { ConoutConnection: Stock as new (name: string, bundled: boolean) => {
+    onReady(callback: () => void): void;
+    connectSocket(socket: Socket): void;
+    dispose(): void;
+  } };
+}
 
 describe.skipIf(process.platform !== 'win32')('shared ConPTY output relay', () => {
   const pools: ConoutRelay[] = [];
@@ -67,16 +82,7 @@ describe.skipIf(process.platform !== 'win32')('shared ConPTY output relay', () =
   it('aborts a relay and restores the original constructor when spawn throws', async () => {
     const pool = new ConoutRelay(entry, () => {});
     pools.push(pool);
-    class Stock {
-      onReady() {}
-      connectSocket() {}
-      dispose() {}
-    }
-    const mod = { ConoutConnection: Stock as new (name: string, bundled: boolean) => {
-      onReady(callback: () => void): void;
-      connectSocket(socket: Socket): void;
-      dispose(): void;
-    } };
+    const mod = fakeModule();
     const pipe = makePipe();
     const server = createServer((socket) => socket.resume());
     server.listen(pipe);
@@ -96,6 +102,30 @@ describe.skipIf(process.platform !== 'win32')('shared ConPTY output relay', () =
     } finally {
       server.close();
     }
+  });
+
+  it.each([true, false])('releases the input pipe once after other exit listeners run (already closed %s)', async (closed) => {
+    const pool = new ConoutRelay(entry, () => {});
+    pools.push(pool);
+    const mod = fakeModule();
+    const input = new Socket();
+    const destroy = vi.spyOn(input, 'destroy');
+    const pty = Object.assign(new FakePty(), { _agent: { inSocket: input } });
+    vi.spyOn(pool, 'open').mockReturnValue(Object.assign(new Stock(), { abort() {}, drain() {} }));
+    const wrapped = pool.wrap(() => {
+      new mod.ConoutConnection('fake', true);
+      return pty;
+    }, mod);
+    wrapped('cmd', [], { name: 'test', cols: 80, rows: 24, cwd: '.', env: {}, useConpty: true });
+    const observed: Array<[number, boolean]> = [];
+    pty.onExit(({ exitCode }) => observed.push([exitCode, input.destroyed]));
+    if (closed) input.destroy();
+    pty.emitExit(-1);
+    expect(observed).toEqual([[-1, closed]]);
+    await Promise.resolve();
+    expect(input.destroyed).toBe(true);
+    expect(destroy).toHaveBeenCalledOnce();
+    expect(pty.kills).toBe(0);
   });
 
   it('uses the original constructor if the worker cannot open a pipe', () => {
