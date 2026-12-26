@@ -130,8 +130,8 @@ async function writeTempFile(targetPath: string, data: string | Uint8Array): Pro
   }
 }
 
-/** Prepares an independent fsynced temp backup of the current file if it passes `isGood`. */
-async function prepareBackup(path: string, options: WriteFileAtomicOptions): Promise<string | null> {
+/** Read the previous bytes and check they are still safe to back up. */
+async function readBackup(path: string, options: WriteFileAtomicOptions): Promise<Buffer | null> {
   let current: Buffer;
   try {
     current = await withRetry(() => readFile(path));
@@ -145,7 +145,7 @@ async function prepareBackup(path: string, options: WriteFileAtomicOptions): Pro
   if (options.backup === false) return null;
   try {
     if (options.expected === undefined && !(options.isGood ?? defaultIsGood(path))(current.toString('utf8'))) return null;
-    return await writeTempFile(`${path}.bak`, current);
+    return current;
   } catch {
     return null; // Best effort: missing, unreadable or failed backup must not block the save.
   }
@@ -164,22 +164,42 @@ async function fileStamp(path: string): Promise<string | null> {
 
 export async function writeFileAtomic(path: string, data: string | Uint8Array, options: WriteFileAtomicOptions = {}): Promise<void> {
   await enqueueForPath(pathKey(path), async () => {
-    const tmp = await writeTempFile(path, data);
+    // Settings already has the previously validated bytes. Flush them in
+    // parallel but only publish the backup after checking the live file.
+    let staged = options.expected && options.backup !== false
+      ? writeTempFile(`${path}.bak`, options.expected).catch(() => null) : undefined;
+    let tmp: string | undefined;
     try {
-      // An editor can replace settings.json while the temp file is syncing.
-      // Back up the version on disk after that potentially long wait.
+      const primary = await writeTempFile(path, data).catch(async (error: unknown) => {
+        // A speculative backup must not take the last space needed by the save.
+        if (!staged || !['ENOSPC', 'EDQUOT'].includes(errorCode(error) ?? '')) throw error;
+        const backup = await staged;
+        staged = undefined;
+        if (backup) await unlink(backup).catch(() => undefined);
+        return writeTempFile(path, data);
+      });
+      tmp = primary;
       const stamp = options.expected === undefined ? undefined : await withRetry(() => fileStamp(path));
-      const bakTmp = options.backup === false && options.expected === undefined ? null : await prepareBackup(path, options);
-      if (bakTmp) {
-        await withRetry(() => rename(bakTmp, `${path}.bak`)).catch(() => unlink(bakTmp).catch(() => undefined));
+      const current = options.backup === false && options.expected === undefined ? null : await readBackup(path, options);
+      if (current) {
+        const backup = await (staged ?? writeTempFile(`${path}.bak`, current).catch(() => null));
+        staged = undefined;
+        if (backup) {
+          await withRetry(() => rename(backup, `${path}.bak`)).catch(() => unlink(backup).catch(() => undefined));
+        }
       }
       await withRetry(async () => {
         if (stamp !== undefined && await fileStamp(path) !== stamp) throw new FileChangedError('The file changed during the save.');
-        await rename(tmp, path);
+        await rename(primary, path);
       });
     } catch (error) {
-      await unlink(tmp).catch(() => undefined);
+      if (tmp) await unlink(tmp).catch(() => undefined);
       throw error;
+    } finally {
+      if (staged) {
+        const unused = await staged;
+        if (unused) await unlink(unused).catch(() => undefined);
+      }
     }
   });
 }

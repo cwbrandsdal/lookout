@@ -55,11 +55,12 @@ describe('writeFileAtomic', () => {
     expect(await readFile(path + '.bak', 'utf8')).toBe('{"v":2}');
   });
 
-  it('leaves a same-size editor replacement in place when it arrives during backup sync', async () => {
+  it('leaves a same-size editor replacement in place when it arrives during either sync', async () => {
     const path = join(dir, 'settings.json');
     const edit = join(dir, 'editor.tmp');
     const expected = Buffer.from('{"v":1}');
     await writeFile(path, expected);
+    await writeFile(path + '.bak', expected);
     await writeFile(edit, '{"v":2}');
     const handle = await open(path, 'r');
     const prototype = Object.getPrototypeOf(handle) as FileHandle;
@@ -75,6 +76,42 @@ describe('writeFileAtomic', () => {
     } finally {
       hook.mockRestore();
     }
+    expect(await readFile(path, 'utf8')).toBe('{"v":2}');
+    expect(await readFile(path + '.bak')).toEqual(expected);
+    expect((await readdir(dir)).sort()).toEqual(['settings.json', 'settings.json.bak']);
+  });
+
+  it('discards an unused staged backup on failed or missing primary writes', async () => {
+    const path = join(dir, 'settings.json');
+    const expected = Buffer.from('{"v":2}');
+    await writeFile(path + '.bak', '{"v":1}');
+    await expect(writeFileAtomic(path, null as unknown as string, { expected })).rejects.toThrow();
+    expect(await readdir(dir)).toEqual(['settings.json.bak']);
+    await writeFileAtomic(path, '{"v":3}', { expected });
+    expect(await readFile(path, 'utf8')).toBe('{"v":3}');
+    expect(await readFile(path + '.bak', 'utf8')).toBe('{"v":1}');
+    expect((await readdir(dir)).sort()).toEqual(['settings.json', 'settings.json.bak']);
+  });
+
+  it('retries the primary alone when the staged backup competes for disk space', async () => {
+    const path = join(dir, 'settings.json');
+    const expected = Buffer.from('{"v":1}');
+    await writeFile(path, expected);
+    const handle = await open(path, 'r');
+    const prototype = Object.getPrototypeOf(handle) as FileHandle;
+    await handle.close();
+    const write = prototype.writeFile;
+    let attempts = 0;
+    const hook = vi.spyOn(prototype, 'writeFile').mockImplementation(async function (this: FileHandle, data, options) {
+      if (data === '{"v":2}' && !attempts++) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+      return write.call(this, data, options);
+    });
+    try {
+      await writeFileAtomic(path, '{"v":2}', { expected });
+    } finally {
+      hook.mockRestore();
+    }
+    expect(attempts).toBe(2);
     expect(await readFile(path, 'utf8')).toBe('{"v":2}');
     expect(await readFile(path + '.bak')).toEqual(expected);
     expect((await readdir(dir)).sort()).toEqual(['settings.json', 'settings.json.bak']);
