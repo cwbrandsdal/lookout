@@ -1,4 +1,4 @@
-import { Component, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
+import { Component, useEffect, useLayoutEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
 import lookoutLogo from '/app-icon.png';
@@ -22,7 +22,7 @@ export default function App() {
 function useThemeAttribute(): void {
   const appTheme = useApp((state) => state.settings.appTheme);
   const darkTheme = useApp((state) => state.settings.darkTheme);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const apply = () => {
       document.documentElement.dataset.theme = resolveAppTheme(useApp.getState().settings);
       document.documentElement.dataset.darkTheme = darkTheme;

@@ -115,13 +115,14 @@ export async function boot(): Promise<void> {
     },
   });
 
-  terminals.host.onConnected = (isReconnect) => {
-    if (!isReconnect || !Object.keys(getState().runtime).length) {
-      return;
-    }
-    terminals.hostRestarted();
-    pushToast({ tone: 'error', title: 'The terminal host restarted', body: 'Press Enter in a pane to start a new shell.' });
-  };
+  const connected = new Promise<void>((resolve) => {
+    terminals.host.onConnected = (isReconnect) => {
+      resolve();
+      if (!isReconnect || !Object.keys(getState().runtime).length) return;
+      terminals.hostRestarted();
+      pushToast({ tone: 'error', title: 'The terminal host restarted', body: 'Press Enter in a pane to start a new shell.' });
+    };
+  });
   bridge.requestHostPort();
 
   // Renderer reload: reattach to sessions that are still alive.
@@ -207,6 +208,10 @@ export async function boot(): Promise<void> {
       }
     })
     .catch(() => undefined);
+
+  // HostClient drains any queued shell launches before onConnected. Let
+  // ConPTY start in parallel with React layout and WebGL initialization.
+  return connected;
 }
 
 // ---------------------------------------------------------------------------
