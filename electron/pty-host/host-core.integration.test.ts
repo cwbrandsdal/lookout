@@ -7,6 +7,7 @@ import { splitCommandLine } from '../../src/shared/commandline';
 import { FLOW_ACK_BATCH } from '../../src/shared/host-protocol';
 import type { HostToMain, HostToRenderer, SessionInfo } from '../../src/shared/host-protocol';
 import type { PtyLike } from '../../src/shared/pty';
+import { ConoutRelay } from './conout-relay';
 import { FreshEnvironment } from './environment';
 import { PtyHost } from './host-core';
 import type { WindowPort } from './host-core';
@@ -139,12 +140,15 @@ interface Harness {
 }
 
 const hosts: PtyHost[] = [];
+const relays: ConoutRelay[] = [];
 afterEach(async () => {
   await Promise.all(hosts.splice(0).map((host) => host.dispose()));
+  await Promise.all(relays.splice(0).map((relay) => relay.dispose()));
 });
 
-function harness(): Harness {
+function harness(relay?: ConoutRelay): Harness {
   const nodePty = require('node-pty') as typeof import('node-pty');
+  const spawn = relay ? relay.wrap(nodePty.spawn, require('node-pty/lib/windowsConoutConnection')) : nodePty.spawn;
   const environment = new FreshEnvironment();
   const main: HostToMain[] = [];
   const stats: FlowStats[] = [];
@@ -152,11 +156,11 @@ function harness(): Harness {
   const host = new PtyHost({
     postToMain: (message) => main.push(message),
     spawn: (file, args, options) => {
-      const pty = nodePty.spawn(file, args, options);
+      const pty = spawn(file, args, options);
       const entry: FlowStats = { pauses: 0, resumes: 0, paused: false };
       stats.push(entry);
-      const pause = pty.pause.bind(pty);
-      const resume = pty.resume.bind(pty);
+      const pause = pty.pause!.bind(pty);
+      const resume = pty.resume!.bind(pty);
       pty.pause = () => { entry.pauses += 1; entry.paused = true; pause(); };
       pty.resume = () => { entry.resumes += 1; entry.paused = false; resume(); };
       return pty satisfies PtyLike;
@@ -321,6 +325,47 @@ describe.skipIf(!windows)('pty host with real node-pty (cmd.exe /d /q)', () => {
     expect(buffer).toMatchObject({ paneId: 'pane-1', ownerWindowId: 'w1' });
     expect(buffer?.data).toContain('serialize-marker');
   }, 60_000);
+
+  it('keeps relay backpressure local and releases every pipe on exit', async () => {
+    const relay = new ConoutRelay(new URL('./conout-worker.ts', import.meta.url), () => {});
+    relays.push(relay);
+    const h = harness(relay);
+    const bulk = h.connect('bulk');
+    const peer = h.connect('interactive');
+    await h.startShell(bulk);
+    await h.startShell(peer);
+    expect(relay.activeCount).toBe(2);
+
+    bulk.holdAcks = true;
+    bulk.type('for /L %i in (1,1,30000) do @echo line%i');
+    bulk.type('echo bulk-done');
+    await until(() => h.stats[0].paused, 10_000, 'bulk paused');
+    peer.type('echo peer-responsive');
+    await until(() => peer.hasLine('peer-responsive'), 5_000, 'peer response');
+    expect(h.stats[0].paused).toBe(true);
+
+    bulk.holdAcks = false;
+    bulk.releaseAcks();
+    await until(() => bulk.hasLine('bulk-done'), 30_000, 'bulk complete');
+    const lines = bulk.lines().filter((line) => /^line\d+$/.test(line.trim()));
+    expect(lines.length).toBe(30_000);
+    expect(lines.every((line, i) => line.trim() === 'line' + (i + 1))).toBe(true);
+    bulk.type('exit 7');
+    await until(() => bulk.exitCode !== null, 10_000, 'natural exit');
+    expect(bulk.exitCode).toBe(7);
+    await until(() => relay.activeCount === 1, 5_000, 'first pipe closed');
+    peer.type('echo peer-alive');
+    await until(() => peer.hasLine('peer-alive'), 5_000, 'peer still alive');
+    // Explicit close must still drain when the renderer stops acknowledging output.
+    peer.holdAcks = true;
+    peer.type('for /L %i in (1,1,40000) do @echo paused%i');
+    await until(() => h.stats[1].paused, 10_000, 'peer paused');
+    peer.send({ type: 'kill', sessionId: peer.sessionId });
+    await until(() => peer.exitCode !== null, 10_000, 'killed exit');
+    expect(h.stats[1].paused).toBe(false);
+    await until(() => relay.activeCount === 0, 5_000, 'last pipe closed');
+    expect(h.host.sessionIds).toEqual([]);
+  }, 90_000);
 
   it('pauses and resumes a flood without losing data', async () => {
     const h = harness();

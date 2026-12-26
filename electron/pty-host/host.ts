@@ -6,6 +6,7 @@ import type { MessagePortMain } from 'electron';
 import path from 'node:path';
 import * as nodePty from 'node-pty';
 import type { HostToMain } from '../../src/shared/host-protocol';
+import { withConoutRelay } from './conout-relay';
 import { FreshEnvironment, loadEnvironmentReader } from './environment';
 import { startHandoffServer } from './handoff-server';
 import { PtyHost } from './host-core';
@@ -64,7 +65,7 @@ if (!readRegistry) environment.prime();
 
 const host = new PtyHost({
   postToMain,
-  spawn: (file, args, options) => nodePty.spawn(file, args, options),
+  spawn: withConoutRelay(nodePty.spawn, path.join(__dirname, 'conout-worker.cjs'), log),
   buildLaunch: buildShellLaunch,
   startHandoff: startHandoffServer,
   readEnvironment: () => environment.get(),

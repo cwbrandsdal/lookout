@@ -130,6 +130,7 @@ export class Session {
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private inputQueue: string[] = [];
   private inputTimer: ReturnType<typeof setTimeout> | null = null;
+  private closing = false;
   private killPromise: Promise<void> | null = null;
   private killTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -386,6 +387,13 @@ export class Session {
       if (this.exited) {
         return;
       }
+      this.closing = true;
+      this.updatePause();
+      try {
+        this.pty.drainOnClose?.();
+      } catch (error) {
+        this.log('warn', `Session ${this.id}: draining output failed: ${describeError(error)}`);
+      }
       try {
         await this.killTree(this.pty.pid);
       } catch (error) {
@@ -562,7 +570,7 @@ export class Session {
     } else if (this.mirrorPaused && this.mirrorPending < MIRROR_LOW_WATERMARK) {
       this.mirrorPaused = false;
     }
-    const pause = this.rendererPaused || this.mirrorPaused;
+    const pause = !this.closing && (this.rendererPaused || this.mirrorPaused);
     if (pause === this.ptyPaused || this.exited) {
       return;
     }

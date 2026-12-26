@@ -11,6 +11,8 @@ export interface PtyLike {
   write(data: string): void;
   resize(cols: number, rows: number): void;
   kill(): void;
+  /** Continue draining a paused console while it is being explicitly closed. */
+  drainOnClose?(): void;
   pause?(): void;
   resume?(): void;
 }

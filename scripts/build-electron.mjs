@@ -11,6 +11,7 @@ const sharedOptions = {
     'auto-updater': 'electron-updater',
     preload: 'electron/preload.ts',
     'pty-host': 'electron/pty-host/host.ts',
+    'conout-worker': 'electron/pty-host/conout-worker.ts',
   },
   external: ['electron', 'node-pty'],
   format: 'cjs',
