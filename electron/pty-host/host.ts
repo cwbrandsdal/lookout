@@ -3,9 +3,10 @@
 // each window's renderer gets its own MessagePort via `connect-window`.
 
 import type { MessagePortMain } from 'electron';
+import path from 'node:path';
 import * as nodePty from 'node-pty';
 import type { HostToMain } from '../../src/shared/host-protocol';
-import { FreshEnvironment } from './environment';
+import { FreshEnvironment, loadEnvironmentReader } from './environment';
 import { startHandoffServer } from './handoff-server';
 import { PtyHost } from './host-core';
 import type { LogLevel, WindowPort } from './host-core';
@@ -56,8 +57,10 @@ function adaptPort(port: MessagePortMain): WindowPort {
   };
 }
 
-const environment = new FreshEnvironment({ log });
-environment.prime();
+const readRegistry = loadEnvironmentReader(path.resolve(__dirname, '..'));
+const environment = new FreshEnvironment({ log, readRegistry });
+// Only the slower command-line fallback needs an early read.
+if (!readRegistry) environment.prime();
 
 const host = new PtyHost({
   postToMain,

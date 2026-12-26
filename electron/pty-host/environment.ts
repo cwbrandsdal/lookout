@@ -3,6 +3,7 @@
 // tabs see PATH (and other) changes made after Lookout started.
 
 import { execFile } from 'node:child_process';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 
 export type Environment = Record<string, string>;
@@ -33,7 +34,7 @@ const LOGON_VARIABLES = new Set([
   'sessionname',
 ]);
 
-const DEFAULT_TTL_MS = 2_000;
+const PREFETCH_TTL_MS = 2_000;
 const DEFAULT_READ_TIMEOUT_MS = 1_500;
 const REG_TIMEOUT_MS = 5_000;
 
@@ -41,6 +42,23 @@ export interface RegistryValue {
   name: string;
   type: 'REG_SZ' | 'REG_EXPAND_SZ';
   value: string;
+}
+
+type RegistryReader = () => Promise<{ system: RegistryValue[]; user: RegistryValue[] }>;
+
+/** Optional for development builds. Never search PATH or the current shell directory for native code. */
+export function loadEnvironmentReader(appRoot: string): RegistryReader | undefined {
+  if (process.platform !== 'win32') return undefined;
+  const directory = path.basename(appRoot) === 'app.asar'
+    ? path.join(process.resourcesPath, 'native')
+    : path.join(appRoot, 'native', 'environment', 'build', 'Release');
+  const file = path.join(directory, 'lookout_environment.node');
+  try {
+    const addon = createRequire(file)(file) as { readEnvironment?: RegistryReader };
+    return typeof addon.readEnvironment === 'function' ? addon.readEnvironment : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // `    Name    REG_TYPE    value` (the value part is absent for empty strings).
@@ -148,11 +166,13 @@ export function mergeEnvironment(
     // Plain strings first, so expandable values can reference any of them.
     for (const pass of ['REG_SZ', 'REG_EXPAND_SZ'] as const) {
       for (const entry of values) {
-        if (entry.type !== pass || LOGON_VARIABLES.has(entry.name.toLowerCase())) {
+        if (entry.type !== pass) continue;
+        const name = entry.name.toLowerCase();
+        if (LOGON_VARIABLES.has(name)) {
           continue;
         }
         const value = pass === 'REG_EXPAND_SZ' ? expandRegistryValue(entry.value, lookup) : entry.value;
-        if (entry.name.toLowerCase() === 'path') {
+        if (name === 'path') {
           paths[hive] = value;
           if (hive === 0) {
             builder.set(entry.name, value);
@@ -222,7 +242,9 @@ function copyDefined(env: Record<string, string | undefined>): Environment {
 }
 
 export interface FreshEnvironmentOptions {
-  /** How long a read counts as fresh, so a burst of spawns (restoring a window) shares one read. */
+  /** Native reader when installed. reg.exe remains available on load or read failure. */
+  readRegistry?: RegistryReader;
+  /** Optional cache age. By default only concurrent requests share a read. */
   ttlMs?: number;
   /** How long a spawn may wait for a registry read before it falls back to the last good environment. */
   readTimeoutMs?: number;
@@ -243,7 +265,8 @@ export interface FreshEnvironmentOptions {
  * slow read is still running do not wait on it again.
  */
 export class FreshEnvironment {
-  private cache: { env: Environment; at: number } | null = null;
+  private cache: { env: Environment; at: number; unclaimed: boolean } | null = null;
+  private readonly readRegistry?: RegistryReader;
   private inflight: Promise<Environment | null> | null = null;
   /** `inflight` raced against `readTimeoutMs`, shared by every spawn waiting on that read. */
   private bounded: Promise<Environment | null> | null = null;
@@ -255,7 +278,8 @@ export class FreshEnvironment {
   private readonly now: () => number;
 
   constructor(options: FreshEnvironmentOptions = {}) {
-    this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
+    this.readRegistry = options.readRegistry;
+    this.ttlMs = options.ttlMs ?? 0;
     this.readTimeoutMs = options.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
     this.query = options.query ?? ((key) => queryRegistryKey(key));
     this.baseEnvironment = options.baseEnvironment ?? processEnvironment;
@@ -269,11 +293,19 @@ export class FreshEnvironment {
   }
 
   async get(): Promise<Environment> {
-    if (this.cache && this.now() - this.cache.at <= this.ttlMs) {
-      return { ...this.cache.env };
+    // Use a completed prefetch (or a late read after timeout) once. A new
+    // sequential launch, even within the same millisecond, reads current PATH.
+    const cache = this.cache;
+    if (cache) {
+      const ageLimit = this.ttlMs || (cache.unclaimed ? PREFETCH_TTL_MS : 0);
+      if (ageLimit > 0 && this.now() - cache.at <= ageLimit) {
+        cache.unclaimed = false;
+        return { ...cache.env };
+      }
     }
     const env = await this.readBounded();
     if (env) {
+      if (this.cache?.env === env) this.cache.unclaimed = false;
       return { ...env };
     }
     return this.cache ? { ...this.cache.env } : copyDefined(this.baseEnvironment());
@@ -305,7 +337,7 @@ export class FreshEnvironment {
     if (!this.inflight) {
       this.inflight = this.read()
         .then((env) => {
-          this.cache = { env, at: this.now() };
+          this.cache = { env, at: this.now(), unclaimed: true };
           return env;
         }, (error: unknown) => {
           this.log('warn', `Could not read the system environment: ${error instanceof Error ? error.message : String(error)}`);
@@ -319,6 +351,14 @@ export class FreshEnvironment {
   }
 
   private async read(): Promise<Environment> {
+    if (this.readRegistry) {
+      try {
+        const { system, user } = await this.readRegistry();
+        if (system.length) return mergeEnvironment(this.baseEnvironment(), system, user);
+      } catch {
+        // Fall through to the existing UTF-8 reg.exe path without logging values.
+      }
+    }
     const [systemOutput, userOutput] = await Promise.all([
       this.query(SYSTEM_ENVIRONMENT_KEY),
       // A missing user environment key is unusual but valid.

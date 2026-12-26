@@ -30,3 +30,20 @@ if ($LASTEXITCODE -ne 0) { throw 'Native handoff CMake configuration failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Native handoff compilation failed.' }
 Copy-Item -LiteralPath $conpty -Destination (Join-Path $bin 'conpty.dll') -Force
 Write-Host "Native handoff binaries: $bin"
+
+# The utility process uses a small Node-API addon to read Windows environment
+# values off its event loop. The ABI is shared by Node and Electron.
+$registry = Join-Path $repo 'native\environment'
+$nodeGyp = Join-Path $repo 'node_modules\node-gyp\bin\node-gyp.js'
+& node $nodeGyp rebuild "--directory=$registry" --arch=x64
+if ($LASTEXITCODE -ne 0) { throw 'Native environment reader compilation failed.' }
+$testDir = Join-Path $registry 'build'
+Push-Location -LiteralPath $testDir
+try {
+  & cl.exe /nologo /std:c++17 /EHsc /W4 /WX /utf-8 /MT /Fe:registry-test.exe (Join-Path $registry 'registry.test.cpp') Advapi32.lib
+  if ($LASTEXITCODE -ne 0) { throw 'Native environment test compilation failed.' }
+  & (Join-Path $testDir 'registry-test.exe')
+  if ($LASTEXITCODE -ne 0) { throw 'Native environment tests failed.' }
+} finally {
+  Pop-Location
+}
