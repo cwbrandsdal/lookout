@@ -154,6 +154,21 @@ describe('StateStore', () => {
     expect(reopened.get().recentDirectories).toEqual(['D:\\Work']);
   });
 
+  it.each([true, false])('does not authorize pruning for an unreadable primary (backup=%s)', async (backup) => {
+    const primary = join(dir, 'state.json');
+    await mkdir(primary); // A directory cannot be read as a state file.
+    const win = windowSpec('w1', [tab('t1', ['old'])]);
+    if (backup) await writeFile(primary + '.bak', JSON.stringify({ windows: [win] }));
+    const store = await open();
+    if (backup) store.setWindow(store.get().windows[0]);
+    expect(await store.flush()).toBe(false);
+    await rm(primary, { recursive: true });
+    expect(await store.flush()).toBe(false);
+    store.addRecentDirectory('new');
+    expect(await store.flush()).toBe(true);
+    expect((await readState()).recentDirectories).toEqual(['new']);
+  });
+
   it.each(['missing', 'corrupt', 'non-object'])('repairs a %s primary on flush even if the layout is unchanged', async (condition) => {
     const win = windowSpec('w1', [tab('t1', ['p1'])]);
     const saved = JSON.stringify({ version: 2, windows: [win], firstRunComplete: true, workspaces: [], recentDirectories: [], closedTabs: [] });

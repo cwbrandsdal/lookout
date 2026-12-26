@@ -407,6 +407,9 @@ export class StateStore {
     // A no-op layout update after recovery must still recreate the primary.
     // Leave an inaccessible primary alone until there is an actual change.
     if (read.source === 'backup' && (!read.error || read.corruptPath)) store.dirty = true;
+    // An unreadable primary can still refer to buffers outside the backup.
+    // A no-op flush must not authorize pruning until a real save succeeds.
+    if (read.error && !read.corruptPath) store.saving = Promise.resolve(false);
     // Persist repaired layouts before writing buffers under newly assigned ids.
     if (read.source === 'primary' && isObj(read.value) && Array.isArray(read.value.windows)
       && !isDeepStrictEqual(read.value.windows, state.windows)) store.dirty = true;
@@ -555,7 +558,7 @@ export class StateStore {
     this.commit({ ...this.state, firstRunComplete: true }, 'firstRunComplete');
   }
 
-  /** Resolves false on write failure. Keep the previous layout and its buffers usable. */
+  /** Resolves false if the primary is inaccessible or a write failed. Keep its buffers usable. */
   flush(): Promise<boolean> {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
