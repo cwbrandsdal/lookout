@@ -47,3 +47,27 @@ try {
 } finally {
   Pop-Location
 }
+
+# Backport the native handle-table lock to the synchronous node-pty API.
+# Patch a generated copy only. Node-pty prefers build/Release, where its
+# postinstall also puts the matching conpty.dll and OpenConsole.exe.
+$pty = Join-Path $repo 'node_modules\node-pty'
+$shim = Join-Path $repo 'native\conpty'
+$generated = Join-Path $shim 'generated'
+$sourceFile = Join-Path $pty 'src\win\conpty.cc'
+$sourceHash = & node -p "require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync(process.argv[1])).digest('hex')" $sourceFile
+if ((Get-Content -Raw -LiteralPath (Join-Path $pty 'package.json') | ConvertFrom-Json).version -ne '1.1.0' -or
+    $sourceHash -ne '52c893b689ab3210c0961e2a6aa805a82350003767b21069b164926b5becd4e2') {
+  throw 'The node-pty source changed. Review the ConPTY lock patch before packaging.'
+}
+New-Item -ItemType Directory -Force -Path $generated | Out-Null
+Copy-Item -LiteralPath $sourceFile -Destination (Join-Path $generated 'conpty.cc') -Force
+& git -C $repo -c core.autocrlf=false apply --no-index --directory=native/conpty/generated native/conpty/node-pty-1.1.0.patch
+if ($LASTEXITCODE -ne 0) { throw 'ConPTY lock patch failed.' }
+& node $nodeGyp rebuild "--directory=$shim" --arch=x64
+if ($LASTEXITCODE -ne 0) { throw 'ConPTY bridge compilation failed.' }
+$runtime = Join-Path $pty 'build\Release'
+foreach ($file in 'conpty.dll', 'OpenConsole.exe') {
+  if (!(Test-Path -LiteralPath (Join-Path $runtime "conpty\$file"))) { throw "Missing node-pty runtime: $file. Run npm ci." }
+}
+Copy-Item -LiteralPath (Join-Path $shim 'build\Release\conpty.node') -Destination $runtime -Force

@@ -216,13 +216,13 @@ export class PtyHost {
     for (const connection of [...this.windows.values()]) {
       this.closeConnection(connection);
     }
-    // Final quit has a bounded deadline. Start all remaining tree cleanups
-    // now, joining any already in flight via Session.kill's shared promise.
     const pending = [...this.pendingKills, ...this.sessions.values()];
     this.sessions.clear();
-    // A serialize request accepted before kill-all already queued its cut.
-    // Reap trees while the mirrors drain and send replies before the final ACK.
-    await Promise.allSettled([...this.pendingShutdownWork, ...pending.map((session) => session.kill())]);
+    // Reply to all accepted captures before starting native teardown. A
+    // failure in a console driver must not discard every pane's history.
+    if (this.pendingShutdownWork.size) await Promise.allSettled(this.pendingShutdownWork);
+    // Join any tree cleanup already in flight via Session.kill's shared promise.
+    await Promise.allSettled(pending.map((session) => session.kill()));
     for (const session of pending) session.dispose();
     this.pendingKills.clear();
   }

@@ -135,6 +135,8 @@ async function verifyPackage() {
     const { join } = process.getBuiltinModule('node:path');
     const { existsSync } = process.getBuiltinModule('node:fs');
     const load = createRequire(join(app.getAppPath(), 'dist-electron', 'main.cjs'));
+    const conpty = load('node-pty/lib/utils').loadNativeModule('conpty');
+    if (conpty.dir !== '../build/Release/') throw new Error('Expected the synchronized ConPTY bridge');
     const { autoUpdater } = load('./auto-updater.cjs');
     for (const method of ['checkForUpdates', 'downloadUpdate', 'quitAndInstall']) {
       if (typeof autoUpdater[method] !== 'function') throw new Error('Missing updater method ' + method);

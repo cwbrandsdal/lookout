@@ -1,0 +1,117 @@
+--- a/conpty.cc
++++ b/conpty.cc
+@@ -17,6 +17,7 @@
+ #include <sstream>
+ #include <iostream>
+ #include <string>
++#include <mutex>
+ #include <thread>
+ #include <vector>
+ #include <Windows.h>
+@@ -44,19 +45,21 @@ struct pty_baton {
+   HANDLE hOut;
+   HPCON hpc;
+
+-  HANDLE hShell;
++  HANDLE hShell = nullptr;
+
+   pty_baton(int _id, HANDLE _hIn, HANDLE _hOut, HPCON _hpc) : id(_id), hIn(_hIn), hOut(_hOut), hpc(_hpc) {};
+ };
+
+ static std::vector<std::unique_ptr<pty_baton>> ptyHandles;
++static std::mutex ptyHandlesMutex;
+ static volatile LONG ptyCounter;
+
+-static pty_baton* get_pty_baton(int id) {
++// Callers must hold the lock across lookup and use of the returned pointer.
++static pty_baton* get_pty_baton(const std::lock_guard<std::mutex>&, int id) {
+   auto it = std::find_if(ptyHandles.begin(), ptyHandles.end(), [id](const auto& ptyHandle) {
+     return ptyHandle->id == id;
+   });
+-  if (it != ptyHandles.end()) {
++  if (it != ptyHandles.end() && (*it)->hpc != nullptr) {
+     return it->get();
+   }
+   return nullptr;
+@@ -99,11 +102,12 @@ void SetupExitCallback(Napi::Env env, Napi::Function cb, pty_baton* baton) {
+     ExitEvent *exit_event = new ExitEvent;
+     // Wait for process to complete.
+     WaitForSingleObject(baton->hShell, INFINITE);
+-    // Get process exit code.
+-    GetExitCodeProcess(baton->hShell, (LPDWORD)(&exit_event->exit_code));
+-    // Clean up handles
+-    CloseHandle(baton->hShell);
+-    assert(remove_pty_baton(baton->id));
++    {
++      std::lock_guard<std::mutex> lock(ptyHandlesMutex);
++      GetExitCodeProcess(baton->hShell, (LPDWORD)(&exit_event->exit_code));
++      CloseHandle(baton->hShell);
++      remove_pty_baton(baton->id);
++    }
+
+     auto status = tsfn.BlockingCall(exit_event, callback); // In main thread
+     switch (status) {
+@@ -301,6 +305,7 @@ static Napi::Value PtyStartProcess(const Napi::CallbackInfo& info) {
+     // We were able to instantiate a conpty
+     const int ptyId = InterlockedIncrement(&ptyCounter);
+     marshal.Set("pty", Napi::Number::New(env, ptyId));
++    std::lock_guard<std::mutex> lock(ptyHandlesMutex);
+     ptyHandles.emplace_back(
+         std::make_unique<pty_baton>(ptyId, hIn, hOut, hpc));
+   } else {
+@@ -351,7 +356,12 @@ static Napi::Value PtyConnect(const Napi::CallbackInfo& info) {
+   Napi::Function exitCallback = info[5].As<Napi::Function>();
+
+   // Fetch pty handle from ID and start process
+-  pty_baton* handle = get_pty_baton(id);
++  // This handle has no exit waiter until SetupExitCallback below.
++  pty_baton* handle;
++  {
++    std::lock_guard<std::mutex> lock(ptyHandlesMutex);
++    handle = get_pty_baton(lock, id);
++  }
+   if (!handle) {
+     throw Napi::Error::New(env, "Invalid pty handle");
+   }
+@@ -472,7 +482,8 @@ static Napi::Value PtyResize(const Napi::CallbackInfo& info) {
+   SHORT rows = static_cast<SHORT>(info[2].As<Napi::Number>().Uint32Value());
+   const bool useConptyDll = info[3].As<Napi::Boolean>().Value();
+
+-  const pty_baton* handle = get_pty_baton(id);
++  std::lock_guard<std::mutex> lock(ptyHandlesMutex);
++  pty_baton* handle = get_pty_baton(lock, id);
+
+   if (handle != nullptr) {
+     HANDLE hLibrary = LoadConptyDll(info, useConptyDll);
+@@ -513,7 +524,8 @@ static Napi::Value PtyClear(const Napi::CallbackInfo& info) {
+     return env.Undefined();
+   }
+
+-  const pty_baton* handle = get_pty_baton(id);
++  std::lock_guard<std::mutex> lock(ptyHandlesMutex);
++  pty_baton* handle = get_pty_baton(lock, id);
+
+   if (handle != nullptr) {
+     HANDLE hLibrary = LoadConptyDll(info, useConptyDll);
+@@ -544,7 +556,8 @@ static Napi::Value PtyKill(const Napi::CallbackInfo& info) {
+   int id = info[0].As<Napi::Number>().Int32Value();
+   const bool useConptyDll = info[1].As<Napi::Boolean>().Value();
+
+-  const pty_baton* handle = get_pty_baton(id);
++  std::lock_guard<std::mutex> lock(ptyHandlesMutex);
++  pty_baton* handle = get_pty_baton(lock, id);
+
+   if (handle != nullptr) {
+     HANDLE hLibrary = LoadConptyDll(info, useConptyDll);
+@@ -557,9 +570,10 @@ static Napi::Value PtyKill(const Napi::CallbackInfo& info) {
+       if (pfnClosePseudoConsole)
+       {
+         pfnClosePseudoConsole(handle->hpc);
++        handle->hpc = nullptr;
+       }
+     }
+-    if (useConptyDll) {
++    if (useConptyDll && handle->hShell != nullptr) {
+       TerminateProcess(handle->hShell, 1);
+     }
+   }

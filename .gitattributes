@@ -3,3 +3,4 @@
 # CRLF (resources/shell-integration/lookout.bash is Git Bash's --init-file).
 *.bash text eol=lf
 *.sh text eol=lf
+*.patch text eol=lf

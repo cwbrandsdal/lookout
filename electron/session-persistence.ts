@@ -110,8 +110,7 @@ export class SessionPersistence {
   }
 
   async shutdown(open: WindowSpec[], moved: readonly string[] = []): Promise<void> {
-    // All closes must have posted their captures before kill-all. Do not
-    // wait for replies, which can overlap process cleanup.
+    // All closes must have posted their captures before kill-all.
     const pending = this.pendingPolicy();
     if (pending) await pending;
     if (moved.length) {
@@ -127,9 +126,9 @@ export class SessionPersistence {
       }
     }
 
-    // capture() posts synchronously on the same FIFO as kill-all. The host
-    // protects accepted cuts, including those from earlier tray closes, so
-    // tree cleanup can run alongside parsing, serialization and disk I/O.
+    // capture() posts on the same FIFO as kill-all. The host replies to
+    // accepted captures (including tray closes) before starting shutdown
+    // cleanup, which can still run alongside the writes to disk.
     const captured = this.capture(retained.filter((spec) => !this.closing.has(spec.id)));
     const saved = this.save(captured);
     await Promise.all([saved, this.host.killAll()]);

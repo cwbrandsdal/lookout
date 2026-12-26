@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -202,7 +203,7 @@ function harness(relay?: ConoutRelay): Harness {
         message.type === 'create-result' && message.requestId === requestId), 20_000, 'create-result');
       if (!reply.ok) throw new Error(reply.error);
       await until(() => renderer.sessionId, 5_000, 'session id');
-      const marker = `ready-${requests}`;
+      const marker = `ready-${requestId}`;
       renderer.type(`echo ${marker}`);
       await until(() => renderer.hasLine(marker), 20_000, 'shell ready');
       return reply.session;
@@ -329,6 +330,27 @@ describe.skipIf(!windows)('pty host with real node-pty (cmd.exe /d /q)', () => {
     const buffer = result.buffers.find((entry) => entry.sessionId === sessionId);
     expect(buffer).toMatchObject({ paneId: 'pane-1', ownerWindowId: 'w1' });
     expect(buffer?.data).toContain('serialize-marker');
+  }, 60_000);
+
+  // The stock v1.1.0 addon races concurrent exits. Only stress the bridge
+  // after build:native has installed our synchronized version.
+  it.skipIf(!existsSync('native/conpty/build/Release/conpty.node'))('captures all panes before concurrent ConPTY shutdown', async () => {
+    expect(require('node-pty/lib/utils').loadNativeModule('conpty').dir).toBe('../build/Release/');
+    const relay = new ConoutRelay(new URL('./conout-worker.ts', import.meta.url), () => {});
+    relays.push(relay);
+    const h = harness(relay);
+    const shells = await Promise.all(Array.from({ length: 16 }, (_, i) => h.startShell(h.connect('window-' + i))));
+    const exits = new Set<string>();
+    for (const { sessionId } of shells) h.host.getSession(sessionId)!.pty.onExit(() => exits.add(sessionId));
+    const saved = h.mainRequest({ type: 'serialize' }, 'serialize-result');
+    const stopped = h.mainRequest({ type: 'kill-all' }, 'kill-all-result');
+    const [{ buffers }, ack] = await Promise.all([saved, stopped]);
+    expect(buffers).toHaveLength(shells.length);
+    for (const [i, session] of shells.entries()) {
+      expect(buffers.find((entry) => entry.sessionId === session.sessionId)?.data).toContain('ready-create-' + (i + 1));
+    }
+    expect(h.main.at(-1)).toBe(ack);
+    await until(() => exits.size === shells.length && !relay.activeCount, 10_000, 'all consoles and pipes closed');
   }, 60_000);
 
   it('keeps relay backpressure local and releases every pipe on exit', async () => {

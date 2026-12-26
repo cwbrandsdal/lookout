@@ -696,8 +696,11 @@ describe('PtyHost robustness', () => {
     expect(buffers).toEqual([{ paneId: 'pane-1', sessionId, ownerWindowId: 'w', data: 'keep this' }]);
   });
 
-  it.each(['attached', 'detached', 'retired'])('reaps a %s shell while preserving both cuts before acknowledging quit', async (mode) => {
-    const h = harness();
+  it.each(['attached', 'detached', 'retired'])('posts both snapshots before quit starts cleanup of a %s shell', async (mode) => {
+    let postedAtKill = -1;
+    const h = harness({ killTree: async () => {
+      postedAtKill = h.main.filter((event) => event.type === 'serialize-result').length;
+    } });
     const port = h.connect('w');
     const { sessionId, pid } = await h.create(port);
     if (mode === 'detached') port.remoteClose();
@@ -708,10 +711,12 @@ describe('PtyHost robustness', () => {
     h.ptys[0].emitData(' after');
     if (mode === 'retired') port.send({ type: 'kill', sessionId });
     const stopped = h.mainRequest({ type: 'kill-all' }, 'kill-all-result');
-    expect(h.killedTrees).toEqual([pid]);
+    expect(h.killedTrees).toEqual(mode === 'retired' ? [pid] : []);
     expect(h.main.some((m) => m.type === 'serialize-result')).toBe(false);
-    h.ptys[0].emitExit(5);
+    if (mode === 'retired') h.ptys[0].emitExit(5);
     const [a, b, ack] = await Promise.all([first, second, stopped]);
+    expect(postedAtKill).toBe(mode === 'retired' ? 0 : 2);
+    expect(h.killedTrees).toEqual([pid]);
     expect(a.buffers[0].data).toBe('one');
     expect(b.buffers[0].data).toBe('one two');
     expect(h.main.at(-1)).toBe(ack);
@@ -743,9 +748,10 @@ describe('PtyHost robustness', () => {
       await vi.advanceTimersByTimeAsync(SERIALIZE_TIMEOUT_MS - Math.max(0, delay ?? 0) - 1);
       h.host.handleMainMessage({ type: 'kill-all', requestId: 'quit' });
       await vi.advanceTimersByTimeAsync(0);
-      expect(h.killedTrees).toEqual([stuck.pid, healthy.pid]);
+      expect(h.killedTrees).toEqual([]);
       expect(h.main.some((m) => m.type === 'kill-all-result')).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
+      expect(h.killedTrees).toEqual([stuck.pid, healthy.pid]);
       expect(h.main.slice(-2)).toMatchObject([
         { type: 'serialize-result', buffers: [{ paneId: 'pane-2', data: 'fresh' }] },
         { type: 'kill-all-result' },
