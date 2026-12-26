@@ -89,7 +89,7 @@ interface PaneTerminal {
   pendingPresentation?: Pick<PaneRuntime, 'title' | 'progress'>;
   stickyDirty: boolean;
   presentationScheduled: boolean;
-  draining: boolean;
+  pendingDrains: number;
   // Invalidates pending restores and launches when a pane restarts.
   generation: number;
   adopting?: string;
@@ -278,7 +278,7 @@ export class TerminalManager {
       lastSticky: null,
       stickyDirty: false,
       presentationScheduled: false,
-      draining: false,
+      pendingDrains: 0,
       generation: 0,
       exited: false,
       startedAt: Date.now(),
@@ -549,20 +549,20 @@ export class TerminalManager {
   // ---------------------------------------------------------------------------
 
   private queueTitle(pane: PaneTerminal, title: string): void {
-    if (pane.draining) return;
+    if (pane.pendingDrains) return;
     (pane.pendingPresentation ??= {}).title = title;
     this.schedulePresentationFlush(pane);
   }
 
   private queueProgress(pane: PaneTerminal, progress: PaneRuntime['progress']): void {
     // The final write can still be queued when the exit message arrives.
-    if (pane.draining || pane.exited) return;
+    if (pane.pendingDrains || pane.exited) return;
     (pane.pendingPresentation ??= {}).progress = progress;
     this.schedulePresentationFlush(pane);
   }
 
   private queueSticky(pane: PaneTerminal): void {
-    if (!pane.stickyListeners.size || pane.stickyDirty || pane.draining) return;
+    if (!pane.stickyListeners.size || pane.stickyDirty || pane.pendingDrains) return;
     pane.stickyDirty = true;
     this.schedulePresentationFlush(pane);
   }
@@ -575,12 +575,22 @@ export class TerminalManager {
     pane.presentationScheduled = true;
     queueMicrotask(() => {
       pane.presentationScheduled = false;
-      if (this.panes.get(pane.paneId) !== pane || pane.draining) return;
+      if (this.panes.get(pane.paneId) !== pane || pane.pendingDrains) return;
       this.flushPendingPresentation(pane);
       if (pane.stickyDirty) {
         pane.stickyDirty = false;
         this.updateSticky(pane);
       }
+    });
+  }
+
+  // Only xterm's callback can retire its own barrier. A host loss or another
+  // restart may invalidate the caller while old OSC sequences are still queued.
+  private drainPresentation(pane: PaneTerminal, done: () => void): void {
+    pane.pendingDrains++;
+    pane.term.write('', () => {
+      pane.pendingDrains--;
+      done();
     });
   }
 
@@ -787,7 +797,6 @@ export class TerminalManager {
     const generation = ++pane.generation;
     pane.profile = profile;
     pane.exited = false;
-    pane.draining = false;
     this.clearPendingPresentation(pane);
     patchRuntime(paneId, { status: 'starting', sessionId: undefined, error: undefined, exitCode: undefined, commandRunning: false, inputSincePrompt: false });
 
@@ -846,7 +855,6 @@ export class TerminalManager {
     const generation = ++pane.generation;
     pane.adopting = sessionId;
     pane.profile = profile;
-    pane.draining = false;
     // Do not reflow hidden scrollback to an arbitrary default size. The
     // first mounted view will fit it to the real container.
     const size = !pane.opened && previousSize ? previousSize : this.currentSize(pane);
@@ -864,10 +872,8 @@ export class TerminalManager {
     const { session, snapshot, tailChars, target } = result;
     const replay = { tailChars, target };
     pane.replay = replay;
-    pane.draining = true;
     const reset = () => {
       if (!this.current(pane, generation)) return;
-      pane.draining = false;
       this.clearPendingPresentation(pane);
       pane.tracker.clear();
       this.clearFind(paneId);
@@ -880,7 +886,7 @@ export class TerminalManager {
     };
     // Reset after any writes still queued on a reused xterm. Bind immediately
     // so the ordered tail cannot arrive while the listener is absent.
-    if (pane.sessionId || generation > 1) pane.term.write('', reset);
+    if (pane.sessionId || generation > 1) this.drainPresentation(pane, reset);
     else reset();
     this.bindSession(pane, session);
     pane.term.write(snapshot, tailChars ? undefined : () => this.finishReplay(pane, replay));
@@ -939,7 +945,6 @@ export class TerminalManager {
     const pane = this.ensure(paneId, profile);
     const generation = ++pane.generation;
     pane.exited = true;
-    pane.draining = false;
     this.clearPendingPresentation(pane);
     patchRuntime(paneId, { status: 'exited', sessionId: undefined });
     const history = buffer ? await buffer.catch(() => null) : null;
@@ -966,7 +971,6 @@ export class TerminalManager {
       pane.win32 = false;
       pane.encoder.releaseAll();
       pane.exited = true;
-      pane.draining = false;
       this.clearPendingPresentation(pane);
       runtime[pane.paneId] = {
         ...previous, status: 'exited', exitCode: -1, sessionId: undefined, progress: undefined,
@@ -993,7 +997,6 @@ export class TerminalManager {
     pane.stopListening = undefined;
     pane.sessionId = pane.adopting = undefined;
     if (sessionId) this.host.kill(sessionId);
-    pane.draining = true;
     this.clearPendingPresentation(pane);
     patchRuntime(paneId, {
       status: 'starting', sessionId: undefined, progress: undefined, commandRunning: false, currentCommand: undefined,
@@ -1001,9 +1004,8 @@ export class TerminalManager {
     });
     // xterm reset() is synchronous. Drain previously queued writes first so
     // old scrollback and OSC sequences cannot bleed into the new session.
-    await new Promise<void>((resolve) => pane.term.write('', resolve));
+    await new Promise<void>((resolve) => this.drainPresentation(pane, resolve));
     if (!this.current(pane, generation)) return;
-    pane.draining = false;
     this.clearPendingPresentation(pane);
     pane.tracker.clear();
     this.clearFind(paneId);
@@ -1024,7 +1026,6 @@ export class TerminalManager {
     this.cancelFindTimer(pane);
     if (pane.resizeTimer !== null) window.clearTimeout(pane.resizeTimer);
     if (pane.copyOnSelectTimer !== null) window.clearTimeout(pane.copyOnSelectTimer);
-    pane.draining = false;
     this.clearPendingPresentation(pane);
     pane.stickyListeners.clear();
     pane.stopListening?.();

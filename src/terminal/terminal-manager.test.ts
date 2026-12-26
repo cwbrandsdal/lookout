@@ -988,6 +988,38 @@ describe('shell integration with a real renderer terminal', () => {
     off();
   });
 
+  it('keeps old presentation suppressed if host loss interrupts a restart while xterm drains', async () => {
+    const listen = vi.spyOn(manager.host, 'listen');
+    await manager.start('p', launch);
+    const done = vi.fn();
+    listen.mock.calls[0][1].onData(osc('Stale', 2) + osc('4;1;77', 9), done);
+    const restarting = manager.restart('p', launch);
+    manager.hostRestarted();
+    await restarting;
+    await write('');
+    expect(done).toHaveBeenCalledOnce();
+    expect(getState().runtime.p).toMatchObject({ status: 'exited', exitCode: -1 });
+    expect(getState().runtime.p.title).toBeUndefined();
+    expect(getState().runtime.p.progress).toBeUndefined();
+
+    await manager.start('p', launch);
+    await write(osc('Current', 2) + osc('4;1;23', 9));
+    expect(getState().runtime.p).toMatchObject({ title: 'Current', progress: { state: 1, value: 23 } });
+  });
+
+  it('keeps overlapping restart barriers in order without swallowing the next session title', async () => {
+    const listen = vi.spyOn(manager.host, 'listen');
+    await manager.start('p', launch);
+    const first = manager.restart('p', launch);
+    const stale = write(osc('Obsolete', 0));
+    const second = manager.restart('p', launch);
+    await Promise.all([first, stale, second]);
+    expect(getState().runtime.p.title).toBeUndefined();
+    expect(listen).toHaveBeenCalledTimes(2);
+    await write(osc('Fresh', 0));
+    expect(getState().runtime.p.title).toBe('Fresh');
+  });
+
   it('discards stale presentation updates across restart, adopt reset, exit, and pane disposal', async () => {
     const listen = vi.spyOn(manager.host, 'listen');
     await manager.start('p', launch);
