@@ -338,17 +338,19 @@ try {
   const sessions = await page.evaluate(() => Object.values(window.__lookoutDebug.state().runtime).map((pane) => pane.sessionId).sort());
   const started = performance.now();
   await page.reload();
+  // A hidden window can get animation frames only once per second after a
+  // reload. Sample session state independently of paints on both builds.
   await page.waitForFunction(() => {
     const state = window.__lookoutDebug?.state();
     const active = state?.tabs.find((tab) => tab.id === state.activeTabId);
     return state?.ready && active && document.querySelector('.xterm')
       && Object.keys(active.panes).every((id) => state.runtime[id]?.status === 'running');
-  });
+  }, undefined, { polling: 10 });
   result.visibleReattachMs = round(performance.now() - started);
   await page.waitForFunction((count) => {
     const debug = window.__lookoutDebug;
     return debug?.state().ready && Object.values(debug.state().runtime).filter((p) => p.status === 'running').length === count;
-  }, total);
+  }, total, { polling: 10 });
   result.reattachMs = round(performance.now() - started);
   assert.deepEqual(await page.evaluate(() => Object.values(window.__lookoutDebug.state().runtime).map((pane) => pane.sessionId).sort()), sessions);
   await page.waitForFunction((ids) => ids.every((id) => window.__lookoutDebug.bufferText(id).includes('PERF-END')), [...written], { polling: 100 });
