@@ -405,7 +405,7 @@ function toggleSummon(): void {
   if (quitting) return;
   const managed = windows.lastFocusedNormal();
   if (!managed) {
-    restoreWindows([]);
+    void showMain();
     return;
   }
 
@@ -417,9 +417,17 @@ function toggleSummon(): void {
   windows.reveal(managed);
 }
 
-function showMain(): void {
+async function showMain(): Promise<void> {
   if (quitting) return;
-  const managed = windows.lastFocusedNormal();
+  let managed = windows.lastFocusedNormal();
+  // Select the layout after pending edits have decided whether the last
+  // window should be restored. A second request may already have opened it.
+  const pending = !managed && sessions.pendingPolicy();
+  if (pending) {
+    await pending;
+    if (quitting) return;
+    managed = windows.lastFocusedNormal();
+  }
   if (managed) {
     windows.reveal(managed);
     return;
@@ -539,8 +547,7 @@ async function handleSecondInstance(args: string[], cwd: string): Promise<void> 
       normalized.startsWith(`${systemRoot}\\system32`) ||
       normalized.startsWith(`${systemRoot}\\syswow64`);
     if (boring) {
-      showMain();
-      return;
+      return showMain();
     }
     const target = windows.lastFocusedNormal();
     if (!target) {
@@ -557,8 +564,7 @@ async function handleSecondInstance(args: string[], cwd: string): Promise<void> 
   if (quitting) return;
 
   if (!actions.length) {
-    showMain();
-    return;
+    return showMain();
   }
 
   if (request.window === 'new') {

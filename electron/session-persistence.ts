@@ -42,6 +42,12 @@ export class SessionPersistence {
     return this.closing.get(windowId)?.saved;
   }
 
+  /** Wait for close decisions, without blocking a tray reopen on disk or PTY replies. */
+  pendingPolicy(): Promise<void[]> | undefined {
+    const pending = [...this.closing.values()].flatMap((entry) => entry.policyReady ?? []);
+    return pending.length ? Promise.all(pending) : undefined;
+  }
+
   close(spec: WindowSpec, last: boolean, policyReady?: Promise<void>): Promise<void> {
     const previous = this.closing.get(spec.id);
     if (previous?.spec === spec) return previous.saved;
@@ -77,8 +83,8 @@ export class SessionPersistence {
   async shutdown(open: WindowSpec[]): Promise<void> {
     // All closes must have posted their captures before kill-all. Do not
     // wait for replies, which can overlap process cleanup.
-    const pending = [...this.closing.values()].filter((entry) => entry.policyReady);
-    if (pending.length) await Promise.all(pending.map((entry) => entry.policyReady));
+    const pending = this.pendingPolicy();
+    if (pending) await pending;
     const { restoreSession } = this.settings().window;
     const retained = open.filter((spec) => spec.kind === 'quake' || restoreSession);
     for (const spec of retained) this.state.setWindow(spec);

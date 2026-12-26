@@ -60,13 +60,18 @@ describe('session persistence', () => {
     const policy = new Promise<void>((resolve) => { ready = resolve; });
     const closing = sessions.close(a, true, policy);
     expect(sessions.pendingClose('a')).toBe(closing);
+    const reopening = sessions.pendingPolicy();
+    expect(reopening).toBeDefined();
     const quit = sessions.shutdown([]);
     expect(host.killAll).not.toHaveBeenCalled();
     expect(host.serialize).not.toHaveBeenCalled();
     settings.window.restoreSession = true;
     settings.window.restoreBuffers = buffers;
     ready();
+    await reopening;
+    expect(state.get().windows).toMatchObject([{ id: 'a' }]);
     await Promise.all([closing, quit]);
+    expect(sessions.pendingPolicy()).toBeUndefined();
     expect(state.get().windows).toMatchObject([{ id: 'a' }]);
     expect(host.serialize).toHaveBeenCalledTimes(buffers ? 1 : 0);
     if (buffers) expect(host.serialize).toHaveBeenCalledBefore(host.killAll);
