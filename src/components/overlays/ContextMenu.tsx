@@ -330,7 +330,12 @@ function MenuPanel({ items, accessibility, level, active, expanded, scrollTick, 
     updateRange(panel);
   }, [layout, updateRange]);
 
+  // A layout change (for example, enabling a screen reader) must not
+  // replay the last keyboard scroll after a subsequent manual drag.
+  const handledScroll = useRef(0);
   useLayoutEffect(() => {
+    if (handledScroll.current === scrollTick) return;
+    handledScroll.current = scrollTick;
     if (!scrollTick || active < 0) return;
     const panel = panelRef.current;
     if (!panel) return;
