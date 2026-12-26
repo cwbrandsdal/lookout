@@ -103,7 +103,11 @@ export class SettingsStore {
   /** Serializes writes and external reloads so a reload never reads a half-applied update. */
   private queue?: Promise<void>;
   private stopping = false;
-  private disposed = false;
+  private readonly lifetime = new AbortController();
+
+  private get disposed(): boolean {
+    return this.lifetime.signal.aborted;
+  }
 
   private constructor(dir: string, settings: LookoutSettings, loadWarnings: string[], debounceMs: number) {
     this.dir = dir;
@@ -258,7 +262,7 @@ export class SettingsStore {
     const expected = this.diskBytes;
     try {
       if (this.diskBroken && expected) await this.preserveBrokenFile(expected);
-      await writeFileAtomic(this.path, bytes, { expected, backup: !this.diskBroken });
+      await writeFileAtomic(this.path, bytes, { expected, backup: !this.diskBroken, signal: this.lifetime.signal });
     } catch (error) {
       if (error instanceof FileChangedError) throw error;
       this.emitError({ kind: 'io', message: `Could not save ${this.path}: ${errorMessage(error)}` });
@@ -290,7 +294,7 @@ export class SettingsStore {
 
   dispose(): void {
     this.beginShutdown();
-    this.disposed = true;
+    this.lifetime.abort(new Error('SettingsStore is disposed.'));
     this.changeListeners.clear();
     this.errorListeners.clear();
   }
@@ -347,7 +351,7 @@ export class SettingsStore {
       return;
     }
 
-    if (this.diskBytes?.equals(bytes)) return;
+    if (this.disposed || this.diskBytes?.equals(bytes)) return;
     this.diskBytes = bytes;
 
     let parsed: unknown;
@@ -369,7 +373,7 @@ export class SettingsStore {
     }
     // The user's file is now the last good version: keep it as the backup.
     await writeFileAtomic(`${this.path}.bak`, bytes, { backup: false }).catch(() => undefined);
-    this.apply(settings, 'external', warnings);
+    if (!this.disposed) this.apply(settings, 'external', warnings);
   }
 
   /** Keep the bytes that failed to parse. The user may already have repaired the live file. */

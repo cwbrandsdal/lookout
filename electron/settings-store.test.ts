@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, open as openFile, readdir, readFile, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -31,6 +31,26 @@ afterEach(async () => {
 });
 
 describe('revisioned Settings edits', () => {
+  it('does not commit a staged edit after the shutdown wait expires', async () => {
+    const store = await open(undefined, false);
+    const before = await readFile(store.path);
+    const handle = await openFile(store.path, 'r');
+    const prototype = Object.getPrototypeOf(handle) as FileHandle;
+    await handle.close();
+    const sync = prototype.sync;
+    const hook = vi.spyOn(prototype, 'sync').mockImplementation(async function (this: FileHandle) {
+      await sync.call(this);
+      store.dispose();
+    });
+    try {
+      await expect(store.patch({ window: { restoreBuffers: !store.get().window.restoreBuffers } }, store.revision)).rejects.toThrow('disposed');
+    } finally {
+      hook.mockRestore();
+    }
+    expect(await readFile(store.path)).toEqual(before);
+    expect((await readdir(dir)).filter((name) => name.includes('.tmp-'))).toEqual([]);
+  });
+
   it('finishes admitted writes and excludes later changes during shutdown', async () => {
     const store = await open();
     expect(store.pending).toBe(false);

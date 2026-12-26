@@ -7,6 +7,7 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, open, readFile, rename, stat, unlink, type FileHandle } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { parseJsonc } from './profiles/jsonc';
 
@@ -33,6 +34,8 @@ export interface WriteFileAtomicOptions {
    * A missing primary can be recreated.
    */
   expected?: Uint8Array | null;
+  /** Refuse to publish a staged write after its caller has shut down. */
+  signal?: AbortSignal;
 }
 
 export class FileChangedError extends Error {}
@@ -45,17 +48,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function withRetry<T>(operation: () => Promise<T>): Promise<T> {
+async function withRetry<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt += 1) {
+    signal?.throwIfAborted();
     try {
       return await operation();
     } catch (error) {
       if (attempt >= RETRY_DELAYS_MS.length || !RETRYABLE_CODES.has(errorCode(error) ?? '')) throw error;
-      await delay(RETRY_DELAYS_MS[attempt]);
+      await delay(RETRY_DELAYS_MS[attempt], undefined, { signal });
     }
   }
 }
@@ -134,7 +134,7 @@ async function writeTempFile(targetPath: string, data: string | Uint8Array): Pro
 async function readBackup(path: string, options: WriteFileAtomicOptions): Promise<Buffer | null> {
   let current: Buffer;
   try {
-    current = await withRetry(() => readFile(path));
+    current = await withRetry(() => readFile(path), options.signal);
   } catch (error) {
     if (options.expected !== undefined && errorCode(error) !== 'ENOENT') throw error;
     return null;
@@ -164,6 +164,7 @@ async function fileStamp(path: string): Promise<string | null> {
 
 export async function writeFileAtomic(path: string, data: string | Uint8Array, options: WriteFileAtomicOptions = {}): Promise<void> {
   await enqueueForPath(pathKey(path), async () => {
+    options.signal?.throwIfAborted();
     // Settings already has the previously validated bytes. Flush them in
     // parallel but only publish the backup after checking the live file.
     let staged = options.expected && options.backup !== false
@@ -179,19 +180,22 @@ export async function writeFileAtomic(path: string, data: string | Uint8Array, o
         return writeTempFile(path, data);
       });
       tmp = primary;
-      const stamp = options.expected === undefined ? undefined : await withRetry(() => fileStamp(path));
+      options.signal?.throwIfAborted();
+      const stamp = options.expected === undefined ? undefined : await withRetry(() => fileStamp(path), options.signal);
       const current = options.backup === false && options.expected === undefined ? null : await readBackup(path, options);
       if (current) {
         const backup = await (staged ?? writeTempFile(`${path}.bak`, current).catch(() => null));
         staged = undefined;
         if (backup) {
-          await withRetry(() => rename(backup, `${path}.bak`)).catch(() => unlink(backup).catch(() => undefined));
+          await withRetry(() => rename(backup, `${path}.bak`), options.signal).catch(() => unlink(backup).catch(() => undefined));
         }
       }
       await withRetry(async () => {
         if (stamp !== undefined && await fileStamp(path) !== stamp) throw new FileChangedError('The file changed during the save.');
+        // Windows sharing violations can delay a retry past the commit deadline.
+        options.signal?.throwIfAborted();
         await rename(primary, path);
-      });
+      }, options.signal);
     } catch (error) {
       if (tmp) await unlink(tmp).catch(() => undefined);
       throw error;
