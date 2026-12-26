@@ -29,6 +29,12 @@ describe('font registry parsing', () => {
     expect(inventoryHasFont(inventory, 'Comic Mono')).toBe(false);
     expect(inventoryHasFont(inventory, '')).toBe(false);
   });
+
+  it('keeps the first family spelling when machine and user font registrations overlap', () => {
+    expect(buildFontInventory(['Example Regular', 'Example Regular', 'EXAMPLE Italic', 'Example Bold'])).toEqual({
+      families: ['Example'], rawNames: ['Example Regular', 'EXAMPLE Italic', 'Example Bold'],
+    });
+  });
 });
 
 describe.skipIf(process.platform !== 'win32')('installed fonts (live)', () => {

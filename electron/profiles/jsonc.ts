@@ -1,52 +1,48 @@
 /** Parse Windows Terminal JSONC without treating comment markers inside strings as comments. */
 export function parseJsonc(text: string): unknown {
   const input = text.replace(/^\uFEFF/, '');
-  const chars = [...input];
-  let quoted = false;
-  let escaped = false;
+  try {
+    // Machine-written settings and saved layouts are usually plain JSON.
+    return JSON.parse(input) as unknown;
+  } catch {
+    // Comments and trailing commas need a cleanup pass.
+  }
 
-  for (let i = 0; i < chars.length; i += 1) {
-    const char = chars[i];
-    if (quoted) {
-      if (escaped) escaped = false;
-      else if (char === '\\') escaped = true;
-      else if (char === '"') quoted = false;
+  let output = '';
+  let start = 0;
+  let comma = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const char = input[i];
+    if (char === '/' && input[i + 1] === '/') {
+      output += input.slice(start, i) + ' ';
+      while (i < input.length && input[i] !== '\n' && input[i] !== '\r') i += 1;
+      start = i;
       continue;
     }
+    if (char === '/' && input[i + 1] === '*') {
+      output += input.slice(start, i) + ' ';
+      const end = input.indexOf('*/', i + 2);
+      if (end < 0) throw new SyntaxError('Unterminated JSONC comment');
+      i = end + 1;
+      start = i + 1;
+      continue;
+    }
+    // Delay a comma until the next token, skipping intervening comments.
+    if (comma) {
+      if (/\s/.test(char)) continue;
+      if (char !== '}' && char !== ']') output += ',';
+      comma = false;
+    }
     if (char === '"') {
-      quoted = true;
-    } else if (char === '/' && chars[i + 1] === '/') {
-      while (i < chars.length && chars[i] !== '\n' && chars[i] !== '\r') {
-        chars[i++] = ' ';
+      while (++i < input.length) {
+        if (input[i] === '\\') i += 1;
+        else if (input[i] === '"') break;
       }
-      i -= 1;
-    } else if (char === '/' && chars[i + 1] === '*') {
-      chars[i++] = ' ';
-      chars[i++] = ' ';
-      while (i < chars.length && !(chars[i] === '*' && chars[i + 1] === '/')) {
-        if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
-        i += 1;
-      }
-      if (i === chars.length) throw new SyntaxError('Unterminated JSONC comment');
-      chars[i] = ' ';
-      chars[++i] = ' ';
+    } else if (char === ',') {
+      output += input.slice(start, i);
+      start = i + 1;
+      comma = true;
     }
   }
-
-  quoted = false;
-  escaped = false;
-  for (let i = 0; i < chars.length; i += 1) {
-    if (quoted) {
-      if (escaped) escaped = false;
-      else if (chars[i] === '\\') escaped = true;
-      else if (chars[i] === '"') quoted = false;
-    } else if (chars[i] === '"') {
-      quoted = true;
-    } else if (chars[i] === ',') {
-      let next = i + 1;
-      while (next < chars.length && /\s/.test(chars[next])) next += 1;
-      if (chars[next] === '}' || chars[next] === ']') chars[i] = ' ';
-    }
-  }
-  return JSON.parse(chars.join('')) as unknown;
+  return JSON.parse(output + (comma ? ',' : '') + input.slice(start)) as unknown;
 }

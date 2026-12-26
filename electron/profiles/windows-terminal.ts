@@ -4,9 +4,10 @@ import { detectShellKindFromCommandLine, getEnv } from '../../src/shared/command
 import { COMMANDS } from '../../src/shared/commands';
 import type { CommandId } from '../../src/shared/commands';
 import type { ColorScheme, FontSettings, KeybindingEntry, ProfileDefinition } from '../../src/shared/settings';
-import { findScheme, parseWtSchemes } from '../../src/shared/color-schemes';
-import { detectProfiles } from './detect';
+import { BUILTIN_SCHEMES, parseWtSchemes } from '../../src/shared/color-schemes';
+import { detectProfiles, type DynamicSource } from './detect';
 import { parseJsonc } from './jsonc';
+import { allocateProfileIds, slug } from './profile-ids';
 
 export interface WtImportedTab {
   profileId?: string;
@@ -42,11 +43,6 @@ function identity(value: string): string {
   return value.replace(/[{}]/g, '').toLowerCase();
 }
 
-function slug(value: string): string {
-  return value.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'profile';
-}
-
 function parseFont(value: JsonObject): Partial<FontSettings> | undefined {
   const font = object(value.font);
   const result: Partial<FontSettings> = {};
@@ -67,14 +63,6 @@ function parseFont(value: JsonObject): Partial<FontSettings> | undefined {
     if (mapped) result.weight = mapped;
   }
   return Object.keys(result).length ? result : undefined;
-}
-
-function overrides(defaults: JsonObject, entry: JsonObject): JsonObject {
-  const merged = { ...defaults, ...entry };
-  // Font properties are independently inherited by WT. Legacy font fields
-  // must be layered separately so a per-profile fontFace can beat a default font.face.
-  merged.font = { ...parseFont(defaults), ...parseFont(entry) };
-  return merged;
 }
 
 function applyOverrides(profile: ProfileDefinition, value: JsonObject): ProfileDefinition {
@@ -110,15 +98,49 @@ function applyOverrides(profile: ProfileDefinition, value: JsonObject): ProfileD
   return result;
 }
 
-function dynamicMatch(entry: JsonObject, detected: ProfileDefinition[]): ProfileDefinition | undefined {
-  const source = entry.source;
-  const name = string(entry.name)?.toLowerCase();
-  if (source === 'Windows.Terminal.PowershellCore') return detected.find((item) => item.id === 'pwsh');
-  if (source === 'Microsoft.WSL' || source === 'Windows.Terminal.Wsl') {
-    return detected.find((item) => (item.shellKind === 'wsl' || item.id.startsWith('wsl-')) && item.name.toLowerCase() === name);
-  }
-  if (source === 'Windows.Terminal.VisualStudio') return detected.find((item) => item.name.toLowerCase() === name);
+function dynamicSource(source: unknown): DynamicSource | undefined {
+  if (source === 'Windows.Terminal.PowershellCore') return 'pwsh';
+  if (source === 'Microsoft.WSL' || source === 'Windows.Terminal.Wsl') return 'wsl';
+  if (source === 'Windows.Terminal.VisualStudio') return 'visualStudio';
   return undefined;
+}
+
+// Index only the requested providers. A full discovery can also include
+// thousands of unrelated SSH aliases. The first matching detection wins.
+async function matchDynamicProfiles(entries: unknown[], env: NodeJS.ProcessEnv, detected?: ProfileDefinition[]) {
+  const matches = new Map<unknown, ProfileDefinition>();
+  const pending = new Map<DynamicSource, Map<string, unknown[]>>();
+  for (const raw of entries) {
+    const entry = object(raw);
+    const source = dynamicSource(entry.source);
+    if (!source) continue;
+    const name = source === 'pwsh' ? '' : string(entry.name)?.toLowerCase();
+    if (name === undefined) continue;
+    const group = pending.get(source) ?? new Map<string, unknown[]>();
+    const aliases = group.get(name) ?? [];
+    aliases.push(raw);
+    group.set(name, aliases);
+    pending.set(source, group);
+  }
+  if (!pending.size) return matches;
+  function match(source: DynamicSource, name: string, profile: ProfileDefinition): void {
+    const group = pending.get(source);
+    if (!group) return;
+    const key = name.toLowerCase();
+    const aliases = group.get(key);
+    if (!aliases) return;
+    for (const raw of aliases) matches.set(raw, profile);
+    group.delete(key);
+    if (!group.size) pending.delete(source);
+  }
+  const profiles = detected ?? await detectProfiles({ env, dynamicSources: new Set(pending.keys()) });
+  for (const profile of profiles) {
+    if (profile.id === 'pwsh') match('pwsh', '', profile);
+    if (profile.shellKind === 'wsl' || profile.id.startsWith('wsl-')) match('wsl', profile.name, profile);
+    match('visualStudio', profile.name, profile);
+    if (!pending.size) break;
+  }
+  return matches;
 }
 
 function chord(value: string): string | undefined {
@@ -366,19 +388,25 @@ export async function importWindowsTerminal(
   const defaults = object(profileSettings.defaults);
   const entries: unknown[] = Array.isArray(settings.profiles) ? settings.profiles
     : Array.isArray(profileSettings.list) ? profileSettings.list : [];
-  const detected = options.detected ?? (entries.some((entry) => !!object(entry).source) ? await detectProfiles({ env }) : []);
+  const matches = await matchDynamicProfiles(entries, env, options.detected);
   // Reserve dynamic ids up front, including those that appear after static
   // entries; unrelated detections need not add suffixes to imported names.
-  const used = new Set(entries.map((entry) => dynamicMatch(object(entry), detected)?.id).filter((id): id is string => !!id));
+  const allocateId = allocateProfileIds([...matches.values()].map((profile) => profile.id));
   const references = new Map<string, string>();
-  const importedByEntry = new Map<unknown, ProfileDefinition>();
+  const importedById = new Map<string, ProfileDefinition>();
+  const visibleEntries: Array<string | undefined> = [];
+  result.font = parseFont(defaults);
   for (const raw of entries) {
     const entry = object(raw);
     const name = string(entry.name) ?? 'Imported profile';
-    const effective = overrides(defaults, entry);
+    // Layer each font property separately so a legacy per-profile fontFace
+    // can override a default font.face.
+    const effective: JsonObject = { ...defaults, ...entry, font: { ...result.font, ...parseFont(entry) } };
+    // An unsupported visible entry still takes up a WT index.
+    const visibleIndex = effective.hidden === true ? -1 : visibleEntries.push(undefined) - 1;
     let base: ProfileDefinition;
     if (entry.source) {
-      const match = dynamicMatch(entry, detected);
+      const match = matches.get(raw);
       if (!match) {
         warnings.push(`Skipped "${name}": ${String(entry.source)} is unsupported or its shell is not installed.`);
         continue;
@@ -390,44 +418,43 @@ export async function importWindowsTerminal(
         warnings.push(`Skipped "${name}": no command line is available.`);
         continue;
       }
-      const stem = slug(name);
-      let id = stem;
-      for (let index = 2; used.has(id); index += 1) id = `${stem}-${index}`;
-      used.add(id);
+      const id = allocateId(slug(name));
       base = { id, name, commandline, shellKind: detectShellKindFromCommandLine(commandline) };
     }
     const imported = applyOverrides(base, effective);
     imported.source = 'windows-terminal';
     imported.wtGuid = string(entry.guid);
-    importedByEntry.set(raw, imported);
+    if (visibleIndex >= 0) visibleEntries[visibleIndex] = imported.id;
     const guid = string(entry.guid);
     if (guid) references.set(identity(guid), imported.id);
     references.set(identity(name), imported.id);
     references.set(identity(imported.id), imported.id);
-    const duplicate = result.profiles.findIndex((profile) => profile.id === imported.id);
-    if (duplicate >= 0) {
-      result.profiles[duplicate] = imported;
+    if (importedById.has(imported.id)) {
       warnings.push(`Multiple Windows Terminal profiles map to "${imported.id}"; the last overrides were used.`);
-    } else result.profiles.push(imported);
+    }
+    importedById.set(imported.id, imported);
   }
 
-  const visibleEntries = entries.filter((entry) => overrides(defaults, object(entry)).hidden !== true);
+  result.profiles = [...importedById.values()];
+  const visibleIndices = new Map<string, number>();
+  for (const profile of result.profiles) if (!profile.hidden) visibleIndices.set(profile.id, visibleIndices.size);
   const resolveProfile = (reference: unknown): string | undefined => {
-    if (typeof reference === 'number') return importedByEntry.get(visibleEntries[reference])?.id;
+    if (typeof reference === 'number') return visibleEntries[reference];
     return typeof reference === 'string' ? references.get(identity(reference)) : undefined;
   };
   const resolveIndex = (index: number): number | undefined => {
     const id = resolveProfile(index);
-    const mapped = result.profiles.filter((profile) => !profile.hidden).findIndex((profile) => profile.id === id);
-    return mapped >= 0 ? mapped : undefined;
+    return id === undefined ? undefined : visibleIndices.get(id);
   };
   const defaultProfileId = resolveProfile(settings.defaultProfile);
   if (defaultProfileId) result.defaultProfileId = defaultProfileId;
   else if (settings.defaultProfile !== undefined) warnings.push('The Windows Terminal default profile could not be imported.');
-  result.font = parseFont(defaults);
   result.schemes = parseWtSchemes(settings);
+  const knownSchemes = new Set([...BUILTIN_SCHEMES, ...result.schemes].map((scheme) => scheme.name.toLowerCase()));
   for (const profile of result.profiles) {
-    if (profile.colorScheme && !findScheme(profile.colorScheme, result.schemes)) warnings.push(`Color scheme "${profile.colorScheme}" was not found.`);
+    if (profile.colorScheme && !knownSchemes.has(profile.colorScheme.trim().toLowerCase())) {
+      warnings.push(`Color scheme "${profile.colorScheme}" was not found.`);
+    }
   }
   result.keybindings = importKeybindings(settings, resolveProfile, resolveIndex, warnings);
   try {

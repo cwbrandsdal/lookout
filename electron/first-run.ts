@@ -40,10 +40,8 @@ export function normalizeTerminalFontFace(face: string): string {
 }
 
 interface CommandKey {
-  exe: string;
-  base: string;
-  args: string;
-  absolute: boolean;
+  baseAndArgs: string;
+  absolutePath?: string;
 }
 
 function commandKey(commandline: string, env: Record<string, string | undefined>): CommandKey | null {
@@ -51,18 +49,31 @@ function commandKey(commandline: string, env: Record<string, string | undefined>
   if (!exe) return null;
   const normalized = win32.normalize(exe).toLowerCase();
   return {
-    exe: normalized.replace(/\.exe$/, ''),
-    base: win32.basename(normalized).replace(/\.exe$/, ''),
-    args: args.join('\u0000').toLowerCase(),
-    absolute: win32.isAbsolute(normalized),
+    baseAndArgs: `${win32.basename(normalized).replace(/\.exe$/, '')}\u0000${args.join('\u0000').toLowerCase()}`,
+    absolutePath: win32.isAbsolute(normalized) ? normalized.replace(/\.exe$/, '') : undefined,
   };
 }
 
-function sameCommand(left: string, right: string, env: Record<string, string | undefined>): boolean {
-  const a = commandKey(left, env);
-  const b = commandKey(right, env);
-  if (!a || !b || a.args !== b.args) return false;
-  return a.absolute && b.absolute ? a.exe === b.exe : a.base === b.base;
+// Group by executable name and arguments in detection order. A bare name
+// matches any installation, but two absolute paths must agree.
+function indexCommands(profiles: ProfileDefinition[], env: Record<string, string | undefined>) {
+  const groups = new Map<string, Array<{ profile: ProfileDefinition; absolutePath?: string }>>();
+  function add(profile: ProfileDefinition): void {
+    const key = commandKey(profile.commandline, env);
+    if (!key) return;
+    const group = groups.get(key.baseAndArgs);
+    const entry = { profile, absolutePath: key.absolutePath };
+    if (group) group.push(entry);
+    else groups.set(key.baseAndArgs, [entry]);
+  }
+  function find(commandline: string, consumed?: Set<string>): ProfileDefinition | undefined {
+    const key = commandKey(commandline, env);
+    if (!key) return undefined;
+    return groups.get(key.baseAndArgs)?.find(({ profile, absolutePath }) =>
+      !consumed?.has(profile.id) && (!absolutePath || !key.absolutePath || absolutePath === key.absolutePath))?.profile;
+  }
+  for (const profile of profiles) add(profile);
+  return { add, find };
 }
 
 function sameScheme(left: ColorScheme, right: ColorScheme): boolean {
@@ -90,30 +101,40 @@ export function buildInitialSettings(input: FirstRunInput): FirstRunResult {
   // ...overridden by Windows Terminal profiles (WT order first: that is the order the user knows).
   const idMap = new Map<string, string>();
   const ordered: ProfileDefinition[] = [];
-  const consumed = new Set<string>();
+  const orderedIds = new Set<string>();
+  const baseById = new Map<string, ProfileDefinition>();
+  if (wtImport?.profiles.length) {
+    for (const profile of base) if (!baseById.has(profile.id)) baseById.set(profile.id, profile);
+  }
+  let commands: ReturnType<typeof indexCommands> | undefined;
   for (const wtProfile of wtImport?.profiles ?? []) {
-    const match = base.find((profile) => !consumed.has(profile.id) && profile.id === wtProfile.id)
-      ?? base.find((profile) => !consumed.has(profile.id) && sameCommand(profile.commandline, wtProfile.commandline, env));
+    const exact = orderedIds.has(wtProfile.id) ? undefined : baseById.get(wtProfile.id);
+    const match = exact ?? (commands ??= indexCommands(base, env)).find(wtProfile.commandline, orderedIds);
     const id = match?.id ?? wtProfile.id;
     idMap.set(wtProfile.id, id);
-    if (match) consumed.add(match.id);
-    if (ordered.some((profile) => profile.id === id)) continue;
+    if (orderedIds.has(id)) continue;
+    orderedIds.add(id);
     ordered.push(withNormalizedFont({ ...match, ...wtProfile, id, source: 'windows-terminal' }));
   }
-  const profiles = [...ordered, ...base.filter((profile) => !consumed.has(profile.id) && !ordered.some((entry) => entry.id === profile.id))];
+  const profiles = [...ordered, ...base.filter((profile) => !orderedIds.has(profile.id))];
   if (wtImport) {
     summary.push(`Imported ${wtImport.profiles.length} Windows Terminal profile(s) from ${wtImport.sourcePath}.`);
   }
 
   // ...plus whatever migrated v1 panes need.
   if (v1) {
+    const profileIds = new Set(profiles.map((profile) => profile.id));
+    let mergedCommands: ReturnType<typeof indexCommands> | undefined;
     for (const needed of v1.profiles) {
-      if (profiles.some((profile) => profile.id === needed.id)) continue;
-      const duplicate = profiles.some((profile) => sameCommand(profile.commandline, needed.commandline, env));
+      if (profileIds.has(needed.id)) continue;
+      mergedCommands ??= indexCommands(profiles, env);
+      const duplicate = mergedCommands.find(needed.commandline);
       // Keep the id resolvable for migrated panes, but do not list the same shell twice.
       profiles.push({ ...needed, ...(duplicate ? { hidden: true } : {}) });
+      profileIds.add(needed.id);
+      mergedCommands.add(needed);
     }
-    if (v1.referencedProfileIds.includes('pwsh') && !profiles.some((profile) => profile.id === 'pwsh')) {
+    if (v1.referencedProfileIds.includes('pwsh') && !profileIds.has('pwsh')) {
       // v1 started `pwsh`, falling back to Windows PowerShell; keep that behaviour for migrated panes.
       const windowsPowerShell = profiles.find((profile) => profile.id === 'windows-powershell');
       profiles.push({
@@ -159,13 +180,23 @@ export function buildInitialSettings(input: FirstRunInput): FirstRunResult {
 
   // ---- Schemes ---- (WT schemes appended; exact copies of built-ins are noise)
   const schemes = [...defaults.schemes];
-  for (const scheme of wtImport?.schemes ?? []) {
-    if (BUILTIN_SCHEMES.some((builtin) => sameScheme(builtin, scheme))) continue;
-    const index = schemes.findIndex((entry) => entry.name.toLowerCase() === scheme.name.toLowerCase());
-    if (index >= 0) schemes[index] = scheme;
-    else schemes.push(scheme);
+  if (wtImport?.schemes.length) {
+    const builtins = new Map(BUILTIN_SCHEMES.map((scheme) => [scheme.name.toLowerCase(), scheme]));
+    const indices = new Map<string, number>();
+    for (const [index, scheme] of schemes.entries()) {
+      const key = scheme.name.toLowerCase();
+      if (!indices.has(key)) indices.set(key, index);
+    }
+    for (const scheme of wtImport.schemes) {
+      const key = scheme.name.toLowerCase();
+      const builtin = builtins.get(key);
+      if (builtin && sameScheme(builtin, scheme)) continue;
+      const index = indices.get(key) ?? schemes.length;
+      schemes[index] = scheme;
+      indices.set(key, index);
+    }
+    summary.push(`Imported ${schemes.length - defaults.schemes.length} custom color scheme(s) from Windows Terminal.`);
   }
-  if (wtImport?.schemes.length) summary.push(`Imported ${schemes.length - defaults.schemes.length} custom color scheme(s) from Windows Terminal.`);
 
   // ---- Keybindings ---- (already mapped to Lookout commands; profile references remapped)
   const keybindings = new Map<string, KeybindingEntry>(defaults.keybindings.map((entry) => [entry.keys, entry]));

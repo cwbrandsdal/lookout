@@ -79,6 +79,39 @@ describe('detectProfiles', () => {
     expect(mocks.run.mock.calls.every((call) => (call[2] as { timeout: number }).timeout === 25)).toBe(true);
   });
 
+  it('starts the profile helper for a known installation while waiting for PATH', async () => {
+    mocks.files.add(pwsh);
+    let finishPath: (() => void) | undefined;
+    mocks.run.mockImplementation((file: string, args: string[], _options: unknown, done: (error: null, stdout: string) => void) => {
+      if (args[0] === 'pwsh.exe') finishPath = () => done(null, pwsh);
+      else done(null, file === pwsh ? 'Use-AzExample' : '');
+    });
+    const pending = detectProfiles({ env });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(finishPath).toBeDefined();
+    expect(mocks.run.mock.calls.some(([file]) => file === pwsh)).toBe(true);
+    finishPath?.();
+    expect((await pending).map(({ id }) => id)).toEqual(['pwsh', 'use-azexample']);
+  });
+
+  it('limits standalone WT imports to requested providers and checks again on each import', async () => {
+    mocks.files.add(pwsh);
+    const options = { env, dynamicSources: new Set(['pwsh'] as const) };
+    expect((await detectProfiles(options)).map(({ id }) => id)).toEqual(['pwsh']);
+    expect(mocks.run).not.toHaveBeenCalled();
+    mocks.files.clear();
+    mocks.files.add(join(env.ProgramFiles, 'PowerShell', '7-preview', 'pwsh.exe'));
+    mocks.folders = ['7-preview'];
+    expect(await detectProfiles(options)).toEqual([expect.objectContaining({ id: 'pwsh', name: 'PowerShell Preview' })]);
+    expect(mocks.run.mock.calls.map(([, args]) => args)).toEqual([['pwsh.exe']]);
+    mocks.run.mockClear();
+    await detectProfiles({ env, dynamicSources: new Set(['wsl']) });
+    expect(mocks.run.mock.calls.map(([, args]) => args)).toEqual([
+      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss', '/s', '/v', 'DistributionName'],
+    ]);
+    expect(mocks.ssh).not.toHaveBeenCalled();
+  });
+
   it('recognizes runnable Store AppExecLink aliases when stat returns EACCES', async () => {
     const alias = join(env.LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'pwsh.exe');
     mocks.aliases.add(alias);
@@ -95,6 +128,24 @@ describe('detectProfiles', () => {
 });
 
 describe('mergeDetectedProfiles', () => {
+  it('returns the current array for unchanged scans, including saved edits and already hidden shells', () => {
+    const shell: ProfileDefinition = { id: 'pwsh', name: 'My pwsh', commandline: 'pwsh.exe -NoLogo', source: 'detected' };
+    const onlyShell = [shell];
+    const detected = [{ ...shell, name: 'PowerShell', commandline: 'pwsh.exe' }];
+    expect(mergeDetectedProfiles(onlyShell, detected)).toBe(onlyShell);
+    const existing: ProfileDefinition[] = [
+      { id: 'custom', name: 'Custom', commandline: 'custom.exe', source: 'user' },
+      shell,
+      { id: 'old', name: 'Old', commandline: 'gone.exe', source: 'detected', hidden: true },
+    ];
+    expect(mergeDetectedProfiles(existing, detected)).toBe(existing);
+    const missing = mergeDetectedProfiles(existing, []);
+    expect(missing).not.toBe(existing);
+    expect(missing[1].hidden).toBe(true);
+    expect(existing[1].hidden).toBeUndefined();
+    expect(mergeDetectedProfiles(existing, [...detected, { ...shell, id: 'new' }])).not.toBe(existing);
+  });
+
   it('preserves user/imported profiles and detected edits, hides missing detections, and adds new profiles immutably', () => {
     const existing: ProfileDefinition[] = [
       { id: 'pwsh', name: 'My shell', commandline: 'custom.exe', source: 'detected', font: { size: 20 }, hidden: true },

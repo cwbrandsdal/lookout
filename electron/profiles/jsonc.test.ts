@@ -16,5 +16,12 @@ describe('parseJsonc', () => {
     expect(() => parseJsonc('{"a": 1,,}')).toThrow(SyntaxError);
     expect(() => parseJsonc('{"a": "unclosed}')).toThrow(SyntaxError);
     expect(() => parseJsonc('/*')).toThrow(SyntaxError);
+    expect(() => parseJsonc('[1/* gap */2]')).toThrow(SyntaxError);
+    expect(() => parseJsonc('true, // no closing bracket')).toThrow(SyntaxError);
+  });
+
+  it('skips comments on either side of separators, including after the last item', () => {
+    expect(parseJsonc('{"a": [1 /*a*/, //b\r2, /*c*/ 3, //d\n/*e*/ ], /*f*/ "b":true,/**/}'))
+      .toEqual({ a: [1, 2, 3], b: true });
   });
 });

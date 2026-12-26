@@ -18,7 +18,9 @@ hOsT="quoted-alias" DEVBOX # comment
 Host = spaced-equals
 Match host ignored
 Host literal\\#hash
-`)).toEqual(['devbox', 'buildbox', 'quoted-alias', 'spaced-equals', 'literal#hash']);
+"Host" quoted-keyword
+ho'st' mixed-keyword
+`)).toEqual(['devbox', 'buildbox', 'quoted-alias', 'spaced-equals', 'literal#hash', 'quoted-keyword', 'mixed-keyword']);
   });
 
   it('follows ordered glob, quoted, home-relative and nested Includes with cycle protection', async () => {
@@ -34,5 +36,19 @@ Host literal\\#hash
       .toEqual(['root', 'alpha', 'beta', 'extra', 'spaced', 'last']);
     expect(await loadSshConfigHosts(join(folder, 'missing'))).toEqual([]);
     expect(await loadSshConfigHosts(join(folder, 'config'), { maxDepth: 0 })).toEqual(['root', 'last']);
+  });
+
+  it('retains depth-first order for overlapping globs and refreshes the file list on the next scan', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'lookout-ssh-'));
+    folders.push(folder);
+    const config = join(folder, 'config');
+    await writeFile(config, 'Host start\nInclude *.conf\nHost end\nInclude *.conf');
+    await writeFile(join(folder, 'a.conf'), 'Host first\nInclude *.conf\nHost after-nested');
+    await writeFile(join(folder, 'b.conf'), 'Host second');
+    expect(await loadSshConfigHosts(config)).toEqual(['start', 'first', 'second', 'after-nested', 'end']);
+    await writeFile(join(folder, 'b.conf'), 'Host changed');
+    await writeFile(join(folder, 'c.conf'), 'Host third');
+    expect(await loadSshConfigHosts(config)).toEqual(['start', 'first', 'changed', 'third', 'after-nested', 'end']);
+    expect(await loadSshConfigHosts(config, { maxDepth: 1 })).toEqual(['start', 'first', 'after-nested', 'changed', 'third', 'end']);
   });
 });

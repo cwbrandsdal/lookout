@@ -2,8 +2,13 @@ import { readFile, readdir, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { expandEnvVars } from '../../src/shared/commandline';
 
-function statements(text: string): string[][] {
-  return text.replace(/^\uFEFF/, '').split(/\r?\n/).map((line) => {
+const MAX_CONFIG_FILES = 256;
+
+function* statements(text: string): Generator<string[]> {
+  for (const line of text.split(/\r?\n/)) {
+    // Most lines describe a host. Only Host and Include can add aliases.
+    // Fall back to full tokenization for potentially quoted keywords.
+    if (!/^[\s=]*(?:host|include)[\s=]/i.test(line) && !line.includes('"') && !line.includes("'")) continue;
     const tokens: string[] = [];
     let token = '';
     let quote = '';
@@ -26,14 +31,15 @@ function statements(text: string): string[][] {
       }
     }
     if (token) tokens.push(token);
-    return tokens;
-  });
+    yield tokens;
+  }
 }
 
 function addHosts(hosts: Map<string, string>, values: string[]): void {
   for (const host of values) {
-    if (host && !/[*?!]/.test(host) && !hosts.has(host.toLowerCase())) {
-      hosts.set(host.toLowerCase(), host);
+    if (host && !/[*?!]/.test(host)) {
+      const key = host.toLowerCase();
+      if (!hosts.has(key)) hosts.set(key, host);
     }
   }
 }
@@ -58,6 +64,7 @@ function wildcard(pattern: string): RegExp {
 
 async function expandInclude(pattern: string): Promise<string[]> {
   const absolute = resolve(pattern);
+  if (!/[*?[]/.test(absolute)) return [absolute];
   const root = parse(absolute).root;
   let paths = [root];
   for (const part of absolute.slice(root.length).split(/[\\/]/)) {
@@ -87,23 +94,50 @@ export async function loadSshConfigHosts(
   const env = options.env ?? process.env;
   const base = dirname(resolve(filePath));
   const visited = new Set<string>();
+  // Repeated and nested Includes share work only within this discovery.
+  // Track canonical files separately so aliases count once toward the limit.
+  const resolved = new Map<string, Promise<string | undefined>>();
+  const includes = new Map<string, string[]>();
   const hosts = new Map<string, string>();
   const maxDepth = options.maxDepth ?? 16;
 
+  function resolveFile(file: string): Promise<string | undefined> {
+    let pending = resolved.get(file);
+    if (!pending) {
+      pending = realpath(file).catch(() => undefined);
+      resolved.set(file, pending);
+    }
+    return pending;
+  }
+
   async function visit(file: string, depth: number): Promise<void> {
-    if (depth > maxDepth || visited.size >= 256) return;
+    if (depth > maxDepth || visited.size >= MAX_CONFIG_FILES) return;
     try {
-      const canonical = await realpath(file);
+      const canonical = await resolveFile(file);
+      if (!canonical) return;
       const key = process.platform === 'win32' ? canonical.toLowerCase() : canonical;
       if (visited.has(key)) return;
       visited.add(key);
       for (const [keyword, ...values] of statements(await readFile(canonical, 'utf8'))) {
         if (keyword?.toLowerCase() === 'host') addHosts(hosts, values);
-        if (keyword?.toLowerCase() !== 'include') continue;
+        if (keyword?.toLowerCase() !== 'include' || depth >= maxDepth || visited.size >= MAX_CONFIG_FILES) continue;
         for (const value of values) {
+          if (visited.size >= MAX_CONFIG_FILES) break;
           const expanded = expandEnvVars(value, env);
           const pattern = isAbsolute(expanded) ? expanded : resolve(base, expanded);
-          for (const included of await expandInclude(pattern)) await visit(included, depth + 1);
+          let files = includes.get(pattern);
+          if (!files) {
+            files = await expandInclude(pattern);
+            includes.set(pattern, files);
+          }
+          for (const [index, included] of files.entries()) {
+            if (visited.size >= MAX_CONFIG_FILES) break;
+            // Resolve just the next path during this read. Keep file contents,
+            // alias precedence and the visit limit in depth-first order.
+            const next = files[index + 1];
+            if (next && resolved.size + 1 < MAX_CONFIG_FILES) void resolveFile(next);
+            await visit(included, depth + 1);
+          }
         }
       }
     } catch {

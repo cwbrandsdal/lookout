@@ -33,19 +33,16 @@ export function parseFontRegistryLine(line: string): string[] {
   if (!trimmed.includes('REG_')) return [];
   const match = /^(.+?)\s+REG_\w+\s+/.exec(trimmed);
   if (!match?.[1]) return [];
-  return match[1]
-    .replace(/\s+\((?:TrueType|OpenType|All res)\)$/i, '')
-    .split(/\s*&\s*/)
-    .map((name) => name.trim())
-    .filter(Boolean);
+  const names = match[1].replace(/\s+\((?:TrueType|OpenType|All res)\)$/i, '');
+  return names.includes('&') ? names.split(/\s*&\s*/).map((name) => name.trim()).filter(Boolean) : [names];
 }
 
 /** "MesloLGM Nerd Font Bold Italic" -> "MesloLGM Nerd Font". */
 export function fontFamilyFromRegistryName(name: string): string {
-  let family = name.trim();
+  const trimmed = name.trim();
   // At most two passes ("X Bold Italic" is one suffix; "X Regular Italic" two).
-  for (let pass = 0; pass < 2 && STYLE_SUFFIX.test(family); pass += 1) family = family.replace(STYLE_SUFFIX, '');
-  return family.trim() || name.trim();
+  const family = trimmed.replace(STYLE_SUFFIX, '');
+  return family === trimmed ? family : family.replace(STYLE_SUFFIX, '');
 }
 
 function resolveRegExecutable(): string {
@@ -62,14 +59,16 @@ function queryRegistry(key: string): Promise<string[]> {
 }
 
 export function buildFontInventory(rawNames: string[]): FontInventory {
+  const unique = [...new Set(rawNames)];
   const families = new Map<string, string>();
-  for (const name of rawNames) {
+  for (const name of unique) {
     const family = fontFamilyFromRegistryName(name);
-    if (!families.has(family.toLowerCase())) families.set(family.toLowerCase(), family);
+    const key = family.toLowerCase();
+    if (!families.has(key)) families.set(key, family);
   }
   return {
     families: [...families.values()].sort((left, right) => left.localeCompare(right)),
-    rawNames: [...new Set(rawNames)],
+    rawNames: unique,
   };
 }
 

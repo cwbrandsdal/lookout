@@ -4,10 +4,12 @@ import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ProfileDefinition } from '../../src/shared/settings';
 import { BUILTIN_SCHEMES } from '../../src/shared/color-schemes';
+import * as discovery from './detect';
 import { importWindowsTerminal } from './windows-terminal';
 
 const folders: string[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(folders.splice(0).map((folder) => rm(folder, { recursive: true, force: true })));
 });
 
@@ -63,6 +65,41 @@ async function fixture(settings: unknown, state?: unknown, edition: 'stable' | '
 }
 
 describe('importWindowsTerminal', () => {
+  it('requests only supported dynamic sources and skips probes for static and pre-detected imports', async () => {
+    const scan = vi.spyOn(discovery, 'detectProfiles').mockResolvedValue(detected);
+    const fixed = await fixture({ profiles: [
+      realSettings.profiles.list[0], realSettings.profiles.list[2],
+      { name: 'PowerShell', source: 'Vendor.Custom', commandline: 'custom.exe' },
+    ] });
+    const result = await importWindowsTerminal({ env: fixed.env });
+    expect(result?.profiles).toHaveLength(1);
+    expect(result?.warnings).toContain('Skipped "PowerShell": Vendor.Custom is unsupported or its shell is not installed.');
+    const { env } = await fixture(realSettings);
+    await importWindowsTerminal({ env, detected });
+    expect(scan).not.toHaveBeenCalled();
+    expect((await importWindowsTerminal({ env }))?.profiles).toHaveLength(7);
+    expect(scan).toHaveBeenCalledExactlyOnceWith({ env, dynamicSources: new Set(['pwsh', 'wsl', 'visualStudio']) });
+  });
+
+  it('reserves dynamic ids before static collisions and retains the last dynamic overrides in place', async () => {
+    const { env } = await fixture({
+      profiles: [
+        { name: 'pwsh', commandline: 'custom.exe' },
+        { name: 'pwsh 2', commandline: 'custom2.exe' },
+        { name: 'pwsh', commandline: 'custom3.exe' },
+        { name: 'Original', source: 'Windows.Terminal.PowershellCore' },
+        { name: 'Last', commandline: 'cmd.exe' },
+        { name: 'Renamed', source: 'Windows.Terminal.PowershellCore' },
+      ],
+      actions: [{ command: { action: 'newTab', index: 5 }, keys: 'ctrl+5' }],
+    });
+    const result = await importWindowsTerminal({ env, detected });
+    expect(result?.profiles.map(({ id }) => id)).toEqual(['pwsh-2', 'pwsh-2-2', 'pwsh-3', 'pwsh', 'last']);
+    expect(result?.profiles[3].name).toBe('Renamed');
+    expect(result?.keybindings[0].args).toEqual({ index: 3 });
+    expect(result?.warnings).toHaveLength(1);
+  });
+
   it('imports the real-user fixture with dynamic resolution and modern Terminal.* bindings', async () => {
     const { env, path } = await fixture(realSettings);
     const snapshot = structuredClone(detected);

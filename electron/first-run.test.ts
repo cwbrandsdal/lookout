@@ -119,6 +119,32 @@ describe('buildInitialSettings', () => {
     expect(settings.profiles[0]).toMatchObject({ id: 'cmd', name: 'CMD' });
   });
 
+  it('matches each detected command once, respecting paths, arguments and exact id priority', () => {
+    const detected = [
+      { id: 'first', name: 'First', commandline: 'C:\\Tools\\shell.exe -i' },
+      { id: 'other', name: 'Other', commandline: 'D:\\Tools\\shell.exe -i' },
+      { id: 'login', name: 'Login', commandline: 'C:\\Tools\\shell.exe -l' },
+      { id: 'next', name: 'Next', commandline: 'C:\\Tools\\shell.exe -i' },
+    ];
+    const { settings } = buildInitialSettings({
+      defaults: createDefaultSettings(), detected, env,
+      wtImport: wtImport({ defaultProfileId: 'path', profiles: [
+        { id: 'path', name: 'D', commandline: 'D:\\Tools\\SHELL -I' },
+        { id: 'login', name: 'By ID', commandline: 'shell -i' },
+        { id: 'any', name: 'Any', commandline: 'shell -i' },
+        { id: 'last', name: 'Last', commandline: 'shell -i' },
+        { id: 'different', name: 'Different', commandline: 'shell -l' },
+      ] }),
+      v1: v1({ profiles: [
+        { id: 'new', name: 'New', commandline: 'C:\\Tools\\new.exe' },
+        { id: 'alias', name: 'Alias', commandline: 'new' },
+      ], referencedProfileIds: [] }),
+    });
+    expect(settings.defaultProfile).toBe('other');
+    expect(settings.profiles.map(({ id }) => id)).toEqual(['other', 'login', 'first', 'next', 'different', 'new', 'alias']);
+    expect(settings.profiles.filter(({ hidden }) => hidden).map(({ id }) => id)).toEqual(['alias']);
+  });
+
   it('uses the v1 font (Propo mapped) without WT, and Cascadia Mono without either', () => {
     const fromV1 = buildInitialSettings({ defaults: createDefaultSettings(), detected: DETECTED, wtImport: null, v1: v1(), env });
     expect(fromV1.settings.font).toMatchObject({ face: 'MesloLGL Nerd Font', size: 14, lineHeight: 1 });
@@ -137,6 +163,24 @@ describe('buildInitialSettings', () => {
     expect(settings.profiles.map((profile) => profile.id)).toEqual(['pwsh', 'windows-powershell', 'cmd']);
     expect(settings.defaultProfile).toBe('pwsh');
     expect(summary[0]).toContain('built-in');
+  });
+
+  it('replaces custom colors in their original position, ignoring only exact built-in copies', () => {
+    const builtin = BUILTIN_SCHEMES[0];
+    const defaults = createDefaultSettings();
+    defaults.schemes = [MINE, { ...MINE, name: 'Other' }];
+    const { settings } = buildInitialSettings({
+      defaults, detected: DETECTED, v1: null, env,
+      wtImport: wtImport({ schemes: [
+        { ...MINE, name: 'mine', background: '#112233' },
+        { ...MINE, name: 'MINE', background: '#334455' },
+        { ...builtin, background: '#123456' },
+        { ...builtin, name: builtin.name.toUpperCase() },
+      ] }),
+    });
+    expect(settings.schemes.map(({ name, background }) => [name, background])).toEqual([
+      ['MINE', '#334455'], ['Other', MINE.background], [builtin.name, '#123456'],
+    ]);
   });
 
   it('keeps migrated pwsh panes working without PowerShell 7 and defaults to Windows PowerShell', () => {
