@@ -302,7 +302,7 @@ const ProfileList = memo(function ProfileList({ profiles, defaultProfile, select
   return (
     <ul
       ref={list}
-      className={cx('settings-list', windowed && 'settings-list--windowed')}
+      className="settings-list settings-list--profiles"
       aria-label="Profiles"
       onFocus={(event) => setFocusedId(event.target.closest<HTMLElement>('[data-profile-id]')?.dataset.profileId)}
       onBlur={(event) => {
