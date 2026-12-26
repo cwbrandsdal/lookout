@@ -704,7 +704,7 @@ describe('PtyHost robustness', () => {
     expect(result.buffers).toEqual([{ sessionId: cleared.sessionId, paneId: 'pane-1', ownerWindowId: 'w', data: '' }]);
   });
 
-  it('returns a healthy sibling and bounds the wait from capture, even if quit arrives later', async () => {
+  it.each([undefined, 250, -1000])('keeps healthy siblings within the capture deadline (transport delay %s)', async (delay) => {
     const h = harness();
     const port = h.connect('w');
     const stuck = await h.create(port);
@@ -713,8 +713,9 @@ describe('PtyHost robustness', () => {
     vi.spyOn(h.host.getSession(healthy.sessionId)!, 'serialize').mockResolvedValue('fresh');
     vi.useFakeTimers();
     try {
-      h.host.handleMainMessage({ type: 'serialize', requestId: 'capture' });
-      await vi.advanceTimersByTimeAsync(SERIALIZE_TIMEOUT_MS - 1);
+      const deadlineMs = delay === undefined ? undefined : Date.now() + SERIALIZE_TIMEOUT_MS - delay;
+      h.host.handleMainMessage({ type: 'serialize', requestId: 'capture', deadlineMs });
+      await vi.advanceTimersByTimeAsync(SERIALIZE_TIMEOUT_MS - Math.max(0, delay ?? 0) - 1);
       h.host.handleMainMessage({ type: 'kill-all', requestId: 'quit' });
       await vi.advanceTimersByTimeAsync(0);
       expect(h.killedTrees).toEqual([stuck.pid, healthy.pid]);

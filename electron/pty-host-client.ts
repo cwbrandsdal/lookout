@@ -168,8 +168,10 @@ export class PtyHostClient {
   }
 
   async serialize(scrollbackLines: number, windowIds: string[], paneIds: string[]): Promise<SerializedBuffer[] | null> {
-    // Include transport time for a partial result if one mirror stalls.
-    const result = await this.request((requestId) => ({ type: 'serialize', requestId, scrollbackLines, windowIds, paneIds }),
+    // Queue delay counts against the host's wait. Reserve time for the reply
+    // so a stalled mirror cannot discard healthy siblings on a busy channel.
+    const deadlineMs = Date.now() + SERIALIZE_TIMEOUT_MS;
+    const result = await this.request((requestId) => ({ type: 'serialize', requestId, scrollbackLines, windowIds, paneIds, deadlineMs }),
       SERIALIZE_TIMEOUT_MS + 150);
     return result?.type === 'serialize-result' ? result.buffers : null;
   }

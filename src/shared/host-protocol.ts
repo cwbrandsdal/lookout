@@ -118,7 +118,7 @@ export type MainToHost =
   /** The window is gone. `killSessions: false` keeps its sessions alive (e.g. tab moved / app quitting with serialization done). */
   | { type: 'disconnect-window'; windowId: string; killSessions: boolean }
   | { type: 'transfer-sessions'; fromWindowId: string; windowId: string; sessionIds: string[] }
-  | { type: 'serialize'; requestId: string; scrollbackLines: number; windowIds?: string[]; paneIds?: string[] }
+  | { type: 'serialize'; requestId: string; scrollbackLines: number; windowIds?: string[]; paneIds?: string[]; deadlineMs?: number }
   | { type: 'list'; requestId: string }
   | { type: 'kill-all'; requestId: string }
   | { type: 'set-scrollback'; scrollback: number }

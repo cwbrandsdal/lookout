@@ -431,12 +431,14 @@ export class PtyHost {
     const panes = Array.isArray(message.paneIds) ? new Set(message.paneIds) : null;
     const sessions = [...this.sessions.values()].filter((session) =>
       (!owners || owners.has(session.ownerWindowId)) && (!panes || panes.has(session.paneId)));
-    // One deadline per request, starting at admission, including requests
-    // from windows that closed before quit. Omit failures so their previous
-    // files stay intact, but keep a successful capture of a cleared screen.
+    // The main process starts the clock before posting. Cap the wait even
+    // after a wall-clock change or when a caller omits the deadline.
+    const remaining = typeof message.deadlineMs === 'number' && Number.isFinite(message.deadlineMs)
+      ? Math.max(0, Math.min(SERIALIZE_TIMEOUT_MS, message.deadlineMs - Date.now()))
+      : SERIALIZE_TIMEOUT_MS;
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), SERIALIZE_TIMEOUT_MS);
+      timer = setTimeout(() => resolve(null), remaining);
     });
     try {
       const options = { scrollback, excludeAltBuffer: true, excludeModes: true };

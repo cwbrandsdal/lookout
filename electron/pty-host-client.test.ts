@@ -30,6 +30,7 @@ describe('PTY host shutdown', () => {
     client.beginShutdown();
     const capture = client.serialize(100, ['w'], ['p']);
     const cleanup = client.killAll();
+    expect(child.postMessage.mock.calls[1][0]).toMatchObject({ deadlineMs: Date.now() + SERIALIZE_TIMEOUT_MS });
     expect(child.postMessage.mock.calls.map(([message]) => message.type)).toEqual(['init', 'serialize', 'kill-all']);
     await vi.advanceTimersByTimeAsync(SERIALIZE_TIMEOUT_MS);
     child.emit('message', { type: 'serialize-result', requestId: 'main-1', buffers: [] });
