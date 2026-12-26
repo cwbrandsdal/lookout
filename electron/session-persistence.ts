@@ -21,6 +21,7 @@ type Snapshot = { paneId: string; data: string }[] | null;
 interface ClosingWindow {
   spec: WindowSpec;
   saved: Promise<void>;
+  policyReady?: Promise<void>;
 }
 
 /** The last normal window can close before quit, stay in the tray, or be reopened during the save. */
@@ -41,10 +42,22 @@ export class SessionPersistence {
     return this.closing.get(windowId)?.saved;
   }
 
-  close(spec: WindowSpec, last: boolean): Promise<void> {
+  close(spec: WindowSpec, last: boolean, policyReady?: Promise<void>): Promise<void> {
     const previous = this.closing.get(spec.id);
     if (previous?.spec === spec) return previous.saved;
 
+    // Register immediately. A tray reopen can reuse this id even before a
+    // pending settings write determines whether to keep the last window.
+    policyReady ??= previous?.policyReady;
+    const begin = () => this.saveClose(spec, last, !!previous);
+    const saved = (policyReady ? policyReady.then(begin) : begin()).finally(() => {
+      if (this.closing.get(spec.id)?.saved === saved) this.closing.delete(spec.id);
+    });
+    this.closing.set(spec.id, { spec, saved, policyReady });
+    return saved;
+  }
+
+  private saveClose(spec: WindowSpec, last: boolean, previous: boolean): Promise<void> {
     const retain = last && spec.tabs.length > 0 && this.settings().window.restoreSession;
     if (retain) {
       this.state.setWindow(spec);
@@ -58,14 +71,14 @@ export class SessionPersistence {
     // touching the old host twice. Discarded windows can still own old files.
     const captured = previous ? Promise.resolve([]) : this.capture(retain ? [spec] : [])
       .finally(() => this.host.disconnectWindow(spec.id, true));
-    const saved = this.save(captured).finally(() => {
-      if (this.closing.get(spec.id)?.saved === saved) this.closing.delete(spec.id);
-    });
-    this.closing.set(spec.id, { spec, saved });
-    return saved;
+    return this.save(captured);
   }
 
   async shutdown(open: WindowSpec[]): Promise<void> {
+    // All closes must have posted their captures before kill-all. Do not
+    // wait for replies, which can overlap process cleanup.
+    const pending = [...this.closing.values()].filter((entry) => entry.policyReady);
+    if (pending.length) await Promise.all(pending.map((entry) => entry.policyReady));
     const { restoreSession } = this.settings().window;
     const retained = open.filter((spec) => spec.kind === 'quake' || restoreSession);
     for (const spec of retained) this.state.setWindow(spec);

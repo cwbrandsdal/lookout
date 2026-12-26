@@ -54,6 +54,27 @@ afterEach(async () => {
 });
 
 describe('session persistence', () => {
+  it.each([true, false])('respects a pending edit on last close and immediate quit (buffers=%s)', async (buffers) => {
+    settings.window.restoreSession = false;
+    let ready!: () => void;
+    const policy = new Promise<void>((resolve) => { ready = resolve; });
+    const closing = sessions.close(a, true, policy);
+    expect(sessions.pendingClose('a')).toBe(closing);
+    const quit = sessions.shutdown([]);
+    expect(host.killAll).not.toHaveBeenCalled();
+    expect(host.serialize).not.toHaveBeenCalled();
+    settings.window.restoreSession = true;
+    settings.window.restoreBuffers = buffers;
+    ready();
+    await Promise.all([closing, quit]);
+    expect(state.get().windows).toMatchObject([{ id: 'a' }]);
+    expect(host.serialize).toHaveBeenCalledTimes(buffers ? 1 : 0);
+    if (buffers) expect(host.serialize).toHaveBeenCalledBefore(host.killAll);
+    expect(await state.readBuffer('p1')).toBe(buffers ? 'first' : null);
+    expect(host.disconnectWindow).toHaveBeenCalledOnce();
+    expect(host.killAll).toHaveBeenCalledOnce();
+  });
+
   it('keeps the last window in the tray through a later empty quit', async () => {
     await sessions.close(a, true);
     expect(host.disconnectWindow).toHaveBeenCalledExactlyOnceWith('a', true);

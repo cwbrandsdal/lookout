@@ -102,6 +102,7 @@ export class SettingsStore {
   private reloadTimer: NodeJS.Timeout | null = null;
   /** Serializes writes and external reloads so a reload never reads a half-applied update. */
   private queue: Promise<unknown> = Promise.resolve();
+  private stopping = false;
   private disposed = false;
 
   private constructor(dir: string, settings: LookoutSettings, loadWarnings: string[], debounceMs: number) {
@@ -234,6 +235,7 @@ export class SettingsStore {
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.stopping) return Promise.reject(new Error(this.disposed ? 'SettingsStore is disposed.' : 'SettingsStore is closing.'));
     const run = () => withSettingsLock(this.path, () => {
       if (this.disposed) throw new Error('SettingsStore is disposed.');
       return operation();
@@ -275,12 +277,18 @@ export class SettingsStore {
     return () => this.errorListeners.delete(listener);
   }
 
-  dispose(): void {
-    this.disposed = true;
+  /** Freeze admission while allowing already queued edits to reach disk. */
+  beginShutdown(): void {
+    this.stopping = true;
     this.watcher?.close();
     this.watcher = null;
     if (this.reloadTimer) clearTimeout(this.reloadTimer);
     this.reloadTimer = null;
+  }
+
+  dispose(): void {
+    this.beginShutdown();
+    this.disposed = true;
     this.changeListeners.clear();
     this.errorListeners.clear();
   }
@@ -311,7 +319,7 @@ export class SettingsStore {
   }
 
   private scheduleReload(): void {
-    if (this.disposed) return;
+    if (this.stopping) return;
     if (this.reloadTimer) clearTimeout(this.reloadTimer);
     this.reloadTimer = setTimeout(() => {
       this.reloadTimer = null;

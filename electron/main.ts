@@ -303,7 +303,7 @@ async function handleWindowClosed(managed: ManagedWindow, last: boolean): Promis
     return;
   }
 
-  await sessions.close(managed.spec, last);
+  await sessions.close(managed.spec, last, last ? waitForSettings() : undefined);
   if (!quitting && last && !settings().window.keepRunningInTray && !windows.lastFocusedNormal()) {
     app.quit();
   }
@@ -1038,18 +1038,32 @@ function openInVsCode(target: string, line?: number, column?: number): void {
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-app.on('window-all-closed', () => {
+app.on('window-all-closed', async () => {
   // Stay resident in the tray (instant reopen); quitting is explicit.
-  if (testMode || !settingsStore || !settings().window.keepRunningInTray) {
-    app.quit();
-  }
+  if (testMode || !settingsStore) return app.quit();
+  await waitForSettings();
+  if (!quitting && !windows.all().length && !settings().window.keepRunningInTray) app.quit();
 });
 
 const finalSnapshots = new Map<ManagedWindow, () => void>();
 const finalMoves: WindowSpec[] = [];
 
+/** Leave room inside the five-second exit budget for capture, cleanup and disk I/O. */
+async function waitForSettings(): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      console.warn('[lookout] settings still pending, using the last committed session policy');
+      resolve();
+    }, 750);
+  });
+  await Promise.race([settingsStore.idle(), timeout]);
+  clearTimeout(timer);
+}
+
 async function shutdownWindows(): Promise<void> {
   const open = windows.all();
+  const policyReady = waitForSettings();
   // A split or move may still be inside the renderer's save debounce. Give
   // every responsive renderer one round trip, with a shared crash deadline.
   const replies: Promise<void>[] = [];
@@ -1074,6 +1088,8 @@ async function shutdownWindows(): Promise<void> {
     clearTimeout(deadline);
     finalSnapshots.clear();
   }
+  await policyReady;
+  settingsStore.dispose();
   await sessions.shutdown([...open.map((managed) => managed.spec), ...finalMoves]);
 }
 
@@ -1090,6 +1106,7 @@ app.on('before-quit', (event) => {
 
   quitting = true;
   profileRescanner?.dispose();
+  settingsStore.beginShutdown();
   host.beginShutdown();
   const shutdown = shutdownWindows();
   let deadline: NodeJS.Timeout | undefined;

@@ -31,6 +31,17 @@ afterEach(async () => {
 });
 
 describe('revisioned Settings edits', () => {
+  it('finishes admitted writes and excludes later changes during shutdown', async () => {
+    const store = await open();
+    const edit = store.patch({ window: { restoreBuffers: false, restoreSession: true } }, store.revision);
+    store.beginShutdown();
+    await expect(store.patch({ window: { restoreBuffers: true } }, store.revision)).rejects.toThrow('closing');
+    await store.idle();
+    expect(await edit).toMatchObject({ stale: false, changed: true });
+    expect(store.get().window).toMatchObject({ restoreBuffers: false, restoreSession: true });
+    expect(JSON.parse(await readFile(store.path, 'utf8'))).toEqual(store.get());
+  });
+
   it('rebases simultaneous edits from independent stores sharing one file', async () => {
     const a = await open(undefined, false);
     const b = await open(undefined, false);
