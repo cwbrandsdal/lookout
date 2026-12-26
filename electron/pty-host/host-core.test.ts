@@ -209,6 +209,31 @@ describe('PtyHost retirement', () => {
     expect(h.killedTrees).toEqual([stale.pid]);
   });
 
+  it.each([false, true])('waits for cleanup after spawn succeeds but session setup fails (tree failure %s)', async (fail) => {
+    let finish!: () => void;
+    const cleaning = new Promise<void>((resolve) => { finish = resolve; });
+    const h = harness({ killTree: async () => {
+      await cleaning;
+      if (fail) throw new Error('tree already gone');
+    } });
+    const listener = vi.spyOn(FakePty.prototype, 'onData').mockImplementationOnce(() => { throw new Error('listener failed'); });
+    try {
+      await expect(h.create(h.connect('w'))).rejects.toThrow('listener failed');
+      expect(h.host.sessionIds).toEqual([]);
+      const quit = h.mainRequest({ type: 'kill-all' }, 'kill-all-result');
+      const repeated = h.mainRequest({ type: 'kill-all' }, 'kill-all-result');
+      await sleep(10);
+      expect(h.main.some((event) => event.type === 'kill-all-result')).toBe(false);
+      finish();
+      await Promise.all([quit, repeated]);
+      expect(h.killedTrees).toEqual([h.ptys[0].pid]);
+      expect(h.ptys[0].kills).toBe(1);
+    } finally {
+      finish();
+      listener.mockRestore();
+    }
+  });
+
   it('serializes routine closures and skips a queued shell that exited on its own', async () => {
     let finish!: () => void;
     const cleaning = new Promise<void>((resolve) => { finish = resolve; });

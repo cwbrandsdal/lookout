@@ -180,7 +180,7 @@ export class PtyHost {
   private readonly sessions = new Map<string, Session>();
   private readonly windows = new Map<string, WindowConnection>();
   private readonly pendingKills = new Set<Session>();
-  private readonly pendingSerializes = new Set<Promise<void>>();
+  private readonly pendingShutdownWork = new Set<Promise<void>>();
   private shutdown: Promise<void> | null = null;
   private config: HostConfig = {
     shellIntegrationDir: '',
@@ -222,7 +222,7 @@ export class PtyHost {
     this.sessions.clear();
     // A serialize request accepted before kill-all already queued its cut.
     // Reap trees while the mirrors drain and send replies before the final ACK.
-    await Promise.allSettled([...this.pendingSerializes, ...pending.map((session) => session.kill())]);
+    await Promise.allSettled([...this.pendingShutdownWork, ...pending.map((session) => session.kill())]);
     for (const session of pending) session.dispose();
     this.pendingKills.clear();
   }
@@ -266,12 +266,9 @@ export class PtyHost {
       case 'disconnect-window':
         this.disconnectWindow(message);
         break;
-      case 'serialize': {
-        const work = this.serialize(message);
-        this.pendingSerializes.add(work);
-        this.background('serialize', work.finally(() => this.pendingSerializes.delete(work)));
+      case 'serialize':
+        this.joinOnShutdown('serialize', this.serialize(message));
         break;
-      }
       case 'list':
         if (typeof message.requestId === 'string') {
           this.postToMain({ type: 'list-result', requestId: message.requestId, sessions: this.mainSessionList() });
@@ -605,17 +602,21 @@ export class PtyHost {
       session.attachNew(connection.port, connection.windowId, message.sixel === true);
       this.postToPort(connection.port, { type: 'create-result', requestId, ok: true, session: session.info() });
     } catch (error) {
-      if (pty) {
-        const orphan = pty;
-        void this.killTree(orphan.pid).finally(() => {
-          try {
-            orphan.kill();
-          } catch {
-            // Already gone.
-          }
-        });
-      }
+      if (pty) this.joinOnShutdown('orphan cleanup', this.killOrphan(pty));
       this.postToPort(connection.port, { type: 'create-result', requestId, ok: false, error: describeError(error) });
+    }
+  }
+
+  /** Spawn succeeded but session setup failed before the host could track it. */
+  private async killOrphan(pty: PtyLike): Promise<void> {
+    try {
+      await this.killTree(pty.pid);
+    } finally {
+      try {
+        pty.kill();
+      } catch {
+        // Already gone.
+      }
     }
   }
 
@@ -828,6 +829,11 @@ export class PtyHost {
     } catch (error) {
       this.log('error', `Pty host ${label} failed: ${describeError(error)}`);
     }
+  }
+
+  private joinOnShutdown(label: string, work: Promise<void>): void {
+    this.pendingShutdownWork.add(work);
+    this.background(label, work.finally(() => this.pendingShutdownWork.delete(work)));
   }
 
   private background(label: string, work: Promise<unknown>): void {
