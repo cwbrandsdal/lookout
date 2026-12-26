@@ -58,6 +58,8 @@ Lookout is a Windows terminal app meant to replace Windows Terminal. It is built
 
 Every shortcut can be changed under Settings → Keyboard or in `settings.json`.
 
+Find searches as you type. Above 5,000 terminal rows it waits for a 40 ms pause and shows an ellipsis while the search is pending. Enter and Shift+Enter search immediately. Highlighting is limited to 2,000 matches.
+
 ## Pasting
 
 Single-line pastes wait for you to press Enter by default: trailing line breaks are removed so a copied command does not run immediately. To keep those line breaks, turn on **Settings → Terminal → Clipboard → Auto-submit single-line paste**, or set `terminal.autoSubmitSingleLinePaste` to `true` in `settings.json`.
@@ -88,9 +90,11 @@ Everything lives in `%APPDATA%\Lookout`:
 
 The administrator window keeps its own `state.json` and `buffers\` in `%APPDATA%\Lookout-Admin`, but uses the same `settings.json`. Workspaces marked "Run as administrator" are copied into it whenever they're opened. A copy edited in the administrator window is kept until the original changes.
 
-Settings edits are saved immediately or after a short typing delay. Normal and administrator instances take turns writing the shared file. If Lookout detects a change from another window or an external editor, it rebuilds the pending edit against the latest revision. Revisions are local to the running app and never added to the JSON file. A save rotates the previous valid file to `.bak`. A broken file is set aside with a `.corrupt-<timestamp>` suffix during recovery.
+Settings edits are saved immediately or after a short typing delay. Normal and administrator instances take turns writing the shared file. If Lookout detects a change from another window or an external editor, it rebuilds the pending edit against the latest revision. Revisions are local to the running app and never added to the JSON file. A save normally rotates the previous valid file to `.bak`. If disk space runs low, Lookout prioritizes saving the primary file. Closing the last window or quitting allows up to 750 ms for pending Settings writes before using the last committed restore settings. A broken file is set aside with a `.corrupt-<timestamp>` suffix during recovery.
 
 An early refresh in Settings → Profiles takes the place of the scheduled startup scan. Windows that refresh together share the same scan. Lookout keeps existing profiles visible when their detection check times out or fails. A later refresh checks again.
+
+With more than 128 entries, the Profiles list and context menus render the visible rows and nearby items, keeping keyboard targets mounted. When Electron reports accessibility support, Lookout renders the entire list.
 
 A v1 `lookout-state.json` is migrated on first launch: project spaces become workspaces and open spaces become tabs. The old file is kept as `lookout-state.v1-migrated.json`.
 
@@ -105,6 +109,7 @@ npm run build          # typecheck + renderer + electron bundles
 node scripts/ui-smoke.mjs C:\temp\shots   # drives the built app end-to-end, saves screenshots
 node scripts/ui-panes.mjs                 # pane editing: anchors, drag to dock/swap, dividers
 node scripts/ui-anchors.mjs               # split anchors under realistic mouse use (jitter, slide-off, Esc)
+node scripts/ui-profiles.mjs              # profile menus and repeated clicks across the 128-row threshold
 node scripts/ui-admin.mjs                 # "Run as administrator" workspaces, with a stand-in admin instance (no UAC)
 ```
 
@@ -159,7 +164,7 @@ node scripts/handoff-e2e.mjs --i-consent        # Windows → helper → the rea
 
 Each window gets its own MessagePort straight to the pty host; terminal data never passes through the main process.
 
-The focused restored pane starts first. Other panes start in a bounded queue. The host keeps a headless terminal for each shell, including stopped sessions retained across reloads and tab moves. A missing transferred shell needs an explicit restart to avoid replaying the original startup command.
+The focused restored pane starts first. Other panes start in a bounded queue. The host keeps a headless terminal for each shell, including stopped sessions retained across reloads and tab moves. When a transferred shell is missing or already stopped, Lookout keeps it stopped across reloads and restores. Press Enter or choose **Restart pane** to start it again. This prevents a transfer from replaying a startup command.
 
 The Windows console relay shares one worker across compatible node-pty 1.1.0 sessions. A different node-pty version uses its own implementation. When upgrading node-pty, recheck natural exits, fallback to Windows' built-in ConPTY, process cleanup and reattachment under load. The snapshot fast path also depends on the pinned xterm serializer. Compare its output with the upstream serializer on wrapped, colored and wide text before updating it.
 
