@@ -10,6 +10,9 @@ type InitMessage = Extract<MainToHost, { type: 'init' }>;
 type ListedSession = SessionInfo & { ownerWindowId: string | null };
 
 const REQUEST_TIMEOUT_MS = 5000;
+// Keep capture under 4 s including the reply. The 5 s app shutdown budget
+// also covers a pending settings write (up to 750 ms) and saving the files.
+const SERIALIZE_REPLY_MS = 500;
 
 /**
  * Owns the pty host utility process: forks it, plumbs one MessagePort per
@@ -172,7 +175,7 @@ export class PtyHostClient {
     // so a stalled mirror cannot discard healthy siblings on a busy channel.
     const deadlineMs = Date.now() + SERIALIZE_TIMEOUT_MS;
     const result = await this.request((requestId) => ({ type: 'serialize', requestId, scrollbackLines, windowIds, paneIds, deadlineMs }),
-      SERIALIZE_TIMEOUT_MS + 150);
+      SERIALIZE_TIMEOUT_MS + SERIALIZE_REPLY_MS);
     return result?.type === 'serialize-result' ? result.buffers : null;
   }
 

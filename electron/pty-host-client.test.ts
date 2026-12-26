@@ -32,11 +32,21 @@ describe('PTY host shutdown', () => {
     const cleanup = client.killAll();
     expect(child.postMessage.mock.calls[1][0]).toMatchObject({ deadlineMs: Date.now() + SERIALIZE_TIMEOUT_MS });
     expect(child.postMessage.mock.calls.map(([message]) => message.type)).toEqual(['init', 'serialize', 'kill-all']);
-    await vi.advanceTimersByTimeAsync(SERIALIZE_TIMEOUT_MS);
+    // A stalled sibling can exhaust the host deadline while a healthy
+    // snapshot still needs to travel back through a busy message queue.
+    await vi.advanceTimersByTimeAsync(SERIALIZE_TIMEOUT_MS + 350);
     child.emit('message', { type: 'serialize-result', requestId: 'main-1', buffers: [] });
     child.emit('message', { type: 'kill-all-result', requestId: 'main-2' });
     expect(await capture).toEqual([]);
     await cleanup;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('leaves time within the quit deadline for saving files when capture never replies', async () => {
+    const { client } = setup();
+    const capture = client.serialize(100, ['w'], ['p']);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(await capture).toBeNull();
     expect(vi.getTimerCount()).toBe(0);
   });
 
