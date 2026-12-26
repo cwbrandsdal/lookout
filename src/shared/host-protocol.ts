@@ -5,8 +5,8 @@
 // Ownership: every session belongs to a window id. A session created over a
 // window's port is owned by that window. Main transfers ownership before
 // disconnecting a source window. The destination attaches over its own port.
-// Sessions survive renderer reloads. They only die
-// when killed, when they exit, or when their window is closed for good.
+// Sessions survive renderer reloads. A natural exit remains available for
+// reattachment until an owning listener consumes it or the window closes.
 //
 // Flow control: the host counts characters sent to the owner that the owner
 // has not yet acknowledged. The renderer acks after xterm has parsed the data
@@ -87,7 +87,8 @@ export type RendererToHost =
   | { type: 'attach'; requestId: string; sessionId: string; paneId: string; cols: number; rows: number; sixel?: boolean }
   | { type: 'input'; sessionId: string; data: string }
   | { type: 'resize'; sessionId: string; cols: number; rows: number }
-  | { type: 'ack'; sessionId: string; chars: number }
+  | { type: 'ack'; sessionId: string; stream: number; chars: number }
+  | { type: 'exit-ack'; sessionId: string; stream: number }
   | { type: 'kill'; sessionId: string }
   | { type: 'list'; requestId: string };
 
@@ -98,10 +99,11 @@ export type HostToRenderer =
   | { type: 'create-result'; requestId: string; ok: false; error: string }
   | ({ type: 'attach-result'; requestId: string; ok: true } & AttachSnapshot)
   | { type: 'attach-result'; requestId: string; ok: false; error: string; unconfirmed?: boolean }
-  | { type: 'data'; sessionId: string; data: string }
+  /** A fresh stream number invalidates late ACKs, even on a reused port. */
+  | { type: 'data'; sessionId: string; stream: number; data: string }
   /** Ordered between output batches so both parsers change character widths at the same byte. */
   | { type: 'unicode'; sessionId: string; version: UnicodeVersion }
-  | { type: 'exit'; sessionId: string; exitCode: number }
+  | { type: 'exit'; sessionId: string; stream: number; exitCode: number }
   | { type: 'list-result'; requestId: string; sessions: SessionInfo[] };
 
 // ---- Main -> host -----------------------------------------------------------

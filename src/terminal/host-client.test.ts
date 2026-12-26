@@ -44,13 +44,13 @@ describe('HostClient', () => {
       onUnicodeVersion: (version) => events.push(version),
       onExit: vi.fn(),
     });
-    port.send({ type: 'data', sessionId: 's', data: 'before' });
+    port.send({ type: 'data', sessionId: 's', stream: 1, data: 'before' });
     port.send({ type: 'unicode', sessionId: 's', version: 'graphemes' });
     port.send({ type: 'unicode', sessionId: 'other', version: '11' });
-    port.send({ type: 'data', sessionId: 's', data: 'after' });
+    port.send({ type: 'data', sessionId: 's', stream: 1, data: 'after' });
     expect(events).toEqual(['before', 'graphemes', 'after']);
     vi.advanceTimersByTime(100);
-    expect(port.sent).toEqual([{ type: 'ack', sessionId: 's', chars: 11 }]);
+    expect(port.sent).toEqual([{ type: 'ack', sessionId: 's', stream: 1, chars: 11 }]);
   });
 
   it('does not submit a timed-out create after the host finally connects', async () => {
@@ -112,24 +112,46 @@ describe('HostClient', () => {
     expect(port.sent.filter((message) => message.type === 'kill')).toEqual([{ type: 'kill', sessionId: 's' }]);
   });
 
+  it('only acknowledges an exit actually received by the current listener', () => {
+    const port = openPort();
+    const onExit = vi.fn();
+    const exit = { type: 'exit' as const, sessionId: 's', stream: 4, exitCode: 9 };
+    port.send(exit);
+    expect(port.sent).toEqual([]);
+    client.listen('s', { onData: vi.fn(), onExit });
+    port.send(exit);
+    expect(onExit).toHaveBeenCalledExactlyOnceWith(9);
+    expect(port.sent).toEqual([{ type: 'exit-ack', sessionId: 's', stream: 4 }]);
+  });
+
+  it('never combines pending or late credit from a previous stream on a reused port', () => {
+    const port = openPort();
+    const callbacks: Array<() => void> = [];
+    client.listen('s', { onData: (_data, done) => callbacks.push(done), onExit: vi.fn() });
+    for (const stream of [1, 1, 3, 3]) port.send({ type: 'data', sessionId: 's', stream, data: 'word' });
+    for (const i of [0, 2, 1, 3]) callbacks[i]();
+    vi.runAllTimers();
+    expect(port.sent).toEqual([{ type: 'ack', sessionId: 's', stream: 3, chars: 8 }]);
+  });
+
   it('acknowledges parsed data in batches and discards old-port callbacks on reconnect', async () => {
     const first = openPort();
     const callbacks: Array<() => void> = [];
     const onExit = vi.fn();
     client.listen('s', { onData: (_data, done) => callbacks.push(done), onExit });
-    for (const data of ['abc', 'd'.repeat(FLOW_ACK_BATCH), 'pending', 'late']) first.send({ type: 'data', sessionId: 's', data });
+    for (const data of ['abc', 'd'.repeat(FLOW_ACK_BATCH), 'pending', 'late']) first.send({ type: 'data', sessionId: 's', stream: 1, data });
     expect(first.sent).toEqual([]);
     callbacks[0]();
     callbacks[1]();
-    expect(first.sent).toEqual([{ type: 'ack', sessionId: 's', chars: FLOW_ACK_BATCH + 3 }]);
+    expect(first.sent).toEqual([{ type: 'ack', sessionId: 's', stream: 1, chars: FLOW_ACK_BATCH + 3 }]);
     callbacks[2]();
     const creating = client.create('a', launch, 80, 24);
     const second = openPort();
     expect(first.closed).toHaveBeenCalledOnce();
     expect(await creating).toMatchObject({ ok: false });
     callbacks[3]();
-    first.send({ type: 'exit', sessionId: 's', exitCode: 1 });
-    second.send({ type: 'exit', sessionId: 's', exitCode: 1 });
+    first.send({ type: 'exit', sessionId: 's', stream: 1, exitCode: 1 });
+    second.send({ type: 'exit', sessionId: 's', stream: 1, exitCode: 1 });
     vi.runAllTimers();
     expect(onExit).not.toHaveBeenCalled();
     expect(second.sent).toEqual([]);

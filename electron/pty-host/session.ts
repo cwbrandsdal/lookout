@@ -102,10 +102,7 @@ export interface SessionOptions {
   createdAt?: string;
   killTree: (pid: number) => Promise<void>;
   log: Logger;
-  /**
-   * The pty exited and the exit has been reported to the attached port, if
-   * any. The host drops attached sessions and keeps detached ones listed.
-   */
+  /** The PTY exited. An attached renderer still has to acknowledge delivery. */
   onExit: (session: Session) => void;
 }
 
@@ -170,6 +167,7 @@ export class Session {
   private killTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Flow control. `unacked` counts characters posted to the port but not yet acked.
+  private stream = 0;
   private unacked = 0;
   private rendererPaused = false;
   private mirrorPaused = false;
@@ -251,6 +249,11 @@ export class Session {
     return this.port === port;
   }
 
+  /** A retired port can still have callbacks outstanding on the renderer. */
+  acceptsAck(stream: unknown, exit = false): boolean {
+    return stream === this.stream && (!exit || this.exitReported);
+  }
+
   /** @internal Flow-control state, for tests and diagnostics. */
   get flowState(): { unacked: number; paused: boolean; mirrorPending: number } {
     return { unacked: this.unacked, paused: this.ptyPaused, mirrorPending: this.mirror.pending + this.output.length };
@@ -316,7 +319,7 @@ export class Session {
     this.pendingAttach = token;
     this.mirror.enqueue(() => this.completeAttach(token));
     // An ACK from the same port can still arrive for a previous batch.
-    if (!samePort) this.resetFlow();
+    if (!samePort || this.exited) this.resetFlow();
     else this.updatePause();
     if (superseded && !superseded.replied) {
       this.safePost(superseded.port, {
@@ -539,7 +542,7 @@ export class Session {
   private reportExit(): void {
     if (!this.exited || this.exitReported || this.disposed || this.pendingAttach || this.sending) return;
     this.exitReported = true;
-    if (this.port && !this.safePost(this.port, { type: 'exit', sessionId: this.id, exitCode: this.exitCode ?? 0 })) {
+    if (this.port && !this.safePost(this.port, { type: 'exit', sessionId: this.id, stream: this.stream, exitCode: this.exitCode ?? 0 })) {
       this.port = null;
     }
     this.onExitCallback(this);
@@ -642,7 +645,7 @@ export class Session {
         // produce new bytes synchronously, even in the middle of this call.
         this.unacked += batch.data.length;
         batch.delivery = this.sixel ? 'sixel' : 'renderer';
-        if (!this.safePost(port, { type: 'data', sessionId: this.id, data: batch.data })) {
+        if (!this.safePost(port, { type: 'data', sessionId: this.id, stream: this.stream, data: batch.data })) {
           batch.delivery = 'detached';
           if (this.port === port) this.detach();
         }
@@ -655,6 +658,7 @@ export class Session {
   }
 
   private resetFlow(): void {
+    this.stream++;
     this.unacked = 0;
     this.rendererPaused = false;
     this.updatePause();

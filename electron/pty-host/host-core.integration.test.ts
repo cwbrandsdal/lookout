@@ -46,6 +46,7 @@ class RendererEmulator implements WindowPort {
   holdAcks = false;
   closed = false;
   private parsedUnacked = 0;
+  private stream = 0;
   private messageListener: ((message: unknown) => void) | null = null;
 
   constructor() {
@@ -78,7 +79,7 @@ class RendererEmulator implements WindowPort {
   /** Acks everything parsed so far (used while acks are held). */
   releaseAcks(): void {
     if (this.parsedUnacked > 0 && this.sessionId) {
-      this.send({ type: 'ack', sessionId: this.sessionId, chars: this.parsedUnacked });
+      this.send({ type: 'ack', sessionId: this.sessionId, stream: this.stream, chars: this.parsedUnacked });
       this.parsedUnacked = 0;
     }
   }
@@ -110,17 +111,19 @@ class RendererEmulator implements WindowPort {
         }
         break;
       case 'data':
+        this.stream = message.stream;
         this.raw += message.data;
         this.term.write(message.data, () => {
           this.parsedUnacked += message.data.length;
           while (!this.holdAcks && this.parsedUnacked >= FLOW_ACK_BATCH) {
-            this.send({ type: 'ack', sessionId: message.sessionId, chars: FLOW_ACK_BATCH });
+            this.send({ type: 'ack', sessionId: message.sessionId, stream: message.stream, chars: FLOW_ACK_BATCH });
             this.parsedUnacked -= FLOW_ACK_BATCH;
           }
         });
         break;
       case 'exit':
         this.exitCode = message.exitCode;
+        this.send({ type: 'exit-ack', sessionId: message.sessionId, stream: message.stream });
         break;
       default:
         break;

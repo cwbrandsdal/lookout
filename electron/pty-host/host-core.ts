@@ -479,9 +479,14 @@ export class PtyHost {
       }
       case 'ack': {
         const session = this.attachedSession(connection, message.sessionId);
-        if (session && typeof message.chars === 'number') {
+        if (session?.acceptsAck(message.stream) && typeof message.chars === 'number') {
           session.ack(message.chars);
         }
+        break;
+      }
+      case 'exit-ack': {
+        const session = this.attachedSession(connection, message.sessionId);
+        if (session?.acceptsAck(message.stream, true)) this.removeSession(session);
         break;
       }
       case 'kill': {
@@ -699,20 +704,16 @@ export class PtyHost {
   }
 
   private handleSessionExit(session: Session): void {
-    // Reported to an attached owner: done. Otherwise keep it listed as exited
-    // until its owner reattaches or definitively closes the window.
-    if (session.attached || this.pendingKills.has(session)) {
-      this.removeSession(session);
-    }
+    // A successful post can cross a tear-off or reload. Keep a natural exit
+    // available for the new owner until a listener acknowledges it. Explicit
+    // kills are already retired and have no renderer left to send that ACK.
+    if (this.sessions.get(session.id) !== session) session.dispose(true);
   }
 
   private removeSession(session: Session): void {
-    if (this.sessions.get(session.id) === session) {
-      this.sessions.delete(session.id);
-    }
-    // A natural exit may race an accepted save. Retire the id immediately,
-    // but let its exact mirror cut finish before releasing xterm.
-    session.dispose(!this.pendingKills.has(session));
+    this.sessions.delete(session.id);
+    // Complete any accepted snapshot before releasing the mirror.
+    session.dispose(true);
   }
 
   private retire(session: Session): void {
@@ -732,7 +733,7 @@ export class PtyHost {
         await session.kill();
       } finally {
         this.pendingKills.delete(session);
-        if (!session.attached) session.dispose();
+        if (session.exited || !session.attached) session.dispose(true);
       }
     }
   }

@@ -171,7 +171,7 @@ describe('PtyHost retirement', () => {
     const snapshot = await h.mainRequest({ type: 'serialize' }, 'serialize-result');
     expect(snapshot.buffers).toEqual([expect.objectContaining({ sessionId: current.sessionId, data: 'current' })]);
     h.ptys[0].emitExit(7);
-    expect(port.ofType('exit')).toEqual([{ type: 'exit', sessionId: stale.sessionId, exitCode: 7 }]);
+    expect(port.ofType('exit')).toEqual([{ type: 'exit', sessionId: stale.sessionId, stream: 1, exitCode: 7 }]);
     h.ptys[1].emitExit(0);
     const stop = h.mainRequest({ type: 'kill-all' }, 'kill-all-result');
     await sleep(10);
@@ -213,6 +213,7 @@ describe('PtyHost retirement', () => {
     await until(() => next.ofType('exit').length);
     expect(next.ofType('attach-result')[0].ok).toBe(true);
     expect(next.data()).toBe('tail');
+    next.send({ type: 'exit-ack', sessionId: session.sessionId, stream: next.ofType('exit')[0].stream });
     expect(h.host.sessionIds).toEqual([]);
   });
 });
@@ -232,11 +233,32 @@ describe('PtyHost flow control', () => {
     await until(() => port.data(sessionId).length === FLOW_HIGH_WATERMARK + 20_000);
     expect(pty.pauses).toBe(1);
 
-    port.send({ type: 'ack', sessionId, chars: FLOW_HIGH_WATERMARK });
+    const { stream } = port.ofType('data')[0];
+    port.send({ type: 'ack', sessionId, stream, chars: FLOW_HIGH_WATERMARK });
     expect(pty.resumes).toBe(0); // 20 000 outstanding is still above the low watermark.
-    port.send({ type: 'ack', sessionId, chars: 20_000 - FLOW_LOW_WATERMARK + 1 });
+    port.send({ type: 'ack', sessionId, stream, chars: 20_000 - FLOW_LOW_WATERMARK + 1 });
     expect(pty.resumes).toBe(1);
     expect(h.host.getSession(sessionId)?.flowState).toMatchObject({ unacked: FLOW_LOW_WATERMARK - 1, paused: false });
+  });
+
+  it('ignores an old ACK after a transfer round trip to the same port', async () => {
+    const h = harness();
+    const port = h.connect('a');
+    const { sessionId } = await h.create(port);
+    const data = 'X'.repeat(FLOW_HIGH_WATERMARK + 1);
+    h.ptys[0].emitData(data);
+    const first = port.ofType('data')[0].stream;
+    h.host.handleMainMessage({ type: 'transfer-sessions', fromWindowId: 'a', windowId: 'b', sessionIds: [sessionId] });
+    h.host.handleMainMessage({ type: 'transfer-sessions', fromWindowId: 'b', windowId: 'a', sessionIds: [sessionId] });
+    port.send({ type: 'attach', requestId: 'again', sessionId });
+    await until(() => port.ofType('attach-result')[0]);
+    h.ptys[0].emitData(data);
+    const second = port.ofType('data').at(-1)!.stream;
+    expect(second).not.toBe(first);
+    port.send({ type: 'ack', sessionId, stream: first, chars: data.length });
+    expect(h.host.getSession(sessionId)?.flowState).toMatchObject({ paused: true, unacked: data.length });
+    port.send({ type: 'ack', sessionId, stream: second, chars: data.length });
+    expect(h.host.getSession(sessionId)?.flowState).toMatchObject({ paused: false, unacked: 0 });
   });
 
   it('batches output and resets the counters when the owner changes', async () => {
@@ -431,7 +453,34 @@ describe('PtyHost exit', () => {
     const { sessionId } = await h.create(port);
     h.ptys[0].emitData('bye');
     h.ptys[0].emitExit(0);
-    expect(port.messages.slice(-2)).toEqual([{ type: 'data', sessionId, data: 'bye' }, { type: 'exit', sessionId, exitCode: 0 }]);
+    const { stream } = port.ofType('exit')[0];
+    expect(port.messages.slice(-2)).toEqual([{ type: 'data', sessionId, stream, data: 'bye' }, { type: 'exit', sessionId, stream, exitCode: 0 }]);
+    expect(h.host.sessionIds).toEqual([sessionId]);
+    port.send({ type: 'exit-ack', sessionId, stream });
+    expect(h.host.sessionIds).toEqual([]);
+  });
+
+  it('retains a posted exit across tear-off until the new owner acknowledges it', async () => {
+    const h = harness();
+    const source = h.connect('source');
+    const { sessionId } = await h.create(source);
+    source.send({ type: 'exit-ack', sessionId, stream: 1 }); // Not exited yet.
+    h.ptys[0].emitData('head tail');
+    h.ptys[0].emitExit(5);
+    const old = source.ofType('exit')[0].stream;
+    h.host.handleMainMessage({ type: 'transfer-sessions', fromWindowId: 'source', windowId: 'target', sessionIds: [sessionId] });
+    const target = h.connect('target');
+    target.send({ type: 'list', requestId: 'list' });
+    expect(target.ofType('list-result')[0].sessions).toMatchObject([{ sessionId, exited: true, exitCode: 5 }]);
+    target.send({ type: 'attach', requestId: 'restore', sessionId });
+    await until(() => target.ofType('exit').length);
+    expect(target.ofType('attach-result')[0]).toMatchObject({ ok: true, snapshot: 'head tail' });
+    const { stream, exitCode } = target.ofType('exit')[0];
+    expect(exitCode).toBe(5);
+    source.send({ type: 'exit-ack', sessionId, stream: old });
+    target.send({ type: 'exit-ack', sessionId, stream: old });
+    expect(h.host.sessionIds).toEqual([sessionId]);
+    target.send({ type: 'exit-ack', sessionId, stream });
     expect(h.host.sessionIds).toEqual([]);
   });
 
@@ -453,6 +502,7 @@ describe('PtyHost exit', () => {
     second.send({ type: 'attach', requestId: 'attach', sessionId });
     await until(() => second.ofType('exit')[0]);
     expect(second.ofType('exit')[0].exitCode).toBe(3);
+    second.send({ type: 'exit-ack', sessionId, stream: second.ofType('exit')[0].stream });
     expect(h.host.sessionIds).toEqual([]);
   });
 
@@ -470,7 +520,9 @@ describe('PtyHost exit', () => {
     if (!result.ok) throw new Error(result.error);
     expect(result.session).toMatchObject({ exited: true, exitCode: 9 });
     expect(result.snapshot).toContain('last words');
-    expect(second.ofType('exit')).toEqual([{ type: 'exit', sessionId, exitCode: 9 }]);
+    const { stream } = second.ofType('exit')[0];
+    expect(second.ofType('exit')).toEqual([{ type: 'exit', sessionId, stream, exitCode: 9 }]);
+    second.send({ type: 'exit-ack', sessionId, stream });
     expect(h.host.sessionIds).toEqual([]);
   });
 
@@ -500,8 +552,8 @@ describe('PtyHost robustness', () => {
     const { sessionId } = await h.create(port);
     for (const message of [null, 'x', { type: 1 }, { type: 'input' }, { type: 'input', sessionId, data: 5 },
       { type: 'resize', sessionId, cols: -1, rows: 10 }, { type: 'resize', sessionId, cols: 1.5, rows: 10 },
-      { type: 'resize', sessionId, cols: 80, rows: 24 }, { type: 'ack', sessionId, chars: Number.NaN },
-      { type: 'ack', sessionId, chars: -5 }, { type: 'kill', sessionId: {} }, { type: 'attach', sessionId },
+      { type: 'resize', sessionId, cols: 80, rows: 24 }, { type: 'ack', sessionId, stream: 1, chars: Number.NaN },
+      { type: 'ack', sessionId, stream: 1, chars: -5 }, { type: 'kill', sessionId: {} }, { type: 'attach', sessionId },
       { type: 'attach', requestId: 'x', sessionId: 'missing' }, { type: 'create', paneId: 'p' },
       { type: 'create', requestId: 'c', paneId: 'p', launch: null }, { type: 'list' }]) {
       expect(() => port.send(message)).not.toThrow();
@@ -566,11 +618,13 @@ describe('PtyHost robustness', () => {
 
   it('finishes an accepted persistence request if an attached shell exits before the mirror drains', async () => {
     const h = harness();
-    const { sessionId } = await h.create(h.connect('w'));
+    const port = h.connect('w');
+    const { sessionId } = await h.create(port);
     h.ptys[0].emitData('keep this');
     const pending = h.mainRequest({ type: 'serialize', scrollbackLines: 50 }, 'serialize-result');
     h.ptys[0].emitData(' (after cut)');
     h.ptys[0].emitExit(0);
+    port.send({ type: 'exit-ack', sessionId, stream: port.ofType('exit')[0].stream });
     expect(h.host.getSession(sessionId)).toBeUndefined();
     const { buffers } = await pending;
     expect(buffers).toEqual([{ paneId: 'pane-1', sessionId, ownerWindowId: 'w', data: 'keep this' }]);

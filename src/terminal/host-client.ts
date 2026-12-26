@@ -22,7 +22,7 @@ export class HostClient {
   private readonly queue: RendererToHost[] = [];
   private readonly pending = new Map<string, Pending>();
   private readonly listeners = new Map<string, SessionListener>();
-  private readonly unacked = new Map<string, number>();
+  private readonly unacked = new Map<string, { stream: number; chars: number }>();
   private ackTimer: number | null = null;
   private counter = 0;
   /** Fired whenever a (new) port is connected; the first call is the initial connection. */
@@ -112,23 +112,28 @@ export class HostClient {
         const listener = this.listeners.get(message.sessionId);
         if (!listener) {
           // Nobody renders it (pane closing); ack immediately so the pty never stalls.
-          this.ack(message.sessionId, message.data.length);
+          this.ack(message.sessionId, message.data.length, message.stream);
           return;
         }
-        const { sessionId, data } = message;
+        const { sessionId, data, stream } = message;
         const length = data.length;
         const port = this.port;
         listener.onData(data, () => {
-          if (this.port === port) this.ack(sessionId, length);
+          if (this.port === port) this.ack(sessionId, length, stream);
         });
         return;
       }
       case 'unicode':
         this.listeners.get(message.sessionId)?.onUnicodeVersion?.(message.version);
         return;
-      case 'exit':
-        this.listeners.get(message.sessionId)?.onExit(message.exitCode);
+      case 'exit': {
+        const listener = this.listeners.get(message.sessionId);
+        if (!listener) return; // A moved pane still needs this exit on its new port.
+        const port = this.port;
+        listener.onExit(message.exitCode);
+        if (this.port === port) this.send({ type: 'exit-ack', sessionId: message.sessionId, stream: message.stream });
         return;
+      }
       case 'create-result':
       case 'attach-result':
       case 'list-result': {
@@ -148,20 +153,22 @@ export class HostClient {
     }
   }
 
-  private ack(sessionId: string, chars: number): void {
-    const total = (this.unacked.get(sessionId) ?? 0) + chars;
+  private ack(sessionId: string, chars: number, stream: number): void {
+    const previous = this.unacked.get(sessionId);
+    if (previous && previous.stream > stream) return;
+    const total = (previous?.stream === stream ? previous.chars : 0) + chars;
     if (total >= FLOW_ACK_BATCH) {
       this.unacked.delete(sessionId);
-      this.send({ type: 'ack', sessionId, chars: total });
+      this.send({ type: 'ack', sessionId, stream, chars: total });
       return;
     }
 
-    this.unacked.set(sessionId, total);
+    this.unacked.set(sessionId, { stream, chars: total });
     if (this.ackTimer === null) {
       this.ackTimer = window.setTimeout(() => {
         this.ackTimer = null;
-        for (const [id, count] of this.unacked) {
-          this.send({ type: 'ack', sessionId: id, chars: count });
+        for (const [id, debt] of this.unacked) {
+          this.send({ type: 'ack', sessionId: id, ...debt });
         }
         this.unacked.clear();
       }, 30);
