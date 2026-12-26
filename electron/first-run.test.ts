@@ -194,6 +194,44 @@ describe('buildInitialSettings', () => {
 });
 
 describe('runFirstRun', () => {
+  it('overlaps the v1 read with discovery and remaps layout ids without mutating the import', async () => {
+    const input = wtImport({ layouts: [
+      { profileId: 'command-prompt', panes: [{ split: 'down', profileId: 'command-prompt' }, { split: 'right', profileId: 'pwsh' }] },
+      { title: 'Unspecified' },
+    ] });
+    const migration = vi.fn(() => v1());
+    let finish!: (profiles: ProfileDefinition[]) => void;
+    const detection = new Promise<ProfileDefinition[]>((resolve) => { finish = resolve; });
+    const result = runFirstRun({
+      detectProfiles: () => detection, v1: migration, importWindowsTerminal: async () => input, env,
+    });
+    await Promise.resolve();
+    expect(migration).toHaveBeenCalledOnce();
+    finish(DETECTED);
+    expect((await result).wtLayouts).toEqual([
+      { profileId: 'cmd', panes: [{ split: 'down', profileId: 'cmd' }, { split: 'right', profileId: 'pwsh' }] },
+      { title: 'Unspecified' },
+    ]);
+    expect(input.layouts[0].profileId).toBe('command-prompt');
+    expect(input.layouts[0].panes?.[0].profileId).toBe('command-prompt');
+  });
+
+  it('reports concurrent failures in step order and still provides defaults', async () => {
+    const result = await runFirstRun({
+      detectProfiles: async () => { throw new Error('detector'); },
+      v1: async () => { throw new Error('migration'); },
+      importWindowsTerminal: async ({ detected }) => {
+        expect(detected).toEqual([]);
+        throw new Error('import');
+      },
+      env,
+    });
+    expect(result.summary.slice(0, 3)).toEqual([
+      'Shell detection failed: detector', 'Windows Terminal import failed: import', 'Lookout v1 migration failed: migration',
+    ]);
+    expect(result.settings.defaultProfile).toBe('pwsh');
+  });
+
   it('feeds detection into the WT import and survives failing steps', async () => {
     const importWindowsTerminal = vi.fn<(options: { detected: ProfileDefinition[] }) => Promise<WtImportResult | null>>(async () => {
       throw new Error('WT exploded');

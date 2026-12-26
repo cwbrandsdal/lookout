@@ -124,10 +124,9 @@ async function bootstrap(): Promise<void> {
     SettingsStore.open({
       userDataDir: userInstanceDir,
       firstRun: async () => {
-        const store = await openingState;
-        const result = await runFirstRun({ v1: store.getV1Migration() });
+        const result = await runFirstRun({ v1: async () => (await openingState).getV1Migration() });
         notices = result.summary;
-        importWtLayouts(store, result.wtLayouts ?? []);
+        importWtLayouts(await openingState, result.wtLayouts ?? []);
         return result.settings;
       },
     }),

@@ -107,7 +107,9 @@ function dynamicSource(source: unknown): DynamicSource | undefined {
 
 // Index only the requested providers. A full discovery can also include
 // thousands of unrelated SSH aliases. The first matching detection wins.
-async function matchDynamicProfiles(entries: unknown[], env: NodeJS.ProcessEnv, detected?: ProfileDefinition[]) {
+type DetectedProfiles = ProfileDefinition[] | (() => Promise<ProfileDefinition[]>);
+
+async function matchDynamicProfiles(entries: unknown[], env: NodeJS.ProcessEnv, detected?: DetectedProfiles) {
   const matches = new Map<unknown, ProfileDefinition>();
   const pending = new Map<DynamicSource, Map<string, unknown[]>>();
   for (const raw of entries) {
@@ -133,7 +135,8 @@ async function matchDynamicProfiles(entries: unknown[], env: NodeJS.ProcessEnv, 
     group.delete(key);
     if (!group.size) pending.delete(source);
   }
-  const profiles = detected ?? await detectProfiles({ env, dynamicSources: new Set(pending.keys()) });
+  const profiles = typeof detected === 'function' ? await detected()
+    : detected ?? await detectProfiles({ env, dynamicSources: new Set(pending.keys()) });
   for (const profile of profiles) {
     if (profile.id === 'pwsh') match('pwsh', '', profile);
     if (profile.shellKind === 'wsl' || profile.id.startsWith('wsl-')) match('wsl', profile.name, profile);
@@ -350,7 +353,7 @@ function importLayouts(state: JsonObject, resolveProfile: (reference: unknown) =
 
 /** Import the first installed WT settings file. This function never writes WT settings or state. */
 export async function importWindowsTerminal(
-  options: { env?: NodeJS.ProcessEnv; detected?: ProfileDefinition[] } = {},
+  options: { env?: NodeJS.ProcessEnv; detected?: DetectedProfiles } = {},
 ): Promise<WtImportResult | null> {
   const env = options.env ?? process.env;
   const local = getEnv(env, 'LOCALAPPDATA');
@@ -388,7 +391,10 @@ export async function importWindowsTerminal(
   const defaults = object(profileSettings.defaults);
   const entries: unknown[] = Array.isArray(settings.profiles) ? settings.profiles
     : Array.isArray(profileSettings.list) ? profileSettings.list : [];
-  const matches = await matchDynamicProfiles(entries, env, options.detected);
+  const [matches, saved] = await Promise.all([
+    matchDynamicProfiles(entries, env, options.detected),
+    readFile(join(dirname(sourcePath), 'state.json'), 'utf8').catch((error: unknown) => ({ error })),
+  ]);
   // Reserve dynamic ids up front, including those that appear after static
   // entries; unrelated detections need not add suffixes to imported names.
   const allocateId = allocateProfileIds([...matches.values()].map((profile) => profile.id));
@@ -458,8 +464,8 @@ export async function importWindowsTerminal(
   }
   result.keybindings = importKeybindings(settings, resolveProfile, resolveIndex, warnings);
   try {
-    const statePath = join(dirname(sourcePath), 'state.json');
-    result.layouts = importLayouts(object(parseJsonc(await readFile(statePath, 'utf8'))), resolveProfile, warnings);
+    if (typeof saved !== 'string') throw saved.error;
+    result.layouts = importLayouts(object(parseJsonc(saved)), resolveProfile, warnings);
   } catch (error) {
     if (object(error).code !== 'ENOENT') warnings.push('Windows Terminal saved window layouts could not be read.');
   }

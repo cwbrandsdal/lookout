@@ -225,7 +225,15 @@ export function buildInitialSettings(input: FirstRunInput): FirstRunResult {
   };
   const { settings, warnings } = sanitizeSettings(draft, defaults);
   for (const warning of warnings) summary.push(`Adjusted: ${warning}`);
-  return { settings, summary };
+  // An imported profile can inherit the detected shell's id. Use the same
+  // mapping for persisted tabs and their splits as for keybindings.
+  function remap<T extends { profileId?: string }>(pane: T): T {
+    const id = pane.profileId && idMap.get(pane.profileId);
+    return id && id !== pane.profileId ? { ...pane, profileId: id } : pane;
+  }
+  const wtLayouts = wtImport?.layouts.map((tab) =>
+    tab.panes ? { ...remap(tab), panes: tab.panes.map(remap) } : remap(tab));
+  return { settings, summary, wtLayouts };
 }
 
 export interface FirstRunDeps {
@@ -246,27 +254,25 @@ export async function runFirstRun(deps: FirstRunDeps = {}): Promise<FirstRunResu
   const failures: string[] = [];
   const defaults = deps.defaults ?? createDefaultSettings();
 
-  let detected: ProfileDefinition[] = [];
-  try {
-    detected = await (deps.detectProfiles ?? (() => defaultDetectProfiles()))();
-  } catch (error) {
+  // Migration, shell discovery and Windows Terminal file I/O are independent.
+  // Only dynamic Windows Terminal profiles need the shared detection result.
+  const detection = Promise.resolve().then(() => (deps.detectProfiles ?? defaultDetectProfiles)()).catch((error: unknown) => {
     failures.push(`Shell detection failed: ${errorMessage(error)}`);
-  }
+    return [];
+  });
+  const importer = deps.importWindowsTerminal;
+  const [imported, migrated] = await Promise.allSettled([
+    importer ? detection.then((detected) => importer({ detected })) : defaultImportWindowsTerminal({ detected: () => detection }),
+    Promise.resolve().then(() => typeof deps.v1 === 'function' ? deps.v1() : deps.v1 ?? null),
+  ]);
+  const detected = await detection;
+  if (imported.status === 'rejected') failures.push(`Windows Terminal import failed: ${errorMessage(imported.reason)}`);
+  if (migrated.status === 'rejected') failures.push(`Lookout v1 migration failed: ${errorMessage(migrated.reason)}`);
 
-  let wtImport: WtImportResult | null = null;
-  try {
-    wtImport = await (deps.importWindowsTerminal ?? defaultImportWindowsTerminal)({ detected });
-  } catch (error) {
-    failures.push(`Windows Terminal import failed: ${errorMessage(error)}`);
-  }
-
-  let v1: V1Migration | null = null;
-  try {
-    v1 = typeof deps.v1 === 'function' ? await deps.v1() : deps.v1 ?? null;
-  } catch (error) {
-    failures.push(`Lookout v1 migration failed: ${errorMessage(error)}`);
-  }
-
-  const result = buildInitialSettings({ defaults, detected, wtImport, v1, env: deps.env ?? process.env });
-  return { settings: result.settings, summary: [...failures, ...result.summary], wtLayouts: wtImport?.layouts ?? [] };
+  const result = buildInitialSettings({
+    defaults, detected, env: deps.env ?? process.env,
+    wtImport: imported.status === 'fulfilled' ? imported.value : null,
+    v1: migrated.status === 'fulfilled' ? migrated.value : null,
+  });
+  return { ...result, summary: [...failures, ...result.summary] };
 }

@@ -76,6 +76,11 @@ describe('importWindowsTerminal', () => {
     expect(result?.warnings).toContain('Skipped "PowerShell": Vendor.Custom is unsupported or its shell is not installed.');
     const { env } = await fixture(realSettings);
     await importWindowsTerminal({ env, detected });
+    const shared = vi.fn(async () => detected);
+    await importWindowsTerminal({ env: fixed.env, detected: shared });
+    expect(shared).not.toHaveBeenCalled();
+    expect((await importWindowsTerminal({ env, detected: shared }))?.profiles).toHaveLength(7);
+    expect(shared).toHaveBeenCalledOnce();
     expect(scan).not.toHaveBeenCalled();
     expect((await importWindowsTerminal({ env }))?.profiles).toHaveLength(7);
     expect(scan).toHaveBeenCalledExactlyOnceWith({ env, dynamicSources: new Set(['pwsh', 'wsl', 'visualStudio']) });
