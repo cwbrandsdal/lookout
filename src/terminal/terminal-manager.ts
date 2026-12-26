@@ -10,7 +10,7 @@ import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
 import { SerializeAddon } from '@xterm/addon-serialize';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
-import { Terminal, type IDisposable, type ITerminalOptions, type ITheme } from '@xterm/xterm';
+import { Terminal, type IBufferRange, type IDisposable, type ITerminalOptions, type ITheme } from '@xterm/xterm';
 
 import { HOST_DEVICE_QUERIES, type LaunchSpec, type SessionInfo, type TerminalSize } from '../shared/host-protocol';
 import type { LookoutSettings, ProfileDefinition } from '../shared/settings';
@@ -30,7 +30,10 @@ export type { CommandRecord, StickyCommand };
 export interface FindState {
   resultIndex: number;
   resultCount: number;
+  pending?: boolean;
 }
+
+type FindOptions = { regex: boolean; caseSensitive: boolean; wholeWord: boolean };
 
 export interface ManagerHooks {
   /** A pane's process exited and should close (closeOnExit policy). */
@@ -58,7 +61,8 @@ interface PaneTerminal {
   term: Terminal;
   fit: FitAddon;
   sixel: boolean;
-  search?: SearchAddon;
+  search?: { addon: SearchAddon; options: FindOptions; selection?: IBufferRange };
+  pendingFind?: number;
   serialize?: SerializeAddon;
   webgl: WebglAddon | null;
   webglRetry?: number;
@@ -277,18 +281,27 @@ export class TerminalManager {
     return pane;
   }
 
-  private ensureSearch(pane: PaneTerminal): SearchAddon {
+  private ensureSearch(pane: PaneTerminal, options: FindOptions): SearchAddon {
     if (!pane.search) {
-      const search = new SearchAddon({ highlightLimit: 2000 });
-      pane.term.loadAddon(search);
-      pane.disposables.push(
-        search.onDidChangeResults((event) => {
-          pane.findListeners.forEach((listener) => listener({ resultIndex: event.resultIndex, resultCount: event.resultCount }));
-        }),
-      );
-      pane.search = search;
+      const addon = new SearchAddon({ highlightLimit: 2000 });
+      pane.term.loadAddon(addon);
+      pane.search = { addon, options };
+      // The addon owns this emitter and releases it when Find closes.
+      addon.onDidChangeResults((event) => {
+        if (pane.search?.addon !== addon) return;
+        pane.search.selection = pane.term.getSelectionPosition();
+        if (pane.pendingFind === undefined) pane.findListeners.forEach((listener) => listener(event));
+      });
+    } else {
+      // addon-search 0.16 records the new flags before checking for a
+      // change, leaving the previous result count for an unchanged query.
+      const last = pane.search.options;
+      if (options.caseSensitive !== last.caseSensitive || options.wholeWord !== last.wholeWord || options.regex !== last.regex) {
+        pane.search.addon.clearDecorations();
+        pane.search.options = options;
+      }
     }
-    return pane.search;
+    return pane.search.addon;
   }
 
   private ensureSerialize(pane: PaneTerminal): SerializeAddon {
@@ -794,6 +807,7 @@ export class TerminalManager {
     const reset = () => {
       if (!this.current(pane, generation)) return;
       pane.tracker.clear();
+      this.clearFind(paneId);
       pane.term.reset();
       pane.term.resize(session.cols, session.rows);
       if (session.unicodeVersion) this.loadUnicode(pane.term, session.unicodeVersion);
@@ -913,6 +927,7 @@ export class TerminalManager {
     await new Promise<void>((resolve) => pane.term.write('', resolve));
     if (!this.current(pane, generation)) return;
     pane.tracker.clear();
+    this.clearFind(paneId);
     pane.term.reset();
     pane.win32 = false;
     pane.encoder.releaseAll();
@@ -926,6 +941,7 @@ export class TerminalManager {
     if (killSession && sessionId) this.host.kill(sessionId);
     const pane = this.panes.get(paneId);
     if (!pane) return;
+    this.cancelFindTimer(pane);
     if (pane.resizeTimer !== null) window.clearTimeout(pane.resizeTimer);
     if (pane.copyOnSelectTimer !== null) window.clearTimeout(pane.copyOnSelectTimer);
     pane.stopListening?.();
@@ -1164,6 +1180,7 @@ export class TerminalManager {
         // Settings arrive via IPC, so even an unchanged custom scheme can
         // have new object identity. Reapplying it rebuilds xterm's palette.
         if (key === 'theme' && sameTheme(active.theme, next.theme)) continue;
+        if (key === 'scrollback' && pane.search) this.clearFind(pane.paneId);
         pane.term.options = { [key]: next[key] };
         if (LAYOUT_OPTIONS.has(key)) layout = true;
       }
@@ -1275,6 +1292,7 @@ export class TerminalManager {
     if (!pane) {
       return;
     }
+    this.clearFind(paneId);
     pane.term.clear();
     pane.tracker.maintain();
     // Ask the shell to redraw its prompt (Ctrl+L) when nothing is running.
@@ -1438,14 +1456,33 @@ export class TerminalManager {
   // Find
   // ---------------------------------------------------------------------------
 
-  find(paneId: string, query: string, options: { regex: boolean; caseSensitive: boolean; wholeWord: boolean }, direction: 1 | -1, incremental = false): boolean {
+  private cancelFindTimer(pane: PaneTerminal): void {
+    if (pane.pendingFind === undefined) return;
+    window.clearTimeout(pane.pendingFind);
+    pane.pendingFind = undefined;
+  }
+
+  /** Avoid scanning a large history once for every intermediate keystroke. */
+  findAsYouType(paneId: string, query: string, options: FindOptions): void {
+    const pane = this.panes.get(paneId);
+    if (!pane) return;
+    if (!query || pane.term.buffer.active.length <= 5000) {
+      this.find(paneId, query, options, 1, true);
+      return;
+    }
+    this.cancelFindTimer(pane);
+    pane.pendingFind = window.setTimeout(() => this.find(paneId, query, options, 1, true), 40);
+    pane.findListeners.forEach((listener) => listener({ resultIndex: -1, resultCount: 0, pending: true }));
+  }
+
+  find(paneId: string, query: string, options: FindOptions, direction: 1 | -1, incremental = false): boolean {
     const pane = this.panes.get(paneId);
     if (!pane) {
       return false;
     }
+    this.cancelFindTimer(pane);
     if (!query) {
-      pane.search?.clearDecorations();
-      pane.findListeners.forEach((listener) => listener({ resultIndex: -1, resultCount: 0 }));
+      this.clearFind(paneId);
       return false;
     }
 
@@ -1462,17 +1499,28 @@ export class TerminalManager {
       },
     };
     try {
-      const search = this.ensureSearch(pane);
+      const search = this.ensureSearch(pane, options);
       return direction > 0 ? search.findNext(query, searchOptions) : search.findPrevious(query, searchOptions);
     } catch {
+      this.clearFind(paneId); // Invalid regex, including incomplete input.
       return false;
     }
   }
 
   clearFind(paneId: string): void {
     const pane = this.panes.get(paneId);
-    pane?.search?.clearDecorations();
-    pane?.term.clearSelection();
+    if (!pane) return;
+    this.cancelFindTimer(pane);
+    if (pane.search) {
+      const { addon, selection } = pane.search;
+      pane.search = undefined;
+      // clearDecorations alone leaves the 200 ms refresh timer running.
+      addon.dispose();
+      const current = pane.term.getSelectionPosition();
+      if (selection && current && selection.start.x === current.start.x && selection.start.y === current.start.y
+        && selection.end.x === current.end.x && selection.end.y === current.end.y) pane.term.clearSelection();
+    }
+    pane.findListeners.forEach((listener) => listener({ resultIndex: -1, resultCount: 0 }));
   }
 
   onFindResults(paneId: string, listener: (state: FindState) => void): () => void {
@@ -1481,7 +1529,14 @@ export class TerminalManager {
       return () => {};
     }
     pane.findListeners.add(listener);
-    return () => pane.findListeners.delete(listener);
+    // A full reset or alternate-screen switch replaces the search buffer.
+    const changed = pane.term.buffer.onBufferChange(() => {
+      if (pane.search || pane.pendingFind !== undefined) this.clearFind(paneId);
+    });
+    return () => {
+      changed.dispose();
+      if (pane.findListeners.delete(listener) && !pane.findListeners.size && this.panes.get(paneId) === pane) this.clearFind(paneId);
+    };
   }
 
   /** Serialized screen + scrollback, e.g. for "duplicate tab". */

@@ -630,6 +630,74 @@ describe('terminal settings and optional addons', () => {
   });
 });
 
+describe('Find lifetime', () => {
+  const options = { regex: false, caseSensitive: false, wholeWord: false };
+
+  it('drops the addon on the last unsubscribe and does not accumulate pane listeners', () => {
+    const pane = manager.ensure('p');
+    const original = pane.disposables.length;
+    const first = manager.onFindResults('p', vi.fn());
+    const second = manager.onFindResults('p', vi.fn());
+    manager.find('p', 'miss', options, 1);
+    const disposed = vi.spyOn(pane.search!.addon, 'dispose');
+    first();
+    expect(disposed).not.toHaveBeenCalled();
+    second();
+    expect(disposed).toHaveBeenCalledOnce();
+    for (let i = 0; i < 12; i++) {
+      manager.find('p', 'miss', options, -1);
+      manager.clearFind('p');
+    }
+    expect(pane.search).toBeUndefined();
+    expect(pane.disposables).toHaveLength(original);
+  });
+
+  it('resets invalid expressions and drops cached results on a terminal reset', () => {
+    const pane = manager.ensure('p');
+    const results = vi.fn();
+    const stop = manager.onFindResults('p', results);
+    manager.find('p', 'miss', options, 1);
+    expect(manager.find('p', '[', { ...options, regex: true }, 1)).toBe(false);
+    expect(pane.search).toBeUndefined();
+    expect(results).toHaveBeenLastCalledWith({ resultIndex: -1, resultCount: 0 });
+    manager.find('p', 'miss', options, 1);
+    expect(pane.search).toBeDefined();
+    pane.term.reset();
+    expect(pane.search).toBeUndefined();
+    stop();
+  });
+
+  it('coalesces large-history typing, while navigation, clearing and disposal cancel pending work', async () => {
+    const pane = manager.ensure('p');
+    const find = vi.spyOn(manager, 'find').mockReturnValue(true);
+    manager.findAsYouType('p', 'small', options);
+    expect(find).toHaveBeenCalledOnce();
+    find.mockClear();
+    pane.term.options.scrollback = 6000;
+    await new Promise<void>((done) => pane.term.write('\r\n'.repeat(5100), done));
+    vi.useFakeTimers();
+    Object.assign(window, { clearTimeout, setTimeout });
+    try {
+      for (const term of ['n', 'ne', 'needle']) manager.findAsYouType('p', term, options);
+      expect(find).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(40);
+      expect(find).toHaveBeenCalledExactlyOnceWith('p', 'needle', options, 1, true);
+      find.mockRestore();
+      const actual = vi.spyOn(manager, 'find');
+      manager.findAsYouType('p', 'pending', options);
+      manager.find('p', 'pending', options, -1);
+      manager.findAsYouType('p', 'more', options);
+      manager.clearFind('p');
+      manager.findAsYouType('p', 'last', options);
+      manager.destroy('p', false);
+      vi.advanceTimersByTime(400);
+      expect(actual).toHaveBeenCalledExactlyOnceWith('p', 'pending', options, -1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('WebGL lifecycle', () => {
   beforeEach(() => {
     vi.useFakeTimers();

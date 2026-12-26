@@ -11,7 +11,7 @@ import type { TerminalSize } from '../shared/host-protocol';
 import type { PaneSpec } from '../shared/session';
 import { closePane, findProfile, focusPane, paneTitle, shortenPath, splitPane, toggleZoom, visibleProfiles } from '../state/actions';
 import { selectActiveTab, useApp } from '../state/store';
-import { terminals, type StickyCommand } from '../terminal/terminal-manager';
+import { terminals, type FindState, type StickyCommand } from '../terminal/terminal-manager';
 import { resolveAppTheme, resolveScheme } from '../terminal/theme';
 
 interface PaneViewProps {
@@ -379,7 +379,7 @@ function FindBar({ paneId }: { paneId: string }) {
   const [regex, setRegex] = useState(false);
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [wholeWord, setWholeWord] = useState(false);
-  const [results, setResults] = useState<{ resultIndex: number; resultCount: number }>({ resultIndex: -1, resultCount: 0 });
+  const [results, setResults] = useState<FindState>({ resultIndex: -1, resultCount: 0 });
   const inputRef = useRef<HTMLInputElement | null>(null);
   const options = { regex, caseSensitive, wholeWord };
 
@@ -390,7 +390,7 @@ function FindBar({ paneId }: { paneId: string }) {
   }, [paneId]);
 
   useEffect(() => {
-    terminals.find(paneId, query, { regex, caseSensitive, wholeWord }, 1, true);
+    terminals.findAsYouType(paneId, query, { regex, caseSensitive, wholeWord });
   }, [caseSensitive, paneId, query, regex, wholeWord]);
 
   useEffect(() => {
@@ -427,7 +427,9 @@ function FindBar({ paneId }: { paneId: string }) {
         spellCheck={false}
         value={query}
       />
-      <span className="findbar__count mono">{query ? (results.resultCount ? `${results.resultIndex + 1}/${results.resultCount}` : 'No results') : ''}</span>
+      <span className="findbar__count mono">
+        {query && (results.pending ? '…' : results.resultCount ? `${results.resultIndex + 1}/${results.resultCount}` : 'No results')}
+      </span>
       <button className={`icon-btn icon-btn--sm ${caseSensitive ? 'is-on' : ''}`} onClick={() => setCaseSensitive((value) => !value)} title="Match case" type="button">
         <CaseSensitive size={13} />
       </button>
