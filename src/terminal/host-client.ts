@@ -1,11 +1,13 @@
 // Renderer side of the pty host protocol (see src/shared/host-protocol.ts).
 
 import { FLOW_ACK_BATCH, type HostToRenderer, type LaunchSpec, type RendererToHost, type SessionInfo } from '../shared/host-protocol';
+import type { UnicodeVersion } from '../shared/settings';
 import { HOST_PORT_MESSAGE } from '../shared/ipc';
 
 export interface SessionListener {
   onData(data: string, done: () => void): void;
   onExit(exitCode: number): void;
+  onUnicodeVersion?(version: UnicodeVersion): void;
 }
 
 interface Pending {
@@ -121,6 +123,9 @@ export class HostClient {
         });
         return;
       }
+      case 'unicode':
+        this.listeners.get(message.sessionId)?.onUnicodeVersion?.(message.version);
+        return;
       case 'exit':
         this.listeners.get(message.sessionId)?.onExit(message.exitCode);
         return;

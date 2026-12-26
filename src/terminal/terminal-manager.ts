@@ -8,14 +8,13 @@ import { FitAddon } from '@xterm/addon-fit';
 import { ImageAddon } from '@xterm/addon-image';
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
 import { SerializeAddon } from '@xterm/addon-serialize';
-import { Unicode11Addon } from '@xterm/addon-unicode11';
-import { UnicodeGraphemesAddon } from '@xterm/addon-unicode-graphemes';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
-import { Terminal, type IDisposable, type ITerminalOptions } from '@xterm/xterm';
+import { Terminal, type IDisposable, type ITerminalOptions, type ITheme } from '@xterm/xterm';
 
 import type { LaunchSpec, SessionInfo } from '../shared/host-protocol';
 import type { LookoutSettings, ProfileDefinition } from '../shared/settings';
+import { selectUnicode } from '../shared/xterm-unicode';
 import { CommandTracker, type CommandRecord, type StickyCommand } from './command-tracker';
 import { HostClient } from './host-client';
 import { createFileLinkProvider, type FileLinkTarget } from './links';
@@ -52,8 +51,8 @@ interface PaneTerminal {
   paneId: string;
   term: Terminal;
   fit: FitAddon;
-  search: SearchAddon;
-  serialize: SerializeAddon;
+  search?: SearchAddon;
+  serialize?: SerializeAddon;
   webgl: WebglAddon | null;
   webglRetry?: number;
   host: HTMLDivElement;
@@ -89,6 +88,16 @@ const MAX_WEBGL_CONTEXTS = 12;
 const WARM_WEBGL_CONTEXTS = 8;
 const IDLE_WEBGL_MS = 15_000;
 const ESCAPE_CHARS = /\x1b|\x9b/g;
+
+const LAYOUT_OPTIONS = new Set<keyof ITerminalOptions>([
+  'fontFamily', 'fontSize', 'fontWeight', 'fontWeightBold', 'lineHeight', 'letterSpacing', 'scrollback',
+]);
+
+// schemeToXtermTheme always supplies the same set of string-valued keys.
+function sameTheme(a: ITheme | undefined, b: ITheme | undefined): boolean {
+  if (!a || !b) return a === b;
+  return (Object.keys(b) as Array<keyof ITheme>).every((key) => a[key] === b[key]);
+}
 
 function unescapeOsc633(value: string): string {
   if (!value.includes('\\')) return value;
@@ -155,21 +164,14 @@ export class TerminalManager {
   // Creation & options
   // ---------------------------------------------------------------------------
 
-  private baseOptions(profile?: ProfileDefinition, fontDelta = 0): ITerminalOptions {
+  private displayOptions(profile?: ProfileDefinition, fontDelta = 0, appTheme = resolveAppTheme(this.settings)): ITerminalOptions {
     const settings = this.settings;
     const font = { ...settings.font, ...profile?.font };
-    const scheme = resolveScheme(settings, profile, resolveAppTheme(settings));
+    const scheme = resolveScheme(settings, profile, appTheme);
 
     return {
-      allowProposedApi: true,
-      allowTransparency: false,
-      altClickMovesCursor: true,
       cursorBlink: profile?.cursorBlink ?? settings.terminal.cursorBlink,
       cursorStyle: profile?.cursorStyle ?? settings.terminal.cursorStyle,
-      cursorInactiveStyle: 'outline',
-      customGlyphs: true,
-      drawBoldTextInBrightColors: false,
-      fastScrollSensitivity: 5,
       fontFamily: fontFamily(font.face),
       fontSize: Math.max(6, Math.min(72, font.size + fontDelta)),
       fontWeight: font.weight,
@@ -180,14 +182,9 @@ export class TerminalManager {
       // keeps e.g. PSReadLine's bright-white numbers readable on light schemes.
       minimumContrastRatio:
         settings.terminal.minimumContrastRatio > 1 ? settings.terminal.minimumContrastRatio : isLightScheme(scheme) ? 3 : 1.5,
-      overviewRuler: { width: 8 },
-      rescaleOverlappingGlyphs: true,
-      rightClickSelectsWord: false,
       scrollback: settings.terminal.scrollback,
-      scrollOnUserInput: true,
       smoothScrollDuration: settings.terminal.smoothScroll ? 90 : 0,
       theme: schemeToXtermTheme(scheme),
-      windowsPty: { backend: 'conpty', buildNumber: this.windowsBuild },
       wordSeparator: settings.terminal.wordSeparators,
     };
   }
@@ -201,7 +198,19 @@ export class TerminalManager {
     const host = document.createElement('div');
     host.className = 'xterm-host';
     const term = new Terminal({
-      ...this.baseOptions(profile),
+      allowProposedApi: true,
+      allowTransparency: false,
+      altClickMovesCursor: true,
+      cursorInactiveStyle: 'outline',
+      customGlyphs: true,
+      drawBoldTextInBrightColors: false,
+      fastScrollSensitivity: 5,
+      overviewRuler: { width: 8 },
+      rescaleOverlappingGlyphs: true,
+      rightClickSelectsWord: false,
+      scrollOnUserInput: true,
+      windowsPty: { backend: 'conpty', buildNumber: this.windowsBuild },
+      ...this.displayOptions(profile),
       linkHandler: {
         activate: (event, text) => this.openUrl(event, text),
         hover: (event, text) => this.hooks.showLinkHint(this.linkHint(text), event.clientX, event.clientY),
@@ -211,18 +220,8 @@ export class TerminalManager {
     });
 
     const fit = new FitAddon();
-    const search = new SearchAddon({ highlightLimit: 2000 });
-    const serialize = new SerializeAddon();
     term.loadAddon(fit);
-    term.loadAddon(search);
-    term.loadAddon(serialize);
     this.loadUnicode(term);
-    term.loadAddon(
-      new WebLinksAddon((event, uri) => this.openUrl(event, uri), {
-        hover: (event, text) => this.hooks.showLinkHint(this.linkHint(text), event.clientX, event.clientY),
-        leave: () => this.hooks.showLinkHint(null),
-      }),
-    );
     term.loadAddon(
       new ClipboardAddon(undefined, {
         // OSC 52: programs may write the clipboard (tmux, vim, ssh sessions) but never read it.
@@ -240,8 +239,6 @@ export class TerminalManager {
       paneId,
       term,
       fit,
-      search,
-      serialize,
       webgl: null,
       host,
       opened: false,
@@ -269,18 +266,35 @@ export class TerminalManager {
     return pane;
   }
 
-  private loadUnicode(term: Terminal): void {
-    if (this.settings.terminal.unicodeVersion === 'graphemes') {
-      try {
-        term.loadAddon(new UnicodeGraphemesAddon());
-        term.unicode.activeVersion = '15-graphemes';
-        return;
-      } catch {
-        // Fall back to Unicode 11 widths.
-      }
+  private ensureSearch(pane: PaneTerminal): SearchAddon {
+    if (!pane.search) {
+      const search = new SearchAddon({ highlightLimit: 2000 });
+      pane.term.loadAddon(search);
+      pane.disposables.push(
+        search.onDidChangeResults((event) => {
+          pane.findListeners.forEach((listener) => listener({ resultIndex: event.resultIndex, resultCount: event.resultCount }));
+        }),
+      );
+      pane.search = search;
     }
-    term.loadAddon(new Unicode11Addon());
-    term.unicode.activeVersion = '11';
+    return pane.search;
+  }
+
+  private ensureSerialize(pane: PaneTerminal): SerializeAddon {
+    if (!pane.serialize) {
+      const serialize = new SerializeAddon();
+      pane.term.loadAddon(serialize);
+      pane.serialize = serialize;
+    }
+    return pane.serialize;
+  }
+
+  private loadUnicode(term: Terminal, version = this.settings.terminal.unicodeVersion): void {
+    try {
+      selectUnicode(term, version);
+    } catch {
+      selectUnicode(term, '11');
+    }
   }
 
   private linkHint(text: string): string {
@@ -307,9 +321,6 @@ export class TerminalManager {
       term.onScroll(() => this.updateSticky(pane)),
       term.onRender(() => this.updateSticky(pane)),
       term.onSelectionChange(() => this.handleSelectionChange(pane)),
-      pane.search.onDidChangeResults((event) => {
-        pane.findListeners.forEach((listener) => listener({ resultIndex: event.resultIndex, resultCount: event.resultCount }));
-      }),
 
       // win32-input-mode (CSI ? 9001 h/l), requested by ConPTY.
       parser.registerCsiHandler({ prefix: '?', final: 'h' }, (params) => this.handleWin32Mode(pane, params, true)),
@@ -345,8 +356,6 @@ export class TerminalManager {
     term.attachCustomKeyEventHandler((event) => this.handleKey(pane, event));
     term.attachCustomWheelEventHandler(() => true);
 
-    this.registerFileLinks(pane);
-
     term.onWriteParsed(() => {
       pane.tracker.maintain();
       // A shell's own startup output (banner, first prompt) is not news.
@@ -363,6 +372,13 @@ export class TerminalManager {
   }
 
   private registerFileLinks(pane: PaneTerminal): void {
+    // Hidden sessions need parser addons immediately, but links only work in an opened terminal.
+    pane.term.loadAddon(
+      new WebLinksAddon((event, uri) => this.openUrl(event, uri), {
+        hover: (event, text) => this.hooks.showLinkHint(this.linkHint(text), event.clientX, event.clientY),
+        leave: () => this.hooks.showLinkHint(null),
+      }),
+    );
     pane.disposables.push(
       pane.term.registerLinkProvider(
         createFileLinkProvider(pane.term, {
@@ -622,6 +638,7 @@ export class TerminalManager {
   private listen(pane: PaneTerminal, sessionId: string): void {
     pane.stopListening?.();
     pane.sessionId = sessionId;
+    const generation = pane.generation;
     pane.stopListening = this.host.listen(sessionId, {
       onData: (data, done) => {
         const replay = pane.replay;
@@ -636,6 +653,12 @@ export class TerminalManager {
           }
         }
         pane.term.write(data, done);
+      },
+      onUnicodeVersion: (version) => {
+        // Keep the change behind bytes already queued in this xterm.
+        pane.term.write('', () => {
+          if (this.current(pane, generation)) this.loadUnicode(pane.term, version);
+        });
       },
       onExit: (exitCode) => this.handleExit(pane, exitCode),
     });
@@ -759,6 +782,7 @@ export class TerminalManager {
   }
 
   private bindSession(pane: PaneTerminal, session: SessionInfo): void {
+    if (session.unicodeVersion) this.loadUnicode(pane.term, session.unicodeVersion);
     this.listen(pane, session.sessionId);
     pane.lastSent = { cols: session.cols, rows: session.rows };
     patchRuntime(pane.paneId, {
@@ -904,6 +928,7 @@ export class TerminalManager {
 
     if (!pane.opened) {
       pane.opened = true;
+      this.registerFileLinks(pane);
       pane.term.open(pane.host);
       // Focus moving to a dialog or the palette mid-chord (Ctrl+V → paste dialog) means the
       // modifier's key-up never reaches xterm; release held keys whenever the terminal loses focus.
@@ -1074,27 +1099,30 @@ export class TerminalManager {
   // ---------------------------------------------------------------------------
 
   applySettings(settings: LookoutSettings, profileOf: (paneId: string) => ProfileDefinition | undefined): void {
-    const previousUnicode = this.settings?.terminal.unicodeVersion;
+    const previous = this.settings?.terminal;
     this.settings = settings;
+    const appTheme = resolveAppTheme(settings);
+    const gpuChanged = previous?.gpuAcceleration !== settings.terminal.gpuAcceleration;
     for (const pane of this.panes.values()) {
       pane.profile = profileOf(pane.paneId) ?? pane.profile;
-      const options = this.baseOptions(pane.profile, pane.fontDelta);
-      for (const [key, value] of Object.entries(options)) {
-        if (key === 'windowsPty' || key === 'allowProposedApi') {
-          continue;
-        }
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (pane.term.options as any)[key] = value;
+      const next = this.displayOptions(pane.profile, pane.fontDelta, appTheme);
+      const active = pane.term.options;
+      let layout = false;
+      for (const key of Object.keys(next) as Array<keyof ITerminalOptions>) {
+        if (next[key] === active[key]) continue;
+        // Settings arrive via IPC, so even an unchanged custom scheme can
+        // have new object identity. Reapplying it rebuilds xterm's palette.
+        if (key === 'theme' && sameTheme(active.theme, next.theme)) continue;
+        pane.term.options = { [key]: next[key] };
+        if (LAYOUT_OPTIONS.has(key)) layout = true;
       }
-      if (previousUnicode !== settings.terminal.unicodeVersion) {
-        pane.term.unicode.activeVersion = settings.terminal.unicodeVersion === 'graphemes' ? '15-graphemes' : '11';
+      // Running sessions receive ordered width changes on their output port.
+      if (!pane.sessionId && previous?.unicodeVersion !== settings.terminal.unicodeVersion) this.loadUnicode(pane.term);
+      if (gpuChanged) {
+        if (settings.terminal.gpuAcceleration === 'off') this.releaseWebgl(pane);
+        else if (pane.host.isConnected) this.enableWebgl(pane);
       }
-      if (settings.terminal.gpuAcceleration === 'off') {
-        this.releaseWebgl(pane);
-      } else if (pane.host.isConnected) {
-        this.enableWebgl(pane);
-      }
-      this.layout(pane.paneId);
+      if (layout || gpuChanged) this.layout(pane.paneId);
     }
   }
 
@@ -1105,7 +1133,9 @@ export class TerminalManager {
     }
     pane.fontDelta = delta === 'reset' ? 0 : Math.max(-6, Math.min(40, pane.fontDelta + delta));
     const font = { ...this.settings.font, ...pane.profile?.font };
-    pane.term.options.fontSize = Math.max(6, Math.min(72, font.size + pane.fontDelta));
+    const size = Math.max(6, Math.min(72, font.size + pane.fontDelta));
+    if (pane.term.options.fontSize === size) return;
+    pane.term.options.fontSize = size;
     this.layout(paneId);
   }
 
@@ -1134,7 +1164,7 @@ export class TerminalManager {
 
     try {
       if (this.settings.terminal.copyFormatting && typeof ClipboardItem !== 'undefined') {
-        const html = pane.serialize.serializeAsHTML({ onlySelection: true, includeGlobalBackground: true });
+        const html = this.ensureSerialize(pane).serializeAsHTML({ onlySelection: true, includeGlobalBackground: true });
         await navigator.clipboard.write([
           new ClipboardItem({
             'text/plain': new Blob([text], { type: 'text/plain' }),
@@ -1370,7 +1400,7 @@ export class TerminalManager {
       return false;
     }
     if (!query) {
-      pane.search.clearDecorations();
+      pane.search?.clearDecorations();
       pane.findListeners.forEach((listener) => listener({ resultIndex: -1, resultCount: 0 }));
       return false;
     }
@@ -1388,7 +1418,8 @@ export class TerminalManager {
       },
     };
     try {
-      return direction > 0 ? pane.search.findNext(query, searchOptions) : pane.search.findPrevious(query, searchOptions);
+      const search = this.ensureSearch(pane);
+      return direction > 0 ? search.findNext(query, searchOptions) : search.findPrevious(query, searchOptions);
     } catch {
       return false;
     }
@@ -1396,7 +1427,7 @@ export class TerminalManager {
 
   clearFind(paneId: string): void {
     const pane = this.panes.get(paneId);
-    pane?.search.clearDecorations();
+    pane?.search?.clearDecorations();
     pane?.term.clearSelection();
   }
 
@@ -1411,7 +1442,8 @@ export class TerminalManager {
 
   /** Serialized screen + scrollback, e.g. for "duplicate tab". */
   snapshot(paneId: string): string {
-    return this.panes.get(paneId)?.serialize.serialize({ scrollback: 2000 }) ?? '';
+    const pane = this.panes.get(paneId);
+    return pane ? this.ensureSerialize(pane).serialize({ scrollback: 2000 }) : '';
   }
 
   /** Current grid size, e.g. for the size badge while a divider is dragged. */

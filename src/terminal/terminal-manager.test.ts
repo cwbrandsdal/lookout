@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { BUILTIN_SCHEMES } from '../shared/color-schemes';
 import type { SessionInfo } from '../shared/host-protocol';
 import { createDefaultSettings } from '../shared/settings-defaults';
 import { createRuntime, getState, patchRuntime, setState, useApp } from '../state/store';
@@ -276,6 +277,97 @@ function openPane(id: string) {
   manager.attach(id, container);
   return { pane, container, events };
 }
+
+describe('terminal settings and optional addons', () => {
+  it('skips layout and palette churn on unrelated edits, and only refits changed fonts', () => {
+    const pane = manager.ensure('p');
+    const settings = createDefaultSettings();
+    settings.schemes = [{ ...BUILTIN_SCHEMES[0], name: 'Edited', foreground: '#fa3210' }];
+    settings.colorScheme = 'Edited';
+    manager.applySettings(settings, () => undefined);
+    const oldTheme = pane.term.options.theme;
+    const ruler = pane.term.options.overviewRuler;
+    const layout = vi.spyOn(manager, 'layout');
+    const update = structuredClone(settings);
+    update.gitStatus = !settings.gitStatus;
+    update.terminal.cursorBlink = !settings.terminal.cursorBlink;
+    manager.applySettings(update, () => undefined);
+    expect(pane.term.options.cursorBlink).toBe(update.terminal.cursorBlink);
+    expect(pane.term.options.theme).toBe(oldTheme);
+    expect(pane.term.options.overviewRuler).toBe(ruler);
+    expect(layout).not.toHaveBeenCalled();
+
+    const recolored = structuredClone(update);
+    recolored.schemes[0].foreground = '#123456';
+    manager.applySettings(recolored, () => undefined);
+    expect(pane.term.options.theme?.foreground).toBe('#123456');
+    expect(layout).not.toHaveBeenCalled();
+    const larger = structuredClone(recolored);
+    larger.font.size++;
+    manager.applySettings(larger, () => undefined);
+    expect(layout).toHaveBeenCalledExactlyOnceWith('p');
+    expect(pane.term.options.fontSize).toBe(larger.font.size);
+    manager.changeFontSize('p', 2);
+    manager.applySettings(structuredClone(larger), () => undefined);
+    expect(pane.term.options.fontSize).toBe(larger.font.size + 2);
+    expect(layout).toHaveBeenCalledTimes(2);
+  });
+
+  it('loads each Unicode provider once across repeated changes', () => {
+    const { term } = manager.ensure('p');
+    const load = vi.spyOn(term, 'loadAddon');
+    const settings = createDefaultSettings();
+    settings.terminal.unicodeVersion = 'graphemes';
+    for (let i = 0; i < 3; i++) {
+      manager.applySettings(settings, () => undefined);
+      expect(term.unicode.activeVersion).toBe('15-graphemes');
+      manager.applySettings(createDefaultSettings(), () => undefined);
+      expect(term.unicode.activeVersion).toBe('11');
+    }
+    expect(load).toHaveBeenCalledOnce();
+  });
+
+  it('switches a live renderer at exactly the same output boundary as the host', async () => {
+    const listen = vi.spyOn(manager.host, 'listen');
+    await manager.start('p', launch);
+    const { term } = manager.ensure('p');
+    const stream = listen.mock.calls[0][1];
+    const widths: number[] = [];
+    const record = () => widths.push(term.buffer.active.cursorX);
+    stream.onData('👩‍💻', record);
+    const settings = createDefaultSettings();
+    settings.terminal.unicodeVersion = 'graphemes';
+    manager.applySettings(settings, () => undefined);
+    expect(term.unicode.activeVersion).toBe('11');
+    stream.onUnicodeVersion!('graphemes');
+    stream.onData('\r\n👩‍💻', record);
+    stream.onUnicodeVersion!('11');
+    stream.onData('\r\n👩‍💻', record);
+    await new Promise<void>((done) => term.write('', done));
+    expect(widths).toEqual([4, 2, 4]);
+  });
+
+  it('only installs a serializer or search listener on first use and reuses them', async () => {
+    const pane = manager.ensure('p');
+    const load = vi.spyOn(pane.term, 'loadAddon');
+    const results = vi.fn();
+    const stop = manager.onFindResults('p', results);
+    const options = { regex: false, caseSensitive: false, wholeWord: false };
+    expect(manager.find('p', '', options, 1)).toBe(false);
+    expect(results).toHaveBeenCalledWith({ resultIndex: -1, resultCount: 0 });
+    expect(load).not.toHaveBeenCalled();
+    await new Promise<void>((done) => pane.term.write('normal text', done));
+    expect(manager.snapshot('p')).toContain('normal text');
+    expect(manager.snapshot('p')).toContain('normal text');
+    expect(load).toHaveBeenCalledOnce();
+    manager.find('p', 'unmatched', options, 1);
+    manager.find('p', 'unmatched', options, -1);
+    expect(load).toHaveBeenCalledTimes(2);
+    stop();
+    manager.find('p', '', options, 1);
+    expect(pane.findListeners.size).toBe(0);
+  });
+});
 
 describe('WebGL lifecycle', () => {
   beforeEach(() => {

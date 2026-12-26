@@ -8,6 +8,7 @@ import path from 'node:path';
 import { detectShellKind, detectShellKindFromCommandLine, expandEnvVars, getEnv } from '../../src/shared/commandline';
 import type { HostToMain, HostToRenderer, LaunchSpec, SessionInfo } from '../../src/shared/host-protocol';
 import type { HandoffOffer, HandoffServer, PtyLike, ShellLaunch, ShellLaunchInput } from '../../src/shared/pty';
+import type { UnicodeVersion } from '../../src/shared/settings';
 import { killProcessTree } from './process-tree';
 import { isValidDimension, Session } from './session';
 import type { LogLevel, OutputPort } from './session';
@@ -59,6 +60,7 @@ interface HostConfig {
   handoffPipeName: string | null;
   windowsBuild: number;
   scrollback: number;
+  unicodeVersion: UnicodeVersion;
 }
 
 interface WindowConnection {
@@ -183,6 +185,7 @@ export class PtyHost {
     handoffPipeName: null,
     windowsBuild: 0,
     scrollback: DEFAULT_SCROLLBACK,
+    unicodeVersion: '11',
   };
   private handoffServer: HandoffServer | null = null;
   private runningHandoffPipe: string | null = null;
@@ -270,6 +273,12 @@ export class PtyHost {
       case 'kill-all':
         this.background('kill-all', this.killAll(message));
         break;
+      case 'set-unicode':
+        if ((message.version === '11' || message.version === 'graphemes') && message.version !== this.config.unicodeVersion) {
+          this.config.unicodeVersion = message.version;
+          for (const session of this.sessions.values()) session.setUnicodeVersion(message.version);
+        }
+        break;
       case 'set-scrollback':
         if (isScrollback(message.scrollback)) {
           this.config.scrollback = message.scrollback;
@@ -297,9 +306,12 @@ export class PtyHost {
         ? message.windowsBuild
         : this.config.windowsBuild,
       scrollback: isScrollback(message.scrollback) ? message.scrollback : this.config.scrollback,
+      unicodeVersion: message.unicodeVersion === '11' || message.unicodeVersion === 'graphemes'
+        ? message.unicodeVersion : this.config.unicodeVersion,
     };
     for (const session of this.sessions.values()) {
       session.setScrollback(this.config.scrollback);
+      session.setUnicodeVersion(this.config.unicodeVersion);
     }
     this.startHandoffServer();
   }
@@ -550,6 +562,7 @@ export class PtyHost {
         cols,
         rows,
         scrollback: this.config.scrollback,
+        unicodeVersion: this.config.unicodeVersion,
         windowsBuild: this.config.windowsBuild,
         commandLine: launch.commandline,
         killTree: this.killTree,
@@ -672,6 +685,7 @@ export class PtyHost {
       cols: isValidDimension(offer.cols) ? offer.cols : DEFAULT_COLS,
       rows: isValidDimension(offer.rows) ? offer.rows : DEFAULT_ROWS,
       scrollback: this.config.scrollback,
+      unicodeVersion: this.config.unicodeVersion,
       windowsBuild: this.config.windowsBuild,
       ...(title !== undefined ? { title } : {}),
       ...(commandLine !== undefined ? { commandLine } : {}),

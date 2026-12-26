@@ -66,8 +66,12 @@ function withAlpha(hex: string, alpha: number): string {
   return `#${match[1]}${value}`;
 }
 
+const xtermThemes = new WeakMap<ColorScheme, ITheme>();
+
 export function schemeToXtermTheme(scheme: ColorScheme): ITheme {
-  return {
+  const cached = xtermThemes.get(scheme);
+  if (cached) return cached;
+  const theme = {
     background: scheme.background,
     foreground: scheme.foreground,
     cursor: scheme.cursorColor,
@@ -96,6 +100,8 @@ export function schemeToXtermTheme(scheme: ColorScheme): ITheme {
     // xterm only parses hex/rgb colours here ('transparent' renders as white).
     overviewRulerBorder: scheme.background,
   };
+  xtermThemes.set(scheme, theme);
+  return theme;
 }
 
 export function resolveAppTheme(settings: LookoutSettings): 'dark' | 'light' {

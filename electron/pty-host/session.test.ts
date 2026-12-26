@@ -45,6 +45,37 @@ function reference() {
 }
 
 describe('ordered headless mirror', () => {
+  it('answers cursor reports with the width configured at each output boundary', async () => {
+    const { session, pty } = setup();
+    const query = '\x1b[H👩‍💻\x1b[6n';
+    pty.emitData(query);
+    session.setUnicodeVersion('graphemes');
+    pty.emitData(query);
+    session.setUnicodeVersion('11');
+    pty.emitData(query);
+    await session.serialize({});
+    expect(pty.writes).toEqual(['\x1b[1;5R', '\x1b[1;3R', '\x1b[1;5R']);
+  });
+
+  it('keeps Unicode changes in the attached tail after its snapshot and excludes them from flow credit', async () => {
+    const { session, pty, port } = setup();
+    session.setUnicodeVersion('graphemes');
+    pty.emitData('before');
+    session.attach(port, 'w', 'p', 'snap', 80, 24);
+    pty.emitData('abc');
+    session.setUnicodeVersion('11');
+    pty.emitData('def');
+    await session.serialize({});
+    expect(port.messages).toMatchObject([
+      { type: 'attach-result', session: { unicodeVersion: 'graphemes' }, snapshot: 'before', tailChars: 6 },
+      { type: 'data', data: 'abc' },
+      { type: 'unicode', version: '11' },
+      { type: 'data', data: 'def' },
+    ]);
+    expect(session.info().unicodeVersion).toBe('11');
+    expect(session.flowState.unacked).toBe(6);
+  });
+
   it('matches serial xterm at every overlapping snapshot, resize and scrollback change', async () => {
     const { session, pty } = setup();
     const ref = reference();

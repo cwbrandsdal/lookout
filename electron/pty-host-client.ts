@@ -2,6 +2,7 @@ import { MessageChannelMain, utilityProcess, type UtilityProcess, type WebConten
 
 import { HOST_PORT_MESSAGE } from '../src/shared/ipc';
 import type { HostToMain, MainToHost, SerializedBuffer, SessionInfo } from '../src/shared/host-protocol';
+import type { UnicodeVersion } from '../src/shared/settings';
 import { paths } from './paths';
 
 type InitMessage = Extract<MainToHost, { type: 'init' }>;
@@ -172,6 +173,11 @@ export class PtyHostClient {
   setScrollback(scrollback: number): void {
     this.init = { ...this.init, scrollback };
     this.post({ type: 'set-scrollback', scrollback });
+  }
+
+  setUnicodeVersion(version: UnicodeVersion): void {
+    this.init = { ...this.init, unicodeVersion: version };
+    this.post({ type: 'set-unicode', version });
   }
 
   dispose(): void {

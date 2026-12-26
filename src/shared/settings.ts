@@ -104,6 +104,8 @@ export interface BellSettings {
   taskbar: boolean;
 }
 
+export type UnicodeVersion = '11' | 'graphemes';
+
 export interface TerminalBehaviorSettings {
   scrollback: number;
   cursorStyle: CursorStyle;
@@ -120,7 +122,7 @@ export interface TerminalBehaviorSettings {
   warnMultilinePaste: boolean;
   warnLargePasteBytes: number;
   linkRequiresCtrl: boolean;
-  unicodeVersion: '11' | 'graphemes';
+  unicodeVersion: UnicodeVersion;
   gpuAcceleration: 'auto' | 'off';
   minimumContrastRatio: number;
   smoothScroll: boolean;

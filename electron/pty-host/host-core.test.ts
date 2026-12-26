@@ -364,6 +364,21 @@ describe('PtyHost ownership', () => {
 });
 
 describe('PtyHost headless mirror replies', () => {
+  it('applies width settings to new and running shells and ignores unrelated or malformed updates', async () => {
+    const h = harness();
+    h.host.handleMainMessage({ type: 'init', shellIntegrationDir: '', handoffPipeName: null, unicodeVersion: 'graphemes' });
+    const port = h.connect('w');
+    const { sessionId, unicodeVersion } = await h.create(port);
+    expect(unicodeVersion).toBe('graphemes');
+    for (const version of ['graphemes', 'anything', '11', '11']) {
+      h.host.handleMainMessage({ type: 'set-unicode', version });
+    }
+    await h.host.getSession(sessionId)!.serialize({});
+    expect(port.ofType('unicode')).toEqual([{ type: 'unicode', sessionId, version: '11' }]);
+    expect(h.host.getSession(sessionId)?.info().unicodeVersion).toBe('11');
+    expect((await h.create(port, { paneId: 'p2' })).unicodeVersion).toBe('11');
+  });
+
   it('answers terminal queries only while no owner port is attached', async () => {
     const h = harness();
     const port = h.connect('w1');

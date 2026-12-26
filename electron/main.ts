@@ -139,6 +139,7 @@ async function bootstrap(): Promise<void> {
     handoffPipeName: elevated || (testMode && process.env.LOOKOUT_TEST_HANDOFF !== '1') ? null : HANDOFF_PIPE_NAME,
     windowsBuild,
     scrollback: settings().terminal.scrollback,
+    unicodeVersion: settings().terminal.unicodeVersion,
   });
   sessions = new SessionPersistence(stateStore, host, settings);
   if (!settings().window.restoreSession) {
@@ -318,6 +319,7 @@ function applySettings(next: LookoutSettings, previous?: LookoutSettings, warnin
     lastSettingsWarnings = warnings;
     broadcast('lookout:settings', next, lastSettingsWarnings);
     if (previous.terminal.scrollback !== next.terminal.scrollback) host.setScrollback(next.terminal.scrollback);
+    if (previous.terminal.unicodeVersion !== next.terminal.unicodeVersion) host.setUnicodeVersion(next.terminal.unicodeVersion);
   }
 
   if (!previous || next.appTheme !== previous.appTheme || next.darkTheme !== previous.darkTheme) windows.applyTheme(next);

@@ -4,13 +4,13 @@
 
 import * as headlessModule from '@xterm/headless';
 import * as serializeModule from '@xterm/addon-serialize';
-import * as unicode11Module from '@xterm/addon-unicode11';
 import type { ISerializeOptions } from '@xterm/addon-serialize';
 import type { Terminal as HeadlessTerminalType } from '@xterm/headless';
 import { FLOW_HIGH_WATERMARK, FLOW_LOW_WATERMARK } from '../../src/shared/host-protocol';
 import type { HostToRenderer, SessionInfo } from '../../src/shared/host-protocol';
 import type { PtyLike } from '../../src/shared/pty';
-import type { ShellKind } from '../../src/shared/settings';
+import type { ShellKind, UnicodeVersion } from '../../src/shared/settings';
+import { selectUnicode, xtermModule } from '../../src/shared/xterm-unicode';
 import { MirrorQueue, type OutputBatch } from './mirror-queue';
 
 export type LogLevel = 'info' | 'warn' | 'error';
@@ -35,22 +35,10 @@ const INPUT_CHUNK_CHARS = 4096;
 const KILL_EXIT_GRACE_MS = 5_000;
 const MAX_DIMENSION = 32767;
 
-// The xterm bundles are webpack CJS: esbuild sees their named exports, Node's
-// ESM loader (vitest) only sees `default`.
-function cjsInterop<T extends object>(namespace: T, probe: keyof T): T {
-  if (typeof namespace[probe] === 'function') {
-    return namespace;
-  }
-  const fallback = (namespace as unknown as { default?: unknown }).default;
-  return (fallback && typeof fallback === 'object' ? fallback : namespace) as T;
-}
-
 /** The `@xterm/headless` Terminal constructor (CJS/ESM safe). */
-export const HeadlessTerminal = cjsInterop(headlessModule, 'Terminal').Terminal;
+export const HeadlessTerminal = xtermModule(headlessModule, 'Terminal').Terminal;
 /** The `@xterm/addon-serialize` SerializeAddon constructor (CJS/ESM safe). */
-export const SerializeAddon = cjsInterop(serializeModule, 'SerializeAddon').SerializeAddon;
-/** Same character widths as the renderer (which uses Unicode 11 by default). */
-const Unicode11Addon = cjsInterop(unicode11Module, 'Unicode11Addon').Unicode11Addon;
+export const SerializeAddon = xtermModule(serializeModule, 'SerializeAddon').SerializeAddon;
 
 type SerializeAddonInstance = InstanceType<typeof SerializeAddon>;
 
@@ -94,6 +82,7 @@ export interface SessionOptions {
   cols: number;
   rows: number;
   scrollback: number;
+  unicodeVersion?: UnicodeVersion;
   /** Windows build for xterm's ConPTY reflow heuristics (0 = unknown). */
   windowsBuild: number;
   title?: string;
@@ -153,7 +142,7 @@ export class Session {
 
   private output = '';
   private prefix = '';
-  private readonly outgoing: OutputBatch[] = [];
+  private readonly outgoing: Array<OutputBatch | { version: UnicodeVersion }> = [];
   private unsent = 0;
   private sending = false;
   private interactiveUntil = 0;
@@ -201,12 +190,7 @@ export class Session {
     this.serializer = new SerializeAddon();
     // The serialize addon is typed against @xterm/xterm's Terminal; headless is API compatible.
     this.terminal.loadAddon(this.serializer as unknown as Parameters<HeadlessTerminalType['loadAddon']>[0]);
-    try {
-      this.terminal.loadAddon(new Unicode11Addon() as unknown as Parameters<HeadlessTerminalType['loadAddon']>[0]);
-      this.terminal.unicode.activeVersion = '11';
-    } catch (error) {
-      this.log('warn', `Unicode 11 widths unavailable in the mirror: ${describeError(error)}`);
-    }
+    this.selectWidths(options.unicodeVersion ?? '11');
 
     this.mirror = new MirrorQueue(this.terminal, () => this.updatePause(), (error) => {
       this.log('error', `Session ${this.id}: mirror update failed: ${describeError(error)}`);
@@ -267,6 +251,7 @@ export class Session {
       cols: this.currentCols,
       rows: this.currentRows,
       ...(this.win32Input ? { win32Input: true } : {}),
+      unicodeVersion: this.terminal.unicode.activeVersion === '15-graphemes' ? 'graphemes' : '11',
       ...(this.title !== undefined ? { title: this.title } : {}),
       ...(this.commandLine !== undefined ? { commandLine: this.commandLine } : {}),
       createdAt: this.createdAt,
@@ -373,6 +358,23 @@ export class Session {
     if (!Number.isFinite(chars) || chars <= 0) return;
     this.unacked = Math.max(0, this.unacked - chars);
     this.updatePause();
+  }
+
+  private selectWidths(version: UnicodeVersion): void {
+    try {
+      selectUnicode(this.terminal, version);
+    } catch (error) {
+      this.log('warn', `Session ${this.id}: Unicode widths unavailable: ${describeError(error)}`);
+      if (version !== '11') this.selectWidths('11');
+    }
+  }
+
+  setUnicodeVersion(version: UnicodeVersion): void {
+    if (this.disposed) return;
+    this.queueOutput();
+    this.mirror.enqueue(() => this.selectWidths(version));
+    if (this.port) this.outgoing.push({ version });
+    this.deliver();
   }
 
   setScrollback(lines: number): void {
@@ -601,6 +603,10 @@ export class Session {
       while (!this.pendingAttach && this.port && this.outgoing.length) {
         const port = this.port;
         const batch = this.outgoing.shift()!;
+        if ('version' in batch) {
+          if (!this.safePost(port, { type: 'unicode', sessionId: this.id, version: batch.version }) && this.port === port) this.detach();
+          continue;
+        }
         this.unsent -= batch.data.length;
         // Reserve credit before posting. An in-process adapter can ACK or
         // produce new bytes synchronously, even in the middle of this call.

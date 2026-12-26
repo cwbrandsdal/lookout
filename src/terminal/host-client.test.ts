@@ -36,6 +36,23 @@ afterEach(() => {
 });
 
 describe('HostClient', () => {
+  it('passes width changes to the owning listener in data order, without consuming flow credit', () => {
+    const port = openPort();
+    const events: string[] = [];
+    client.listen('s', {
+      onData: (data, done) => { events.push(data); done(); },
+      onUnicodeVersion: (version) => events.push(version),
+      onExit: vi.fn(),
+    });
+    port.send({ type: 'data', sessionId: 's', data: 'before' });
+    port.send({ type: 'unicode', sessionId: 's', version: 'graphemes' });
+    port.send({ type: 'unicode', sessionId: 'other', version: '11' });
+    port.send({ type: 'data', sessionId: 's', data: 'after' });
+    expect(events).toEqual(['before', 'graphemes', 'after']);
+    vi.advanceTimersByTime(100);
+    expect(port.sent).toEqual([{ type: 'ack', sessionId: 's', chars: 11 }]);
+  });
+
   it('does not submit a timed-out create after the host finally connects', async () => {
     const stale = client.create('pane', launch, 80, 24);
     vi.advanceTimersByTime(16_000);

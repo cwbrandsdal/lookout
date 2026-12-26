@@ -14,7 +14,7 @@
 // paused; it resumes below FLOW_LOW_WATERMARK. Allow three 64 KiB batches
 // in flight before pausing.
 
-import type { ShellKind } from './settings';
+import type { ShellKind, UnicodeVersion } from './settings';
 
 export const FLOW_HIGH_WATERMARK = 3 * 64 * 1024;
 export const FLOW_LOW_WATERMARK = 5_000;
@@ -56,6 +56,7 @@ export interface SessionInfo {
   commandLine?: string;
   createdAt: string;
   win32Input?: boolean;
+  unicodeVersion?: UnicodeVersion;
   exited: boolean;
   exitCode?: number;
 }
@@ -80,13 +81,15 @@ export type HostToRenderer =
   | { type: 'attach-result'; requestId: string; ok: true; session: SessionInfo; snapshot: string; tailChars?: number }
   | { type: 'attach-result'; requestId: string; ok: false; error: string; unconfirmed?: boolean }
   | { type: 'data'; sessionId: string; data: string }
+  /** Ordered between output batches so both parsers change character widths at the same byte. */
+  | { type: 'unicode'; sessionId: string; version: UnicodeVersion }
   | { type: 'exit'; sessionId: string; exitCode: number }
   | { type: 'list-result'; requestId: string; sessions: SessionInfo[] };
 
 // ---- Main -> host -----------------------------------------------------------
 
 export type MainToHost =
-  | { type: 'init'; shellIntegrationDir: string; handoffPipeName: string | null; windowsBuild: number; scrollback: number }
+  | { type: 'init'; shellIntegrationDir: string; handoffPipeName: string | null; windowsBuild: number; scrollback: number; unicodeVersion?: UnicodeVersion }
   /** `ports[0]` of the message event is the window's MessagePort. Replaces any previous port for that window. */
   | { type: 'connect-window'; windowId: string }
   /** The window is gone. `killSessions: false` keeps its sessions alive (e.g. tab moved / app quitting with serialization done). */
@@ -95,7 +98,8 @@ export type MainToHost =
   | { type: 'serialize'; requestId: string; scrollbackLines: number; windowIds?: string[]; paneIds?: string[] }
   | { type: 'list'; requestId: string }
   | { type: 'kill-all'; requestId: string }
-  | { type: 'set-scrollback'; scrollback: number };
+  | { type: 'set-scrollback'; scrollback: number }
+  | { type: 'set-unicode'; version: UnicodeVersion };
 
 // ---- Host -> main -----------------------------------------------------------
 
