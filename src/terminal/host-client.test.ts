@@ -108,7 +108,7 @@ describe('HostClient', () => {
     expect(await creating).toMatchObject({ ok: false });
     expect(await attaching).toMatchObject({ ok: false });
     port.send({ type: 'create-result', requestId: 'r1', ok: true, session });
-    port.send({ type: 'attach-result', requestId: 'r2', ok: true, session: { ...session, sessionId: 'moved' }, snapshot: '' });
+    port.send({ type: 'attach-result', requestId: 'r2', ok: true, session: { ...session, sessionId: 'moved' }, snapshot: '', tailChars: 0, target: { cols: 80, rows: 24 } });
     expect(port.sent.filter((message) => message.type === 'kill')).toEqual([{ type: 'kill', sessionId: 's' }]);
   });
 

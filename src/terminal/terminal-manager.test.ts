@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BUILTIN_SCHEMES } from '../shared/color-schemes';
-import type { SessionInfo } from '../shared/host-protocol';
+import type { AttachSnapshot, SessionInfo } from '../shared/host-protocol';
 import { createDefaultSettings } from '../shared/settings-defaults';
 import { createRuntime, getState, patchRuntime, setState, useApp } from '../state/store';
 import type { ManagerHooks, TerminalManager } from './terminal-manager';
@@ -83,12 +83,12 @@ describe('shell launch ownership', () => {
   });
 
   it.each([true, false])('does not bind late snapshots after removing a pane (kill = %s)', async (kill) => {
-    const reply = delayed<{ ok: true; session: SessionInfo; snapshot: string }>();
+    const reply = delayed<{ ok: true } & AttachSnapshot>();
     vi.spyOn(manager.host, 'attach').mockReturnValue(reply.promise);
     const attaching = manager.adopt('p', 'moved');
     expect(manager.sessionIdOf('p')).toBe('moved');
     manager.destroy('p', kill);
-    reply.resolve({ ok: true, session: session('moved'), snapshot: 'stale' });
+    reply.resolve({ ok: true, session: session('moved'), snapshot: 'stale', tailChars: 0, target: { cols: 120, rows: 30 } });
     expect(await attaching).toBe('cancelled');
     expect(manager.has('p')).toBe(false);
     expect(manager.host.kill).toHaveBeenCalledTimes(kill ? 1 : 0);
@@ -109,7 +109,7 @@ describe('shell launch ownership', () => {
   it('keeps the ordered tail of a shell that exited while a snapshot was being built', async () => {
     const listen = vi.spyOn(manager.host, 'listen');
     vi.spyOn(manager.host, 'attach').mockResolvedValue({
-      ok: true, session: { ...session('done'), exited: true, exitCode: 5 }, snapshot: 'before',
+      ok: true, session: { ...session('done'), exited: true, exitCode: 5 }, snapshot: 'before', tailChars: 0, target: { cols: 120, rows: 30 },
     });
     expect(await manager.adopt('p', 'done')).toBe('attached');
     expect(manager.sessionIdOf('p')).toBe('done');
@@ -151,7 +151,7 @@ describe('shell launch ownership', () => {
   it('preserves the previous dimensions during hidden reattachment', async () => {
     manager.reserve('p', 'existing');
     const listed = { ...session('existing'), cols: 88, rows: 25 };
-    vi.spyOn(manager.host, 'attach').mockResolvedValue({ ok: true, session: listed, snapshot: 'same layout' });
+    vi.spyOn(manager.host, 'attach').mockResolvedValue({ ok: true, session: listed, snapshot: 'same layout', tailChars: 0, target: { cols: 88, rows: 25 } });
     expect(await manager.adopt('p', 'existing', undefined, listed)).toBe('attached');
     expect(manager.host.attach).toHaveBeenCalledExactlyOnceWith('existing', 'p', 88, 25);
     manager.destroy('p');
@@ -166,7 +166,7 @@ describe('shell launch ownership', () => {
     const resize = vi.spyOn(pane.term, 'resize');
     vi.spyOn(manager.host, 'attach').mockResolvedValue({
       ok: true, session: { ...session('live'), win32Input: true, cols: 8, rows: 3 },
-      snapshot: tail ? 'ABCDE' : 'ABCDEFGH', tailChars: tail.length,
+      snapshot: tail ? 'ABCDE' : 'ABCDEFGH', tailChars: tail.length, target: { cols: 5, rows: 3 },
     });
     await manager.adopt('p', 'live');
     manager.layout('p');
@@ -184,6 +184,58 @@ describe('shell launch ownership', () => {
     expect(manager.bufferText('p').trim()).toBe('ABCDE');
     await new Promise<void>((done) => listener.onData('\x1b[?9001l', done));
     expect(manager.debugInfo('p')?.win32).toBe(false);
+  });
+
+  it.each(['', 'A'])('switches a hidden pane to the negotiated grid before new output, even with snapshot %j', async (snapshot) => {
+    const { pane } = openPane('p');
+    Object.assign(pane.host, { clientWidth: 100, clientHeight: 100 });
+    vi.spyOn(pane.fit, 'proposeDimensions').mockReturnValue({ cols: 6, rows: 4 });
+    const listen = vi.spyOn(manager.host, 'listen');
+    const resize = vi.spyOn(manager.host, 'resize');
+    const target = { cols: 5, rows: 3 };
+    vi.spyOn(manager.host, 'attach').mockResolvedValue({
+      ok: true, session: { ...session('live'), cols: 8, rows: 4 },
+      snapshot, tailChars: snapshot.length, target,
+    });
+    await manager.adopt('p', 'live');
+    manager.detach('p');
+    const listener = listen.mock.calls[0][1];
+    if (snapshot) listener.onData('B', vi.fn());
+    await new Promise<void>((done) => listener.onData('\x1b[1;7HZ', done));
+    expect(pane.term.cols).toBe(5);
+    expect(pane.term.rows).toBe(3);
+    expect(pane.term.buffer.active.getLine(0)?.translateToString(true)).toBe(snapshot ? 'AB  Z' : '    Z');
+    expect(pane.lastSent).toEqual(target);
+    expect(resize).not.toHaveBeenCalled();
+  });
+
+  it('sends a fresh resize when a pane grows back to its snapshot width before replay finishes', async () => {
+    const { pane } = openPane('p');
+    Object.assign(pane.host, { clientWidth: 100, clientHeight: 100 });
+    const fit = vi.spyOn(pane.fit, 'proposeDimensions').mockReturnValue({ cols: 5, rows: 4 });
+    const resize = vi.spyOn(manager.host, 'resize');
+    vi.spyOn(manager.host, 'attach').mockResolvedValue({
+      ok: true, session: { ...session('live'), cols: 8, rows: 4 },
+      snapshot: 'old', tailChars: 0, target: { cols: 5, rows: 4 },
+    });
+    await manager.adopt('p', 'live');
+    fit.mockReturnValue({ cols: 8, rows: 4 });
+    await vi.waitFor(() => expect(resize).toHaveBeenCalledExactlyOnceWith('live', 8, 4));
+    expect(pane.term.cols).toBe(8);
+  });
+
+  it('drains previously queued writes before resetting a reused terminal for another snapshot', async () => {
+    const listen = vi.spyOn(manager.host, 'listen');
+    await manager.start('p', launch);
+    const done = vi.fn();
+    listen.mock.calls[0][1].onData('A', done);
+    vi.spyOn(manager.host, 'attach').mockResolvedValue({
+      ok: true, session: session('new'), snapshot: 'A', tailChars: 1, target: { cols: 120, rows: 30 },
+    });
+    await manager.adopt('p', 'new');
+    await new Promise<void>((resolve) => listen.mock.calls[1][1].onData('B', resolve));
+    expect(done).toHaveBeenCalledOnce();
+    expect(manager.bufferText('p').trim()).toBe('AB');
   });
 
   it('marks ordinary console keys as user input for fast echoes without duplicating or broadcasting them', async () => {

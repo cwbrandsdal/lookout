@@ -41,7 +41,12 @@ export interface LaunchSpec {
   restored?: boolean;
 }
 
-export interface SessionInfo {
+export interface TerminalSize {
+  cols: number;
+  rows: number;
+}
+
+export interface SessionInfo extends TerminalSize {
   sessionId: string;
   paneId: string | null;
   kind: 'shell' | 'handoff';
@@ -50,8 +55,6 @@ export interface SessionInfo {
   integrated: boolean;
   /** Launch directory (the renderer tracks the live cwd via shell integration). */
   cwd: string;
-  cols: number;
-  rows: number;
   title?: string;
   commandLine?: string;
   createdAt: string;
@@ -59,6 +62,15 @@ export interface SessionInfo {
   unicodeVersion?: UnicodeVersion;
   exited: boolean;
   exitCode?: number;
+}
+
+export interface AttachSnapshot {
+  /** Snapshot and `tailChars` UTF-16 units of live data use this session's original grid. */
+  session: SessionInfo;
+  snapshot: string;
+  tailChars: number;
+  /** Grid for the rest of the stream, even if the pane becomes hidden during replay. */
+  target: TerminalSize;
 }
 
 // ---- Renderer -> host -------------------------------------------------------
@@ -77,8 +89,7 @@ export type RendererToHost =
 export type HostToRenderer =
   | { type: 'create-result'; requestId: string; ok: true; session: SessionInfo }
   | { type: 'create-result'; requestId: string; ok: false; error: string }
-  /** Replay the snapshot followed by `tailChars` UTF-16 units of live data at the old dimensions before fitting. */
-  | { type: 'attach-result'; requestId: string; ok: true; session: SessionInfo; snapshot: string; tailChars?: number }
+  | ({ type: 'attach-result'; requestId: string; ok: true } & AttachSnapshot)
   | { type: 'attach-result'; requestId: string; ok: false; error: string; unconfirmed?: boolean }
   | { type: 'data'; sessionId: string; data: string }
   /** Ordered between output batches so both parsers change character widths at the same byte. */

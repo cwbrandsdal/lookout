@@ -1,6 +1,6 @@
 // Renderer side of the pty host protocol (see src/shared/host-protocol.ts).
 
-import { FLOW_ACK_BATCH, type HostToRenderer, type LaunchSpec, type RendererToHost, type SessionInfo } from '../shared/host-protocol';
+import { FLOW_ACK_BATCH, type AttachSnapshot, type HostToRenderer, type LaunchSpec, type RendererToHost, type SessionInfo } from '../shared/host-protocol';
 import type { UnicodeVersion } from '../shared/settings';
 import { HOST_PORT_MESSAGE } from '../shared/ipc';
 
@@ -194,13 +194,9 @@ export class HostClient {
     paneId: string,
     cols: number,
     rows: number,
-  ): Promise<{ ok: true; session: SessionInfo; snapshot: string; tailChars?: number } | { ok: false; error: string; unconfirmed?: boolean }> {
+  ): Promise<({ ok: true } & AttachSnapshot) | { ok: false; error: string; unconfirmed?: boolean }> {
     const result = await this.request<HostToRenderer>((requestId) => ({ type: 'attach', requestId, sessionId, paneId, cols, rows }));
-    if (result.type === 'attach-result') {
-      return result.ok
-        ? { ok: true, session: result.session, snapshot: result.snapshot, tailChars: result.tailChars }
-        : { ok: false, error: result.error, unconfirmed: result.unconfirmed };
-    }
+    if (result.type === 'attach-result') return result;
     return { ok: false, unconfirmed: true, error: result.type === 'create-result' && !result.ok ? result.error : 'Attach failed.' };
   }
 

@@ -338,12 +338,15 @@ export class Session {
       this.pendingAttach.rows = rows;
       return true;
     }
+    return this.applySize(cols, rows);
+  }
+
+  private applySize(cols: number, rows: number): boolean {
     if (cols === this.cols && rows === this.rows) return false;
     this.queueOutput();
     this.currentCols = cols;
     this.currentRows = rows;
     this.mirror.enqueue(() => this.terminal.resize(cols, rows));
-    this.deliver();
     if (!this.exited) {
       try {
         this.pty.resize(cols, rows);
@@ -351,6 +354,8 @@ export class Session {
         this.log('warn', `Session ${this.id}: pty resize failed: ${describeError(error)}`);
       }
     }
+    // A delivery adapter can request another resize synchronously.
+    this.deliver();
     return true;
   }
 
@@ -525,13 +530,18 @@ export class Session {
     if (this.disposed || this.pendingAttach !== token) return;
     const snapshot = this.serializeNow({});
     this.queueOutput();
-    token.replied = true;
+    const target = { cols: token.cols, rows: token.rows };
     const result: HostToRenderer = snapshot === null
       ? { type: 'attach-result', requestId: token.requestId, ok: false, unconfirmed: true, error: 'Could not restore the terminal snapshot' }
       : {
           type: 'attach-result', requestId: token.requestId, ok: true,
-          session: this.info(), snapshot: snapshot + token.prefix, tailChars: this.unsent,
+          session: this.info(), snapshot: snapshot + token.prefix, tailChars: this.unsent, target,
         };
+    // Seal the old-width tail before any callback can append new output.
+    // Keep the port gated until its snapshot has actually been delivered.
+    if (snapshot !== null) this.applySize(target.cols, target.rows);
+    if (this.pendingAttach !== token) return;
+    token.replied = true;
     const sent = this.safePost(token.port, result);
     if (this.pendingAttach !== token) return; // Posting can re-enter an adapter.
     if (!sent || snapshot === null) {
@@ -540,8 +550,9 @@ export class Session {
     }
 
     this.pendingAttach = null;
+    // A reentrant adapter may have requested another size while posting.
+    this.resize(token.cols, token.rows);
     this.flush();
-    if (this.port === token.port && !this.pendingAttach) this.resize(token.cols, token.rows);
   }
 
   private serializeNow(options: ISerializeOptions): string | null {

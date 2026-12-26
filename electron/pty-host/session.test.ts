@@ -221,6 +221,36 @@ describe('session delivery and flow control', () => {
     ]);
   });
 
+  it('resizes before posting the snapshot and keeps reentrant data outside the old-width tail', async () => {
+    const { session, pty, port } = setup();
+    const post = port.post.bind(port);
+    vi.spyOn(port, 'post').mockImplementation((message) => {
+      post(message);
+      if (message.type === 'attach-result') pty.emitData('ABCDEFG');
+    });
+    pty.emitData('Q');
+    session.attach(port, 'w', 'p', 'snapshot', 6, 3);
+    session.resize(5, 3);
+    await until(() => port.ofType('attach-result').length);
+    expect(port.messages).toMatchObject([
+      { type: 'attach-result', snapshot: 'Q', tailChars: 0, session: { cols: 80, rows: 24 }, target: { cols: 5, rows: 3 } },
+      { type: 'data', data: 'ABCDEFG' },
+    ]);
+    expect(pty.resizes).toEqual([[5, 3]]);
+    expect((await session.serialize({})).replace(/\r\n/g, '')).toContain('QABCDEFG');
+  });
+
+  it('commits each native resize before a delivery callback can issue a newer one', async () => {
+    const { session, pty, port } = setup();
+    session.attachNew(port, 'w');
+    vi.spyOn(port, 'post').mockImplementationOnce(() => { session.resize(60, 10); });
+    pty.emitData('A');
+    session.resize(70, 20);
+    expect(pty.resizes).toEqual([[70, 20], [60, 10]]);
+    expect(session.info()).toMatchObject({ cols: 60, rows: 10 });
+    expect(await session.serialize({})).toContain('A');
+  });
+
   it('counts early output while attaching and keeps outstanding credit on the same port', async () => {
     const { session, pty, port } = setup();
     session.attachNew(port, 'w');

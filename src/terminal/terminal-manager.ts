@@ -12,7 +12,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal, type IDisposable, type ITerminalOptions, type ITheme } from '@xterm/xterm';
 
-import type { LaunchSpec, SessionInfo } from '../shared/host-protocol';
+import type { LaunchSpec, SessionInfo, TerminalSize } from '../shared/host-protocol';
 import type { LookoutSettings, ProfileDefinition } from '../shared/settings';
 import { selectUnicode } from '../shared/xterm-unicode';
 import { CommandTracker, type CommandRecord, type StickyCommand } from './command-tracker';
@@ -47,6 +47,11 @@ export interface ManagerHooks {
   showLinkHint: (text: string | null, x?: number, y?: number) => void;
 }
 
+interface Replay {
+  tailChars: number;
+  target: TerminalSize;
+}
+
 interface PaneTerminal {
   paneId: string;
   term: Terminal;
@@ -68,7 +73,7 @@ interface PaneTerminal {
   stopListening?: () => void;
   disposables: IDisposable[];
   resizeTimer: number | null;
-  lastSent: { cols: number; rows: number };
+  lastSent: TerminalSize;
   copyOnSelectTimer: number | null;
   stickyListeners: Set<(sticky: StickyCommand | null) => void>;
   findListeners: Set<(state: FindState) => void>;
@@ -78,7 +83,7 @@ interface PaneTerminal {
   generation: number;
   adopting?: string;
   creating?: Promise<unknown>;
-  replay?: { tailChars: number };
+  replay?: Replay;
   exited: boolean;
   /** When the current shell was started (its startup banner/prompt is not "activity"). */
   startedAt: number;
@@ -664,13 +669,21 @@ export class TerminalManager {
     });
   }
 
-  private finishReplay(pane: PaneTerminal, replay: { tailChars: number }): void {
+  private finishReplay(pane: PaneTerminal, replay: Replay): void {
     if (this.panes.get(pane.paneId) !== pane || pane.replay !== replay) return;
-    pane.replay = undefined;
-    this.layout(pane.paneId);
+    // The host has already switched grids. Parse all new-size data queued
+    // behind the tail at that size, even when the view has since unmounted.
+    const { cols, rows } = replay.target;
+    if (pane.term.cols !== cols || pane.term.rows !== rows) pane.term.resize(cols, rows);
+    pane.lastSent = replay.target;
+    pane.term.write('', () => {
+      if (this.panes.get(pane.paneId) !== pane || pane.replay !== replay) return;
+      pane.replay = undefined;
+      this.layout(pane.paneId);
+    });
   }
 
-  private currentSize(pane: PaneTerminal): { cols: number; rows: number } {
+  private currentSize(pane: PaneTerminal): TerminalSize {
     if (pane.opened && pane.host.isConnected && pane.host.clientWidth > 0) {
       try {
         const dims = pane.fit.proposeDimensions();
@@ -734,6 +747,7 @@ export class TerminalManager {
       return;
     }
 
+    if (result.session.unicodeVersion) this.loadUnicode(pane.term, result.session.unicodeVersion);
     this.bindSession(pane, result.session);
   }
 
@@ -742,7 +756,7 @@ export class TerminalManager {
     paneId: string,
     sessionId: string,
     profile?: ProfileDefinition,
-    previousSize?: { cols: number; rows: number },
+    previousSize?: TerminalSize,
   ): Promise<'attached' | 'missing' | 'cancelled'> {
     this.reserved.delete(paneId);
     const pane = this.ensure(paneId, profile);
@@ -763,26 +777,31 @@ export class TerminalManager {
     pane.adopting = undefined;
     if (!result.ok) return 'missing';
 
-    pane.tracker.clear();
-    pane.term.reset();
-    pane.term.resize(Math.max(2, result.session.cols), Math.max(1, result.session.rows));
-    pane.win32 = result.session.win32Input ?? false;
-    pane.encoder.releaseAll();
-    // xterm writes are asynchronous. Bind before the first tail message,
-    // but defer fitting until the last byte produced at the old size parses.
-    const replay = { tailChars: result.tailChars ?? 0 };
-    pane.replay = result.snapshot || replay.tailChars ? replay : undefined;
-    this.bindSession(pane, result.session);
-    if (result.snapshot) {
-      pane.term.write(result.snapshot, replay.tailChars ? undefined : () => this.finishReplay(pane, replay));
-    }
+    const { session, snapshot, tailChars, target } = result;
+    const replay = { tailChars, target };
+    pane.replay = replay;
+    const reset = () => {
+      if (!this.current(pane, generation)) return;
+      pane.tracker.clear();
+      pane.term.reset();
+      pane.term.resize(session.cols, session.rows);
+      if (session.unicodeVersion) this.loadUnicode(pane.term, session.unicodeVersion);
+      pane.win32 = session.win32Input ?? false;
+      pane.encoder.releaseAll();
+    };
+    // Reset after any writes still queued on a reused xterm. Bind immediately
+    // so the ordered tail cannot arrive while the listener is absent.
+    if (pane.sessionId || generation > 1) pane.term.write('', reset);
+    else reset();
+    this.bindSession(pane, session);
+    pane.term.write(snapshot, tailChars ? undefined : () => this.finishReplay(pane, replay));
     // The host still sends buffered data and then exit, even if the shell
     // exited during the snapshot. Stay subscribed until that ordered exit.
     return 'attached';
   }
 
   private bindSession(pane: PaneTerminal, session: SessionInfo): void {
-    if (session.unicodeVersion) this.loadUnicode(pane.term, session.unicodeVersion);
+    pane.exited = false;
     this.listen(pane, session.sessionId);
     pane.lastSent = { cols: session.cols, rows: session.rows };
     patchRuntime(pane.paneId, {
@@ -1050,9 +1069,10 @@ export class TerminalManager {
     if (pane.resizeTimer !== null) {
       window.clearTimeout(pane.resizeTimer);
     }
+    const generation = pane.generation;
     const send = () => {
       pane.resizeTimer = null;
-      if (!pane.sessionId) {
+      if (!pane.sessionId || pane.generation !== generation || pane.replay) {
         return;
       }
       const { cols, rows } = pane.term;
