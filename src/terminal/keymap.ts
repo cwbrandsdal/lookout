@@ -174,12 +174,12 @@ export function eventChord(event: KeyLike): string {
     return '';
   }
 
-  const modifiers: string[] = [];
-  if (event.ctrlKey) modifiers.push('ctrl');
-  if (event.altKey) modifiers.push('alt');
-  if (event.shiftKey) modifiers.push('shift');
-  if (event.metaKey) modifiers.push('win');
-  return [...modifiers, name].join('+');
+  let prefix = '';
+  if (event.ctrlKey) prefix += 'ctrl+';
+  if (event.altKey) prefix += 'alt+';
+  if (event.shiftKey) prefix += 'shift+';
+  if (event.metaKey) prefix += 'win+';
+  return prefix + name;
 }
 
 /** Default keymap: Windows Terminal conventions, adjusted to stay AltGr-safe. */
@@ -321,6 +321,15 @@ export function formatChord(chord: string): string {
       }
     })
     .join('+');
+}
+
+/** Identity for a command's arguments, independent of JSON property order. */
+export function bindingArgsKey(args?: Record<string, unknown>): string {
+  if (!args) {
+    return '';
+  }
+  const keys = Object.keys(args);
+  return keys.length ? JSON.stringify(keys.sort().map((key) => [key, args[key]])) : '';
 }
 
 /** Finds the chord bound to a command (first match), for display. */

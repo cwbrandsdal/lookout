@@ -1,7 +1,7 @@
 // Overlay layer: command palette, context menus, dialogs, toasts and the link
 // tooltip. Rendered once at the app root, after everything else.
 
-import { useEffect, type JSX } from 'react';
+import { memo, useEffect, type JSX } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
 import { useApp, type ContextMenuState, type DialogState } from '../../state/store';
@@ -29,7 +29,7 @@ function dialogKey(dialog: DialogState): string {
   }
 }
 
-export function Overlays(): JSX.Element {
+export const Overlays = memo(function Overlays(): JSX.Element {
   const { palette, contextMenu, dialog, toasts } = useApp(
     useShallow((state) => ({
       palette: state.ui.palette,
@@ -59,4 +59,4 @@ export function Overlays(): JSX.Element {
       <LinkHint />
     </>
   );
-}
+});

@@ -1,6 +1,6 @@
 // Groups palette items into sections and ranks them against a query.
 
-import { fuzzyMatchFields } from './fuzzy';
+import { createFieldMatcher } from './fuzzy';
 
 export interface Rankable {
   section: string;
@@ -39,12 +39,13 @@ const FIELD_WEIGHTS = [1, 0.8, 0.5];
  */
 export function rankSections<T extends Rankable>(items: readonly T[], query: string, options: RankOptions = {}): RankedSection<T>[] {
   const q = query.trim();
+  const matchFields = q ? createFieldMatcher(q, FIELD_WEIGHTS) : null;
   const groups = new Map<string, { order: number; best: number; rows: RankedRow<T>[] }>();
 
   for (const item of items) {
     let row: RankedRow<T>;
-    if (q) {
-      const match = fuzzyMatchFields(q, [item.label, item.detail, item.keywords], FIELD_WEIGHTS);
+    if (matchFields) {
+      const match = matchFields([item.label, item.detail, item.keywords]);
       if (!match) {
         continue;
       }

@@ -144,14 +144,13 @@ function ConfirmDialog({ dialog }: { dialog: ConfirmState }) {
 
 function PasteDialog({ dialog }: { dialog: PasteState }) {
   const info = useMemo(() => describePaste(dialog.text, dialog.reason), [dialog.text, dialog.reason]);
-  const lines = useMemo(() => splitLines(dialog.text), [dialog.text]);
   const preview = useMemo(
     () =>
-      lines.slice(0, PREVIEW_LINES).map((line) => ({
+      splitLines(dialog.text, PREVIEW_LINES).map((line) => ({
         segments: visualizeControls(line.length > PREVIEW_CHARS ? line.slice(0, PREVIEW_CHARS) : line),
         clipped: line.length > PREVIEW_CHARS,
       })),
-    [lines],
+    [dialog.text],
   );
 
   const finish = (value: string | null) => {
@@ -170,7 +169,7 @@ function PasteDialog({ dialog }: { dialog: PasteState }) {
       focusPane(paneId);
     }
   };
-  const hidden = lines.length - preview.length;
+  const hidden = info.lines - preview.length;
 
   return (
     <Modal label={info.title} wide onCancel={() => finish(null)} onEnter={() => finish(dialog.text)}>
@@ -203,7 +202,7 @@ function PasteDialog({ dialog }: { dialog: PasteState }) {
         <button type="button" className="btn" onClick={() => finish(null)}>
           Cancel
         </button>
-        {lines.length > 1 && (
+        {info.lines > 1 && (
           <button type="button" className="btn" onClick={() => finish(joinLines(dialog.text))}>
             Paste as one line
           </button>

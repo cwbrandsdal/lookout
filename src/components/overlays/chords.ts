@@ -8,22 +8,33 @@
 
 import type { CommandId } from '../../shared/commands';
 import { getKeymap } from '../../state/actions';
-import { formatChord } from '../../terminal/keymap';
+import { bindingArgsKey, formatChord } from '../../terminal/keymap';
 
 type Args = Record<string, string | number | boolean>;
 
+// getKeymap() replaces its map when settings change. Build the reverse lookup
+// once for each map, preserving the first binding for each exact argument set.
+const indexes = new WeakMap<ReturnType<typeof getKeymap>, Map<CommandId, Map<string, string>>>();
+
 export function chordFor(command: CommandId, args?: Args): string | undefined {
-  const wanted = Object.entries(args ?? {});
-  for (const binding of getKeymap().values()) {
-    if (binding.command !== command) {
-      continue;
+  const keymap = getKeymap();
+  let index = indexes.get(keymap);
+  if (!index) {
+    index = new Map();
+    for (const binding of keymap.values()) {
+      let variants = index.get(binding.command);
+      if (!variants) {
+        variants = new Map();
+        index.set(binding.command, variants);
+      }
+      const key = bindingArgsKey(binding.args);
+      if (!variants.has(key)) {
+        variants.set(key, binding.chord);
+      }
     }
-    const bound = Object.entries(binding.args ?? {});
-    if (bound.length === wanted.length && wanted.every(([key, value]) => binding.args?.[key] === value)) {
-      return binding.chord;
-    }
+    indexes.set(keymap, index);
   }
-  return undefined;
+  return index.get(command)?.get(bindingArgsKey(args));
 }
 
 /** Display label (`Ctrl+Shift+T`) for a command's chord, if bound. */

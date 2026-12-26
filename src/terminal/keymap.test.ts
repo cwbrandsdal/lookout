@@ -38,6 +38,12 @@ describe('eventChord', () => {
     expect(eventChord(key({ key: 'PageUp', code: 'PageUp', shiftKey: true }))).toBe('shift+pageup');
     expect(eventChord(key({ key: 'ArrowLeft', code: 'ArrowLeft', altKey: true }))).toBe('alt+left');
   });
+
+  it('preserves unmodified text, physical fallback and canonical modifier order', () => {
+    expect(eventChord(key({ key: 'ø', code: 'Semicolon' }))).toBe('ø');
+    expect(eventChord(key({ key: 'Ф', code: 'KeyA', ctrlKey: true, shiftKey: true }))).toBe('ctrl+shift+a');
+    expect(eventChord(key({ key: 'F12', code: 'F12', ctrlKey: true, altKey: true, shiftKey: true, metaKey: true }))).toBe('ctrl+alt+shift+win+f12');
+  });
 });
 
 describe('isAltGr', () => {

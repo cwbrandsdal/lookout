@@ -46,6 +46,38 @@ export interface PaletteItem extends Rankable {
 
 export type PaletteData = Pick<AppState, 'tabs' | 'activeTabId' | 'runtime' | 'git' | 'settings' | 'workspaces' | 'recentDirectories' | 'homeDir' | 'elevated'>;
 
+// Progress, bells and output activity change frequently but don't affect
+// pane labels, search keywords, folders or exit tags. Retain the selected
+// snapshot across those updates so the palette can reuse its ranked rows.
+export function createPaletteRuntimeSelector() {
+  let lastTabs: PaletteData['tabs'] | undefined;
+  let lastRuntime: PaletteData['runtime'] = {};
+  let selected = lastRuntime;
+
+  return ({ tabs, runtime }: Pick<PaletteData, 'tabs' | 'runtime'>) => {
+    if (tabs !== lastTabs || (runtime !== lastRuntime && paneDetailsChanged(tabs, lastRuntime, runtime))) {
+      selected = runtime;
+    }
+    lastTabs = tabs;
+    lastRuntime = runtime;
+    return selected;
+  };
+}
+
+function paneDetailsChanged(tabs: TabRuntime[], before: PaletteData['runtime'], after: PaletteData['runtime']): boolean {
+  for (const tab of tabs) {
+    for (const id in tab.panes) {
+      const a = before[id];
+      const b = after[id];
+      if (a === b) continue;
+      if (a?.title !== b?.title || a?.kind !== b?.kind || a?.cwd !== b?.cwd || a?.status !== b?.status || a?.currentCommand !== b?.currentCommand) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export const PLACEHOLDER: Record<PaletteScope, string> = {
   all: 'Search tabs, folders, profiles and commands',
   commands: 'Run a command',
@@ -119,11 +151,12 @@ function tabItems(data: PaletteData, section: string): PaletteItem[] {
   data.tabs.forEach((tab, index) => {
     const paneIds = listPaneIds(tab.layout);
     const cwd = cwdOf(data, tab, tab.focusedPaneId);
-    const titles = paneIds.map(paneTitle);
+    const titles = paneIds.map((id) => paneTitle(id, tab.panes[id]));
+    const title = tabTitle(tab);
     items.push({
       id: `tab:${tab.id}`,
       section,
-      label: tabTitle(tab),
+      label: title,
       detail: shortenPath(cwd, data.homeDir) || undefined,
       detailMono: true,
       dot: tab.color ?? '',
@@ -149,7 +182,7 @@ function tabItems(data: PaletteData, section: string): PaletteItem[] {
         icon: SquareTerminal,
         branch: branchOf(data, paneCwd),
         tag: tab.zoomedPaneId === paneId ? 'zoomed' : runtime?.status === 'exited' ? 'exited' : undefined,
-        keywords: [tabTitle(tab), runtime?.currentCommand].filter(Boolean).join(' '),
+        keywords: [title, runtime?.currentCommand].filter(Boolean).join(' '),
         indent: true,
         run: () => focusPane(paneId),
       });

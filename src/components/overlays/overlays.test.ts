@@ -65,6 +65,16 @@ describe('paste formatting', () => {
     expect(describePaste('a\nb', 'both').title).toBe('Paste 2 lines (3 B)?');
   });
 
+  it('bounds preview lines while counting all mixed line endings exactly once', () => {
+    const input = '\rfirst\nsecond\r\nthird\r\r\nfourth\n\r\n';
+    expect(splitLines(input, 3)).toEqual(['', 'first', 'second']);
+    expect(describePaste(input, 'both').lines).toBe(6);
+    expect(describePaste('\r\n\r\n', 'multiline').lines).toBe(1);
+    const big = 'line\r\n'.repeat(50_000);
+    expect(splitLines(big, 8)).toEqual(Array(8).fill('line'));
+    expect(describePaste(big, 'both').lines).toBe(50_000);
+  });
+
   it('visualises control characters', () => {
     expect(visualizeControls('a\tb\x07\x7f')).toEqual([
       { text: 'a', kind: null },
@@ -123,5 +133,12 @@ describe('rankSections', () => {
   it('caps the total', () => {
     const sections = rankSections(items, '', { maxTotal: 3 });
     expect(sections.flatMap((section) => section.rows)).toHaveLength(3);
+  });
+
+  it('preserves input order for equal scores, even at section and total cutoffs', () => {
+    const tied = Array.from({ length: 100 }, (_, id) => ({ id, section: id % 2 ? 'Tabs' : 'Commands', label: 'Open' }));
+    const sections = rankSections(tied, 'op', { defaultLimit: 3, maxTotal: 5 });
+    expect(sections.map((section) => section.title)).toEqual(['Commands', 'Tabs']);
+    expect(sections.flatMap((section) => section.rows.map((row) => row.item.id))).toEqual([0, 2, 4, 1, 3]);
   });
 });

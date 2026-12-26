@@ -1,17 +1,18 @@
 import { GitBranch, Search } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
 import { patchUi, useApp, type PaletteMode } from '../../state/store';
 import { cx } from './cx';
 import { restoreTerminalFocus } from './focus';
-import { buildPaletteItems, EMPTY_HINT, PLACEHOLDER, rankOptionsFor, type PaletteItem } from './palette-items';
+import { buildPaletteItems, createPaletteRuntimeSelector, EMPTY_HINT, PLACEHOLDER, rankOptionsFor, type PaletteItem } from './palette-items';
 import { applyInput, parsePalette, SCOPE_LABEL, SCOPE_PREFIX, serializePalette, type PaletteInput, type PaletteScope } from './palette-model';
 import { Chord, Highlight } from './parts';
 import { rankSections, type RankedRow } from './rank';
 
 const ROW_HEIGHT = 28;
 const LIST_ID = 'ov-palette-list';
+const EMPTY_PANE_DATA = {};
 
 function rowId(index: number): string {
   return `ov-palette-row-${index}`;
@@ -32,12 +33,16 @@ function runItem(item: PaletteItem): void {
 }
 
 export function CommandPalette({ palette }: { palette: { mode: PaletteMode; query: string } }) {
+  const input = parsePalette(palette);
+  const { scope, text } = input;
+  const showTabs = scope === 'all' || scope === 'tabs';
+  const selectRuntime = useMemo(() => createPaletteRuntimeSelector(), []);
   const data = useApp(
     useShallow((state) => ({
       tabs: state.tabs,
       activeTabId: state.activeTabId,
-      runtime: state.runtime,
-      git: state.git,
+      runtime: showTabs ? selectRuntime(state) : EMPTY_PANE_DATA,
+      git: showTabs ? state.git : EMPTY_PANE_DATA,
       settings: state.settings,
       workspaces: state.workspaces,
       recentDirectories: state.recentDirectories,
@@ -45,8 +50,6 @@ export function CommandPalette({ palette }: { palette: { mode: PaletteMode; quer
       elevated: state.elevated,
     })),
   );
-  const input = parsePalette(palette);
-  const { scope, text } = input;
   const hasQuery = Boolean(text.trim());
 
   const items = useMemo(() => buildPaletteItems(scope, data), [scope, data]);
@@ -83,16 +86,16 @@ export function CommandPalette({ palette }: { palette: { mode: PaletteMode; quer
   // Chromium sends synthetic mousemoves when content moves under a resting pointer
   // (palette opening, keyboard scrolling); only a real pointer move selects.
   const pointer = useRef<{ x: number; y: number } | null>(null);
-  const hover = (index: number, x: number, y: number) => {
+  const hover = useCallback((index: number, isActive: boolean, x: number, y: number) => {
     const last = pointer.current;
-    pointer.current = { x, y };
-    if (!last || (last.x === x && last.y === y)) {
+    if (last?.x === x && last.y === y) {
       return;
     }
-    if (index !== active) {
-      select(index);
+    pointer.current = { x, y };
+    if (last && !isActive) {
+      setSelection({ key: selectionKey, index });
     }
-  };
+  }, [selectionKey]);
 
   useEffect(() => () => restoreTerminalFocus(), []);
 
@@ -220,10 +223,11 @@ interface RowProps {
   index: number;
   active: boolean;
   nested: boolean;
-  onHover: (index: number, x: number, y: number) => void;
+  onHover: (index: number, active: boolean, x: number, y: number) => void;
 }
 
-function PaletteRow({ row, index, active, nested, onHover }: RowProps) {
+// Keyboard and pointer navigation only change the old and new active rows.
+const PaletteRow = memo(function PaletteRow({ row, index, active, nested, onHover }: RowProps) {
   const { item } = row;
   const Icon = item.icon;
   return (
@@ -233,7 +237,7 @@ function PaletteRow({ row, index, active, nested, onHover }: RowProps) {
       role="option"
       aria-selected={active}
       className={cx('ov-row', active && 'is-active', nested && 'is-nested', item.danger && 'is-danger')}
-      onMouseMove={(event) => onHover(index, event.clientX, event.clientY)}
+      onMouseMove={(event) => onHover(index, active, event.clientX, event.clientY)}
       onMouseDown={(event) => event.preventDefault()}
       onClick={() => runItem(item)}
     >
@@ -266,7 +270,7 @@ function PaletteRow({ row, index, active, nested, onHover }: RowProps) {
       </span>
     </div>
   );
-}
+});
 
 const PREFIX_HINTS: Array<{ prefix: string; label: string }> = [
   { prefix: '>', label: 'commands' },

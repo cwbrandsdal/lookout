@@ -1,13 +1,16 @@
 // Text helpers for the paste confirmation dialog.
 
+import { byteLength, trimTrailingLineBreaks } from '../../terminal/paste';
+
+export { byteLength };
+
 export type PasteReason = 'multiline' | 'large' | 'both';
 
 const LINE_BREAK = /\r\n|\r|\n/;
 
 /** Lines of the paste, ignoring trailing line breaks. */
-export function splitLines(text: string): string[] {
-  const trimmed = text.replace(/(?:\r\n|\r|\n)+$/, '');
-  return trimmed ? trimmed.split(LINE_BREAK) : [''];
+export function splitLines(text: string, limit?: number): string[] {
+  return trimTrailingLineBreaks(text).split(LINE_BREAK, limit);
 }
 
 /** "Paste as one line": trims each line, drops blank ones and joins with spaces. */
@@ -18,8 +21,19 @@ export function joinLines(text: string): string {
     .join(' ');
 }
 
-export function byteLength(text: string): number {
-  return new TextEncoder().encode(text).length;
+/** Count lines without materializing every line of a large clipboard. */
+function countLines(text: string): number {
+  const trimmed = trimTrailingLineBreaks(text);
+  let lines = 1;
+  for (let i = trimmed.indexOf('\n'); i >= 0; i = trimmed.indexOf('\n', i + 1)) {
+    lines += 1;
+  }
+  for (let i = trimmed.indexOf('\r'); i >= 0; i = trimmed.indexOf('\r', i + 1)) {
+    if (trimmed[i + 1] !== '\n') {
+      lines += 1;
+    }
+  }
+  return lines;
 }
 
 export function formatBytes(bytes: number): string {
@@ -35,7 +49,7 @@ export function formatBytes(bytes: number): string {
 }
 
 export function describePaste(text: string, reason: PasteReason): { title: string; message: string; lines: number; size: string } {
-  const lines = splitLines(text).length;
+  const lines = countLines(text);
   const size = formatBytes(byteLength(text));
   const lineLabel = `${lines} line${lines === 1 ? '' : 's'}`;
   switch (reason) {

@@ -1,5 +1,5 @@
 import { Check, ChevronRight } from 'lucide-react';
-import { createElement, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { createElement, memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 
 import { patchUi, type ContextMenuState } from '../../state/store';
 import { cx } from './cx';
@@ -153,7 +153,9 @@ export function ContextMenu({ menu }: { menu: ContextMenuState }) {
     event.stopPropagation();
   };
 
-  // Place every open panel: the root at the click point, submenus beside their row.
+  // Only opening or replacing a panel changes its position. Moving the
+  // highlight within a panel shouldn't force a layout read on each key.
+  const openSubmenus = path.slice(0, -1).join('/');
   useLayoutEffect(() => {
     const layer = layerRef.current;
     if (!layer) {
@@ -166,7 +168,7 @@ export function ContextMenu({ menu }: { menu: ContextMenuState }) {
       let point = placeMenu({ x: menu.x, y: menu.y }, size, viewport);
       if (level > 0) {
         const parent = panels[level - 1];
-        const row = parent.querySelector<HTMLElement>(`[data-index="${path[level - 1]}"]`);
+        const row = parent.querySelector<HTMLElement>('[aria-expanded="true"]');
         if (!row) {
           return;
         }
@@ -176,7 +178,7 @@ export function ContextMenu({ menu }: { menu: ContextMenuState }) {
       panel.style.top = `${Math.round(point.y)}px`;
       panel.style.visibility = 'visible';
     });
-  });
+  }, [menu, openSubmenus]);
 
   useEffect(() => {
     const layer = layerRef.current;
@@ -199,6 +201,7 @@ export function ContextMenu({ menu }: { menu: ContextMenuState }) {
     window.addEventListener('resize', closeMenu);
     return () => {
       cancelAnimationFrame(frame);
+      cancelHover();
       window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('blur', closeMenu);
       window.removeEventListener('resize', closeMenu);
@@ -241,7 +244,6 @@ interface MenuRowProps {
 }
 
 function MenuRow({ item, index, active, expanded, onHover, onActivate }: MenuRowProps) {
-  const Icon = resolveIcon(item.icon);
   const hasSubmenu = Boolean(item.submenu?.length);
   return (
     <div
@@ -255,6 +257,15 @@ function MenuRow({ item, index, active, expanded, onHover, onActivate }: MenuRow
       onMouseEnter={onHover}
       onClick={onActivate}
     >
+      <MenuRowContent item={item} />
+    </div>
+  );
+}
+
+const MenuRowContent = memo(function MenuRowContent({ item }: { item: OverlayMenuItem }) {
+  const Icon = resolveIcon(item.icon);
+  return (
+    <>
       <span className="ov-menu__icon" aria-hidden>
         {item.swatch ? (
           <span className="ov-swatch" style={{ background: item.swatch }} />
@@ -268,7 +279,7 @@ function MenuRow({ item, index, active, expanded, onHover, onActivate }: MenuRow
       <span className="ov-menu__label truncate">{item.label}</span>
       {item.checked && <Check className="ov-menu__check" size={13} strokeWidth={2} aria-hidden />}
       {item.hint && <span className="ov-menu__hint">{item.hint}</span>}
-      {hasSubmenu && <ChevronRight className="ov-menu__chevron" size={13} strokeWidth={1.75} aria-hidden />}
-    </div>
+      {Boolean(item.submenu?.length) && <ChevronRight className="ov-menu__chevron" size={13} strokeWidth={1.75} aria-hidden />}
+    </>
   );
-}
+});
