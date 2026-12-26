@@ -1,7 +1,7 @@
 {
   "name": "lookout",
   "private": true,
-  "version": "0.3.7",
+  "version": "0.4.0",
   "productName": "Lookout",
   "author": "Christopher Brandsdal",
   "description": "Lookout — a fast, flawless Windows terminal with tabs, splits, profiles and shell integration.",
@@ -13,7 +13,7 @@
     "dev:electron:build": "node ./scripts/build-electron.mjs --watch",
     "dev:electron": "node ./scripts/dev-electron.mjs",
     "build": "tsc -b && tsc -p tsconfig.electron.json --noEmit && vite build && node ./scripts/build-electron.mjs",
-    "dist:win": "npm run build && npm run build:native && electron-builder --win nsis",
+    "dist:win": "npm run build && npm run build:native && electron-builder --win nsis --publish never",
     "release:win": "npm run build && npm run build:native && electron-builder --win nsis --publish always",
     "lint": "eslint .",
     "preview": "vite preview",
@@ -70,6 +70,7 @@
     },
     "npmRebuild": false,
     "nodeGypRebuild": false,
+    "afterPack": "./scripts/check-windows-package.cjs",
     "files": [
       "dist/**",
       "!dist/app-icon.ico",
@@ -104,7 +105,9 @@
       {
         "from": "native/environment/build/Release",
         "to": "native",
-        "filter": ["lookout_environment.node"]
+        "filter": [
+          "lookout_environment.node"
+        ]
       },
       {
         "from": "native/handoff/bin",

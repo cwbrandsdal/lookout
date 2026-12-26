@@ -2,6 +2,12 @@
 
 Lookout is a Windows terminal app meant to replace Windows Terminal. It is built for long sessions with many panes: tabs live in a vertical sidebar, panes split freely, shells survive UI reloads, and the app understands what your shell is doing (current folder, running command, exit codes) through shell integration.
 
+## Install on Windows x64
+
+Download the `Lookout-Setup-*.exe` installer from the [latest stable release](https://github.com/cwbrandsdal/lookout/releases/latest). Lookout uses the blockmap and `latest.yml` for automatic updates. You only need the installer for a new computer.
+
+For an existing installation, close any administrator windows, then use **Update** in the normal window or quit Lookout once the update has downloaded. Closing the last window can leave Lookout running in the tray. The installer is unsigned and Windows SmartScreen may show a warning.
+
 ## Highlights
 
 - **Tabs and panes:** a vertical tab rail with a live layout glyph per tab, n-ary splits with draggable dividers, zoom, broadcast input, drag panes between tabs, and tear a tab off into its own window.
@@ -117,14 +123,14 @@ The UI scripts run the dev build; set `$env:LOOKOUT_EXE` to a packaged `Lookout.
 
 If port 5173 is busy, set `$env:LOOKOUT_DEV_PORT=5187` first.
 
-The native build needs the x64 MSVC desktop C++ workload, Windows SDK 10.0.26100 or newer, CMake, Python and Node headers for node-gyp.
+The native build needs the x64 MSVC desktop C++ workload, Windows SDK 10.0.26100 or newer, CMake, Git, Python and Node headers for node-gyp.
 
 ```powershell
-npm run build:native   # handoff helper, proxy DLL, environment reader and its native tests
+npm run build:native   # handoff helper, proxy DLL, environment reader, native tests and ConPTY bridge
 .\native\handoff\bin\LookoutHandoffSelfTest.exe   # COM + pipe self-test, no system changes
 ```
 
-The native environment reader uses Node-API. Development builds work without it using `reg.exe`. A restore can share a recent fallback read for up to ten seconds. New interactive tabs and restarts request fresh values. Run the native build before packaging so the Windows x64 app includes the reader.
+Run the native build after `npm ci` and before testing concurrent shell exits. It checks the pinned node-pty source, patches a generated copy, then installs the synchronized ConPTY bridge in node-pty's local build directory. The packaging step checks that the shipped binary matches that build. Development without the native build uses the stock binary and falls back to `reg.exe` for the environment. Restores can share a fallback read for up to ten seconds. Interactive tabs and restarts request fresh values.
 
 ### Local performance checks
 
@@ -161,23 +167,28 @@ node scripts/handoff-e2e.mjs --i-consent        # Windows → helper → the rea
 | `src/` (renderer) | React UI, xterm.js terminals, keymap, shell-integration parsing, win32-input-mode encoder |
 | `native/handoff` | COM server implementing `ITerminalHandoff3` for Windows default-terminal delegation |
 | `native/environment` | Asynchronous read-only Node-API reader for the Windows system and user environment |
+| `native/conpty` | Synchronization patch and build settings for node-pty's Windows handle table |
 
 Each window gets its own MessagePort straight to the pty host; terminal data never passes through the main process.
 
 The focused restored pane starts first. Other panes start in a bounded queue. The host keeps a headless terminal for each shell, including stopped sessions retained across reloads and tab moves. When a transferred shell is missing or already stopped, Lookout keeps it stopped across reloads and restores. Press Enter or choose **Restart pane** to start it again. This prevents a transfer from replaying a startup command.
 
-The Windows console relay shares one worker across compatible node-pty 1.1.0 sessions. A different node-pty version uses its own implementation. When upgrading node-pty, recheck natural exits, fallback to Windows' built-in ConPTY, process cleanup and reattachment under load. The snapshot fast path also depends on the pinned xterm serializer. Compare its output with the upstream serializer on wrapped, colored and wide text before updating it.
+The Windows console relay shares one worker across compatible node-pty 1.1.0 sessions. When upgrading node-pty, review the native lock patch and relay together. Recheck natural exits, fallback to Windows' built-in ConPTY, process cleanup and reattachment under load. On quit the host sends accepted snapshots before closing remaining process trees in batches.
+
+The snapshot fast path depends on the pinned xterm serializer. Compare its output with the upstream serializer on wrapped, colored and wide text before updating it. The host and tests use the grapheme addon's browser decoder to avoid reading a Unicode table header from the wrong offset in a pooled Node buffer. Recheck supplementary character widths and packaged startup memory when updating the addon.
 
 ## Releases
 
-1. Bump `version` in `package.json`, commit, and push `main`.
-2. Tag and push the tag:
+1. Set the next version with `npm version <version> --no-git-tag-version` and include both package files in the commit.
+2. Run `npm ci`, `npm run build:native`, `npm test` and `npm run lint`. Use `npm run dist:win` to build a local installer without publishing.
+3. Push the verified commit to `main`. Tag that commit with the package version and push the tag.
 
    ```powershell
-   git tag v0.2.0
-   git push origin v0.2.0
+   $tag = 'v' + (Get-Content -Raw package.json | ConvertFrom-Json).version
+   git tag $tag
+   git push origin "refs/tags/$tag"
    ```
 
-3. `.github/workflows/release.yml` builds the native helper and the NSIS installer, then publishes to GitHub Releases.
+4. `.github/workflows/release.yml` builds and publishes the Windows installer. Confirm the stable release includes the installer, its matching `.exe.blockmap` and `latest.yml`. Check the installer size and SHA-512 against the manifest.
 
 Installed copies download updates in the background. An update installs when Lookout quits, or right away with **Update** in the sidebar (or Settings → About → Restart to install). Only the normal window updates: the administrator window leaves it to the normal one, and an update waits while an administrator window is open, because the installer can't close an elevated Lookout. Code signing is still recommended, especially for the default-terminal helper.
