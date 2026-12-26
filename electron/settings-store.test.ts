@@ -33,10 +33,13 @@ afterEach(async () => {
 describe('revisioned Settings edits', () => {
   it('finishes admitted writes and excludes later changes during shutdown', async () => {
     const store = await open();
+    expect(store.pending).toBe(false);
     const edit = store.patch({ window: { restoreBuffers: false, restoreSession: true } }, store.revision);
+    expect(store.pending).toBe(true);
     store.beginShutdown();
     await expect(store.patch({ window: { restoreBuffers: true } }, store.revision)).rejects.toThrow('closing');
     await store.idle();
+    expect(store.pending).toBe(false);
     expect(await edit).toMatchObject({ stale: false, changed: true });
     expect(store.get().window).toMatchObject({ restoreBuffers: false, restoreSession: true });
     expect(JSON.parse(await readFile(store.path, 'utf8'))).toEqual(store.get());

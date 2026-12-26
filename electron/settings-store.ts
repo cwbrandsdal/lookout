@@ -101,7 +101,7 @@ export class SettingsStore {
   private watcher: FSWatcher | null = null;
   private reloadTimer: NodeJS.Timeout | null = null;
   /** Serializes writes and external reloads so a reload never reads a half-applied update. */
-  private queue: Promise<unknown> = Promise.resolve();
+  private queue?: Promise<void>;
   private stopping = false;
   private disposed = false;
 
@@ -240,8 +240,10 @@ export class SettingsStore {
       if (this.disposed) throw new Error('SettingsStore is disposed.');
       return operation();
     });
-    const result = this.queue.then(run, run);
-    this.queue = result.catch(() => undefined);
+    const result = (this.queue ?? Promise.resolve()).then(run);
+    const clear = () => { if (this.queue === settled) this.queue = undefined; };
+    const settled = result.then(clear, clear);
+    this.queue = settled;
     return result;
   }
 
@@ -291,6 +293,11 @@ export class SettingsStore {
     this.disposed = true;
     this.changeListeners.clear();
     this.errorListeners.clear();
+  }
+
+  /** Allows window close to capture output synchronously when nothing is queued. */
+  get pending(): boolean {
+    return this.queue !== undefined;
   }
 
   /** Resolves once pending writes and reloads have finished (for shutdown and tests). */

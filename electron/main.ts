@@ -303,7 +303,7 @@ async function handleWindowClosed(managed: ManagedWindow, last: boolean): Promis
     return;
   }
 
-  await sessions.close(managed.spec, last, last ? waitForSettings() : undefined);
+  await sessions.close(managed.spec, last, last && settingsStore.pending ? waitForSettings() : undefined);
   if (!quitting && last && !settings().window.keepRunningInTray && !windows.lastFocusedNormal()) {
     app.quit();
   }
@@ -1041,7 +1041,7 @@ function openInVsCode(target: string, line?: number, column?: number): void {
 app.on('window-all-closed', async () => {
   // Stay resident in the tray (instant reopen); quitting is explicit.
   if (testMode || !settingsStore) return app.quit();
-  await waitForSettings();
+  if (settingsStore.pending) await waitForSettings();
   if (!quitting && !windows.all().length && !settings().window.keepRunningInTray) app.quit();
 });
 
@@ -1063,7 +1063,7 @@ async function waitForSettings(): Promise<void> {
 
 async function shutdownWindows(): Promise<void> {
   const open = windows.all();
-  const policyReady = waitForSettings();
+  const policyReady = settingsStore.pending ? waitForSettings() : undefined;
   // A split or move may still be inside the renderer's save debounce. Give
   // every responsive renderer one round trip, with a shared crash deadline.
   const replies: Promise<void>[] = [];
@@ -1088,7 +1088,7 @@ async function shutdownWindows(): Promise<void> {
     clearTimeout(deadline);
     finalSnapshots.clear();
   }
-  await policyReady;
+  if (policyReady) await policyReady;
   settingsStore.dispose();
   await sessions.shutdown([...open.map((managed) => managed.spec), ...finalMoves]);
 }
