@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { TabSpec, WindowSpec, WorkspaceTemplate } from '../src/shared/session';
 import { readWorkspaces, sanitizeState, sanitizeWorkspace, StateStore, type StateChange } from './state-store';
@@ -238,6 +238,19 @@ describe('StateStore', () => {
     expect(store.getV1Migration()).toBeNull();
   });
 
+  it('leaves v1 data in place until its replacement is saved', async () => {
+    await writeFile(join(dir, 'lookout-state.json'), JSON.stringify(V1_FILE));
+    const flush = vi.spyOn(StateStore.prototype, 'flush').mockResolvedValueOnce(false);
+    try {
+      const store = await open();
+      expect(store.get().workspaces).toHaveLength(2);
+      expect(await readdir(dir)).toEqual(['lookout-state.json']);
+      expect(store.getLoadWarnings().some((message) => message.includes('original v1 file was kept'))).toBe(true);
+    } finally {
+      flush.mockRestore();
+    }
+  });
+
   it('offers the archived v1 data again while first-run is incomplete', async () => {
     await writeFile(join(dir, 'lookout-state.json'), JSON.stringify(V1_FILE));
     const first = await open();
@@ -419,11 +432,12 @@ describe('StateStore', () => {
 
     await mkdir(join(store.path, 'blocker'), { recursive: true });
     store.addRecentDirectory('D:\\retry');
-    await store.flush();
+    expect(await store.flush()).toBe(false);
     expect(seen).toHaveLength(1);
 
     await rm(store.path, { recursive: true, force: true });
-    await store.flush();
+    expect(await store.flush()).toBe(true);
+    expect(await store.flush()).toBe(true);
     expect((await readState()).recentDirectories).toEqual(['D:\\retry']);
   });
 });

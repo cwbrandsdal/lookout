@@ -110,6 +110,18 @@ describe('session persistence', () => {
     expect(host.killAll).toHaveBeenCalledOnce();
   });
 
+  it('retains the previous buffer and still reaps shells when the host rejects capture', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await state.saveBuffers([first]);
+    host.serialize.mockRejectedValueOnce(new Error('host lost'));
+    await sessions.close(a, true);
+    await sessions.shutdown([]);
+    expect(warn).toHaveBeenCalledOnce();
+    expect(host.disconnectWindow).toHaveBeenCalledExactlyOnceWith('a', true);
+    expect(host.killAll).toHaveBeenCalledOnce();
+    expect(await state.readBuffer('p1')).toBe('first');
+  });
+
   it('still disconnects and reaps shells when disk I/O fails', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(state, 'saveBuffers').mockRejectedValue(new Error('full'));
@@ -128,5 +140,96 @@ describe('session persistence', () => {
     settings.window.restoreBuffers = false;
     await sessions.shutdown([b]);
     expect(host.serialize).not.toHaveBeenCalled();
+  });
+
+  it('only accepts a pane from its own window when both owners are requested', async () => {
+    host.serialize.mockResolvedValue([first, second, { ...first, paneId: 'p2' }, { ...second, paneId: 'p1' }]);
+    await sessions.shutdown([a, b]);
+    expect(await state.readBuffer('p1')).toBe('first');
+    expect(await state.readBuffer('p2')).toBe('second');
+  });
+
+  it('retains prior history and skips replacement if the layout could not be committed', async () => {
+    await state.saveBuffers([first]);
+    await state.flush();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(state, 'flush').mockResolvedValueOnce(false);
+    const save = vi.spyOn(state, 'saveBuffers');
+    state.removeWindow(a.id);
+    host.serialize.mockResolvedValue([second]);
+    await sessions.shutdown([b]);
+    expect(save).not.toHaveBeenCalled();
+    expect(await state.readBuffer('p1')).toBe('first');
+    expect(await state.readBuffer('p2')).toBeNull();
+    expect(warn).toHaveBeenCalledOnce();
+    expect(host.killAll).toHaveBeenCalledOnce();
+  });
+
+  it('starts cleanup as soon as snapshots are available even while layout I/O is stalled', async () => {
+    let release!: (value: boolean) => void;
+    vi.spyOn(state, 'flush').mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    const save = vi.spyOn(state, 'saveBuffers');
+    const quit = sessions.shutdown([a]);
+    await vi.waitFor(() => expect(host.killAll).toHaveBeenCalledOnce());
+    expect(save).not.toHaveBeenCalled();
+    release(true);
+    await quit;
+    expect(await state.readBuffer('p1')).toBe('first');
+  });
+
+  it('disconnects ordinary windows independently of the disk and waits for their layout before quit', async () => {
+    let release!: (value: boolean) => void;
+    vi.spyOn(state, 'flush').mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    const closing = sessions.close(a, false);
+    await vi.waitFor(() => expect(host.disconnectWindow).toHaveBeenCalledExactlyOnceWith('a', true));
+    const quit = sessions.shutdown([b]);
+    await vi.waitFor(() => expect(host.killAll).toHaveBeenCalledOnce());
+    expect(sessions.pendingClose('a')).toBe(closing);
+    release(true);
+    await quit;
+    expect(sessions.pendingClose('a')).toBeUndefined();
+  });
+
+  it('treats a new window with the same id as a separate close before bootstrap', async () => {
+    let release!: (items: SerializedBuffer[]) => void;
+    host.serialize.mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    const old = sessions.close(a, true);
+    const reopened = { ...a };
+    state.setWindow(reopened);
+    state.setWindow(b);
+    const next = sessions.close(reopened, false);
+    expect(next).not.toBe(old);
+    expect(sessions.pendingClose(a.id)).toBe(next);
+    expect(state.get().windows.map((spec) => spec.id)).toEqual(['b']);
+    expect(state.get().closedTabs[0].id).toBe(a.tabs[0].id);
+    release([first]);
+    await next;
+    expect(host.serialize).toHaveBeenCalledOnce();
+    expect(host.disconnectWindow).toHaveBeenCalledExactlyOnceWith('a', true);
+  });
+
+  it('captures the original host just once while a reopened window waits for bootstrap', async () => {
+    let release!: (items: SerializedBuffer[]) => void;
+    host.serialize.mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    const old = sessions.close(a, true);
+    const quit = sessions.shutdown([{ ...a }]);
+    release([first]);
+    await Promise.all([old, quit]);
+    expect(host.serialize).toHaveBeenCalledOnce();
+    expect(host.disconnectWindow).toHaveBeenCalledExactlyOnceWith('a', true);
+    expect(await state.readBuffer('p1')).toBe('first');
+  });
+
+  it('retires disabled normal sessions and their files while retaining quake', async () => {
+    settings.window.restoreSession = false;
+    await state.saveBuffers([first, second]);
+    const quake = { ...spec('q', 'q1'), kind: 'quake' as const };
+    host.serialize.mockResolvedValue([{ ...first, ownerWindowId: 'q', paneId: 'q1' }]);
+    await sessions.shutdown([b, quake]);
+    expect(host.serialize).toHaveBeenCalledExactlyOnceWith(5000, ['q'], ['q1']);
+    expect(state.get().windows.map((spec) => spec.id)).toEqual(['q']);
+    expect(await state.readBuffer('p1')).toBeNull();
+    expect(await state.readBuffer('p2')).toBeNull();
+    expect(await state.readBuffer('q1')).toBe('first');
   });
 });

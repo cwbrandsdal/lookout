@@ -51,6 +51,7 @@ export interface AppUpdateState {
 
 /** Things main asks a window to do (CLI, tray, handoff, notifications, tab transfer). */
 export type WindowAction =
+  | { type: 'save-window' }
   | { type: 'new-tab'; profileId?: string; cwd?: string; title?: string; tabColor?: string; commandline?: string }
   | { type: 'split-pane'; direction: 'right' | 'down' | 'auto'; size?: number; profileId?: string; cwd?: string; title?: string; commandline?: string }
   | { type: 'focus-tab'; index: number }
@@ -131,7 +132,7 @@ export interface LookoutBridge {
   /** Main asks before closing; reply with `closeConfirmed()` or ignore to cancel. */
   onCloseRequested(listener: () => void): Unsubscribe;
   closeConfirmed(): void;
-  saveWindow(spec: WindowSpec): void;
+  saveWindow(spec: WindowSpec, final?: boolean): void;
   newWindow(actions?: WindowAction[]): void;
   moveTabToNewWindow(tab: TabSpec, sessions: Record<string, string>, screenPoint?: { x: number; y: number }): void;
   openAdminWindow(actions?: WindowAction[]): void;

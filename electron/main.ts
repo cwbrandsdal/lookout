@@ -141,6 +141,12 @@ async function bootstrap(): Promise<void> {
     scrollback: settings().terminal.scrollback,
   });
   sessions = new SessionPersistence(stateStore, host, settings);
+  if (!settings().window.restoreSession) {
+    // Retire ignored normal windows once, including when started in the tray.
+    for (const spec of stateStore.get().windows) {
+      if (spec.kind === 'normal') stateStore.removeWindow(spec.id);
+    }
+  }
   host.onHandoff = (session) => {
     const target = windows.lastFocusedNormal() ?? openWindow({});
     windows.dispatch(target, { type: 'adopt-session', session });
@@ -619,7 +625,10 @@ function registerIpc(): void {
     // A quick tray reopen can reuse the closing window's id. Wait until
     // its old sessions are disconnected and the buffer files are ready.
     const saving = sessions.pendingClose(managed.id);
-    if (saving) await saving;
+    if (saving) {
+      await saving;
+      if (windows.get(managed.id) !== managed) throw new Error('Window closed during startup');
+    }
     const state = stateStore.get();
     const payload: BootstrapPayload = {
       windowId: managed.id,
@@ -699,7 +708,7 @@ function registerIpc(): void {
       managed.win.close();
     }
   });
-  ipcMain.on('lookout:save-window', (event, spec: WindowSpec) => {
+  ipcMain.on('lookout:save-window', (event, spec: WindowSpec, final?: boolean) => {
     const managed = senderWindow(event);
     if (!managed || !spec || typeof spec !== 'object') {
       return;
@@ -713,6 +722,8 @@ function registerIpc(): void {
     };
     if (!quitting) {
       stateStore.setWindow(managed.spec);
+    } else if (final) {
+      finalSnapshots.get(managed)?.();
     }
   });
   ipcMain.on('lookout:new-window', (_event, actions?: WindowAction[]) => {
@@ -783,11 +794,9 @@ function registerIpc(): void {
     if (typeof paneId !== 'string') {
       return null;
     }
-    const data = await stateStore.readBuffer(paneId);
-    if (data !== null) {
-      void stateStore.deleteBuffer(paneId).catch((error: unknown) => console.warn('[lookout] restored buffer cleanup failed', error));
-    }
-    return data;
+    // A read is not a successful restoration. Keep this revision until the
+    // next committed layout replaces it or no longer references the pane.
+    return stateStore.readBuffer(paneId);
   });
   ipcMain.on('lookout:save-workspace', (_event, workspace: WorkspaceTemplate) => {
     stateStore.upsertWorkspace(workspace);
@@ -1002,6 +1011,35 @@ app.on('window-all-closed', () => {
   }
 });
 
+const finalSnapshots = new Map<ManagedWindow, () => void>();
+
+async function shutdownWindows(): Promise<void> {
+  const open = windows.all();
+  // A split or move may still be inside the renderer's save debounce. Give
+  // every responsive renderer one round trip, with a shared crash deadline.
+  const replies: Promise<void>[] = [];
+  for (const managed of open) {
+    if (!managed.rendererReady || managed.win.isDestroyed() || managed.win.webContents.isCrashed()) continue;
+    replies.push(new Promise<void>((resolve) => {
+      finalSnapshots.set(managed, resolve);
+      try {
+        windows.dispatch(managed, { type: 'save-window' });
+      } catch {
+        resolve(); // The renderer closed between the readiness check and send.
+      }
+    }));
+  }
+  if (replies.length) {
+    const deadline = setTimeout(() => {
+      for (const resolve of finalSnapshots.values()) resolve();
+    }, 250);
+    await Promise.all(replies);
+    clearTimeout(deadline);
+    finalSnapshots.clear();
+  }
+  await sessions.shutdown(open.map((managed) => managed.spec));
+}
+
 app.on('before-quit', (event) => {
   if (quitReady || !host) {
     return;
@@ -1013,7 +1051,7 @@ app.on('before-quit', (event) => {
   }
 
   quitting = true;
-  const shutdown = sessions.shutdown(windows.all().map((managed) => managed.spec));
+  const shutdown = shutdownWindows();
   void Promise.race([shutdown, new Promise((resolve) => setTimeout(resolve, 5000))])
     .catch((error: unknown) => console.warn('[lookout] shutdown failed', error))
     .finally(() => {

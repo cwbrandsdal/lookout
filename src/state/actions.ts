@@ -499,6 +499,7 @@ function removeTab(tabId: string): void {
     if (state.windowKind === 'quake') {
       newTab();
     } else {
+      window.lookout.saveWindow(snapshotWindow());
       window.lookout.closeConfirmed();
     }
     return;
@@ -563,7 +564,10 @@ export function closeOtherTabs(tabId?: string): void {
 
 export function requestWindowClose(): void {
   const paneIds = getState().tabs.flatMap((tab) => Object.keys(tab.panes));
-  confirmIfBusy(paneIds, 'Close this window?', 'Close window', () => window.lookout.closeConfirmed());
+  confirmIfBusy(paneIds, 'Close this window?', 'Close window', () => {
+    window.lookout.saveWindow(snapshotWindow());
+    window.lookout.closeConfirmed();
+  });
 }
 
 export function restartPane(paneId?: string): void {
@@ -1054,6 +1058,9 @@ export function snapshotWindow(): WindowSpec {
 
 export function handleWindowAction(action: WindowAction): void {
   switch (action.type) {
+    case 'save-window':
+      window.lookout.saveWindow(snapshotWindow(), true);
+      return;
     case 'new-tab':
       newTab({ profileId: action.profileId, cwd: action.cwd, title: action.title, tabColor: action.tabColor, commandline: action.commandline });
       return;

@@ -343,7 +343,7 @@ export class StateStore {
   private saveTimer: NodeJS.Timeout | null = null;
   private dirty = false;
   private savePending = false;
-  private saving: Promise<void> = Promise.resolve();
+  private saving: Promise<boolean> = Promise.resolve(true);
   private lastBufferSave: Promise<void> = Promise.resolve();
   private pendingBufferDeletes = new Set<Promise<void>>();
   private disposed = false;
@@ -405,7 +405,10 @@ export class StateStore {
     const store = new StateStore(userDataDir, state, migration, warnings, options);
     if (migratedNow) {
       store.dirty = true;
-      await store.flush();
+      if (!await store.flush()) {
+        warnings.push('Could not save the imported layout. The original v1 file was kept.');
+        return store;
+      }
       try {
         await rename(v1Path, migratedPath);
       } catch (error) {
@@ -545,14 +548,14 @@ export class StateStore {
     this.commit({ ...this.state, firstRunComplete: true }, 'firstRunComplete');
   }
 
-  /** Writes pending changes now. */
-  async flush(): Promise<void> {
+  /** Resolves false on write failure. Keep the previous layout and its buffers usable. */
+  flush(): Promise<boolean> {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
     if (this.dirty) this.queueSave();
-    await this.saving;
+    return this.saving;
   }
 
   /** Flushes and stops the save timer. */
@@ -707,11 +710,12 @@ export class StateStore {
     this.savePending = true;
     this.saving = this.saving.then(async () => {
       this.savePending = false;
-      if (!this.dirty) return;
+      if (!this.dirty) return true;
       this.dirty = false;
       const snapshot = this.state;
       try {
         await writeFileAtomic(this.path, `${JSON.stringify(snapshot)}\n`);
+        return true;
       } catch (error) {
         this.dirty = true;
         const failure = error instanceof Error ? error : new Error(String(error));
@@ -722,6 +726,7 @@ export class StateStore {
             // A failing error listener must not break future saves.
           }
         }
+        return false;
       }
     });
   }
