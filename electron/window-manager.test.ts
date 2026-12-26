@@ -17,9 +17,9 @@ vi.mock('electron', () => ({
 }));
 vi.mock('./paths', () => ({ paths: {} }));
 
-function setup() {
+function setup(isQuitting = () => false) {
   const manager = new WindowManager({
-    getSettings: createDefaultSettings, isQuitting: () => false,
+    getSettings: createDefaultSettings, isQuitting,
     onWindowClosed: vi.fn(), onRendererDetached: vi.fn(), onSpecChanged: vi.fn(),
   });
   const window = manager.create({ id: 'destination' }, [{ type: 'new-tab' }], { at: { x: 0, y: 0 } });
@@ -29,6 +29,20 @@ function setup() {
 }
 
 describe('renderer recovery', () => {
+  it('does not reveal late windows or create a new quake window after quit starts', () => {
+    let quitting = false;
+    const { manager, window } = setup(() => quitting);
+    const show = vi.fn();
+    Object.assign(window.win, { show, focus: vi.fn(), isMinimized: () => false, isVisible: () => false });
+    const create = vi.fn(() => window);
+    quitting = true;
+    window.win.emit('ready-to-show');
+    manager.reveal(window);
+    manager.toggleQuake(create);
+    expect(show).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it('claims a transfer once, draining earlier actions before the final save', () => {
     const { manager, window, contents } = setup();
     manager.dispatch(window, { type: 'split-pane', direction: 'right' });

@@ -116,6 +116,7 @@ function integrationContext() {
 // ---------------------------------------------------------------------------
 
 async function bootstrap(): Promise<void> {
+  if (quitting) return;
   const userDataDir = app.getPath('userData');
   // Only first-run import needs migration results. Read the two files concurrently.
   const openingState = StateStore.open(userDataDir);
@@ -131,6 +132,7 @@ async function bootstrap(): Promise<void> {
       },
     }),
   ]);
+  if (quitting) return;
   lastSettingsWarnings = settingsStore.getLoadWarnings();
 
   host = new PtyHostClient({
@@ -192,15 +194,15 @@ async function bootstrap(): Promise<void> {
   nativeTheme.on('updated', () => {
     if (settings().appTheme === 'system') windows.applyTheme(settings());
   });
-  applySettings(settings());
-
   if (!stateStore.get().firstRunComplete) {
     stateStore.setFirstRunComplete();
   } else if (!testMode) {
     // New WSL distros, SSH hosts or shells installed since last time show up on their own.
     setTimeout(() => {
+      if (quitting) return;
       void detectProfiles()
         .then(async (detected) => {
+          if (quitting) return;
           const current = settings().profiles;
           const merged = mergeDetectedProfiles(current, detected);
           if (merged !== current) {
@@ -214,15 +216,16 @@ async function bootstrap(): Promise<void> {
     }, 4000);
   }
 
-  // Started at login: stay in the tray until summoned.
-  if (process.argv.includes('--background') && settings().window.keepRunningInTray) {
-    return;
+  // Start loading the renderer before synchronous login, hotkey and tray work.
+  // At login only the tray is needed until the user summons a window.
+  if (!process.argv.includes('--background') || !settings().window.keepRunningInTray) {
+    const explicitArgs = launchArgs.filter((arg) => arg !== '--background' && arg !== '--elevated');
+    const initialActions = explicitArgs.length ? cliToActions(parseCliArgs(explicitArgs, process.cwd())) : [];
+    await importUserWorkspaces(initialActions);
+    if (quitting) return;
+    restoreWindows(initialActions);
   }
-
-  const explicitArgs = launchArgs.filter((arg) => arg !== '--background' && arg !== '--elevated');
-  const initialActions = explicitArgs.length ? cliToActions(parseCliArgs(explicitArgs, process.cwd())) : [];
-  await importUserWorkspaces(initialActions);
-  restoreWindows(initialActions);
+  applySettings(settings());
 }
 
 /**
@@ -237,7 +240,7 @@ async function importUserWorkspaces(actions: WindowAction[]): Promise<void> {
   const wanted = (await readWorkspaces(userInstanceDir)).filter(
     (workspace) => workspace.elevate || requested.has(workspace.id.toLowerCase()) || requested.has(workspace.name.toLowerCase()),
   );
-  if (stateStore.importWorkspaces(wanted)) {
+  if (!quitting && stateStore.importWorkspaces(wanted)) {
     broadcast('lookout:workspaces', stateStore.get().workspaces);
   }
 }
@@ -329,8 +332,8 @@ function applySettings(next: LookoutSettings, previous?: LookoutSettings, warnin
     if (previous.terminal.unicodeVersion !== next.terminal.unicodeVersion) host.setUnicodeVersion(next.terminal.unicodeVersion);
   }
 
-  if (!previous || next.appTheme !== previous.appTheme || next.darkTheme !== previous.darkTheme) windows.applyTheme(next);
-  if (testMode) return;
+  if (previous && (next.appTheme !== previous.appTheme || next.darkTheme !== previous.darkTheme)) windows.applyTheme(next);
+  if (testMode || quitting) return;
 
   if (app.isPackaged && previous?.window.launchOnLogin !== next.window.launchOnLogin) {
     app.setLoginItemSettings({ openAtLogin: next.window.launchOnLogin, args: ['--background'] });
@@ -405,6 +408,7 @@ function registerHotkeys(next: LookoutSettings): void {
 }
 
 function toggleSummon(): void {
+  if (quitting) return;
   const managed = windows.lastFocusedNormal();
   if (!managed) {
     restoreWindows([]);
@@ -420,6 +424,7 @@ function toggleSummon(): void {
 }
 
 function showMain(): void {
+  if (quitting) return;
   const managed = windows.lastFocusedNormal();
   if (managed) {
     windows.reveal(managed);
@@ -445,6 +450,7 @@ function updateTray(next: LookoutSettings): void {
   const profileItems = trayProfiles(next).map((profile) => ({
     label: profile.name,
     click: () => {
+      if (quitting) return;
       const target = windows.lastFocusedNormal() ?? openWindow({});
       windows.dispatch(target, { type: 'new-tab', profileId: profile.id });
       windows.reveal(target);
@@ -454,13 +460,14 @@ function updateTray(next: LookoutSettings): void {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: 'Show Lookout', click: showMain },
-      { label: 'New window', click: () => openWindow({}, [{ type: 'new-tab' }]) },
+      { label: 'New window', click: () => !quitting && openWindow({}, [{ type: 'new-tab' }]) },
       { label: 'New tab', submenu: profileItems },
       { label: 'Drop-down terminal', click: () => windows.toggleQuake(openQuakeWindow) },
       { type: 'separator' },
       {
         label: 'Settings',
         click: () => {
+          if (quitting) return;
           const target = windows.lastFocusedNormal() ?? openWindow({});
           windows.dispatch(target, { type: 'open-settings' });
           windows.reveal(target);
@@ -514,17 +521,8 @@ function cliToActions(request: CliRequest): WindowAction[] {
   });
 }
 
-async function handleSecondInstance(argv: string[], cwd: string): Promise<void> {
-  if (!windows) {
-    return;
-  }
-
-  const args = stripElectronArgs(argv, { isPackaged: app.isPackaged });
-  // `Lookout.exe --quit`: graceful shutdown (saves tabs + scrollback), used by updates/scripts.
-  if (args.includes('--quit')) {
-    app.quit();
-    return;
-  }
+async function handleSecondInstance(args: string[], cwd: string): Promise<void> {
+  if (quitting) return;
   const request = parseCliArgs(args, cwd);
 
   if (request.actions.some((action) => action.type === 'quake')) {
@@ -562,6 +560,7 @@ async function handleSecondInstance(argv: string[], cwd: string): Promise<void> 
 
   const actions = cliToActions(request);
   await importUserWorkspaces(actions);
+  if (quitting) return;
 
   if (!actions.length) {
     showMain();
@@ -584,6 +583,7 @@ async function handleSecondInstance(argv: string[], cwd: string): Promise<void> 
 }
 
 async function openAdmin(actions: WindowAction[]): Promise<void> {
+  if (quitting) return;
   if (elevated) {
     openWindow({}, actions.length ? actions : [{ type: 'new-tab' }]);
     return;
@@ -752,6 +752,7 @@ function registerIpc(): void {
     }
   });
   ipcMain.on('lookout:new-window', (_event, actions?: WindowAction[]) => {
+    if (quitting) return;
     openWindow({}, Array.isArray(actions) && actions.length ? actions : [{ type: 'new-tab' }]);
   });
   ipcMain.on('lookout:move-tab-to-new-window', (event, tab: TabSpec, sessions: TransferredSessions, at?: { x: number; y: number }) => {
@@ -1043,11 +1044,6 @@ function openInVsCode(target: string, line?: number, column?: number): void {
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-app.on('second-instance', (_event, argv, workingDirectory, additionalData) => {
-  const data = additionalData as { argv?: string[]; cwd?: string } | undefined;
-  void handleSecondInstance(Array.isArray(data?.argv) ? data.argv : argv, typeof data?.cwd === 'string' ? data.cwd : workingDirectory);
-});
-
 app.on('window-all-closed', () => {
   // Stay resident in the tray (instant reopen); quitting is explicit.
   if (testMode || !settingsStore || !settings().window.keepRunningInTray) {
@@ -1089,6 +1085,7 @@ async function shutdownWindows(): Promise<void> {
 
 app.on('before-quit', (event) => {
   if (quitReady || !host) {
+    quitting = true;
     return;
   }
 
@@ -1122,13 +1119,27 @@ app.on('web-contents-created', (_event, contents) => {
 });
 
 if (gotLock) {
-  app.whenReady().then(() => {
-    void bootstrap().catch((error: unknown) => {
-      console.error('[lookout] bootstrap failed', error);
-      for (const contents of allWebContents.getAllWebContents()) {
-        contents.close();
-      }
-      app.exit(1);
-    });
+  // The single-instance lock can forward launches while the first window
+  // is still loading settings. Preserve arrival order across workspace reads.
+  let launches = app.whenReady().then(bootstrap).catch((error: unknown) => {
+    quitting = true;
+    console.error('[lookout] bootstrap failed', error);
+    for (const contents of allWebContents.getAllWebContents()) {
+      contents.close();
+    }
+    app.exit(1);
+  });
+  app.on('second-instance', (_event, argv, workingDirectory, additionalData) => {
+    if (quitting) return;
+    const data = additionalData as { argv?: string[]; cwd?: string } | undefined;
+    const args = stripElectronArgs(Array.isArray(data?.argv) ? data.argv : argv, { isPackaged: app.isPackaged });
+    const cwd = typeof data?.cwd === 'string' ? data.cwd : workingDirectory;
+    // A shutdown request must not wait behind a stalled launch.
+    if (args.includes('--quit')) {
+      app.quit();
+      return;
+    }
+    launches = launches.then(() => handleSecondInstance(args, cwd))
+      .catch((error: unknown) => console.warn('[lookout] launch failed', error));
   });
 }

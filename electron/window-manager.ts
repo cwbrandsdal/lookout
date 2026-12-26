@@ -155,7 +155,7 @@ export class WindowManager {
 
     if (options.show !== false) {
       win.once('ready-to-show', () => {
-        if (!win.isDestroyed()) {
+        if (!this.deps.isQuitting() && !win.isDestroyed()) {
           win.show();
           win.focus();
         }
@@ -352,7 +352,7 @@ export class WindowManager {
 
   reveal(managed: ManagedWindow): void {
     const { win } = managed;
-    if (win.isDestroyed()) {
+    if (this.deps.isQuitting() || win.isDestroyed()) {
       return;
     }
 
@@ -366,6 +366,7 @@ export class WindowManager {
   }
 
   toggleQuake(create: () => ManagedWindow): void {
+    if (this.deps.isQuitting()) return;
     let managed = this.quake();
     if (!managed) {
       managed = create();
