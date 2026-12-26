@@ -13,6 +13,7 @@ import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal, type IBufferRange, type IDisposable, type ITerminalOptions, type ITheme } from '@xterm/xterm';
 
 import { HOST_DEVICE_QUERIES, type LaunchSpec, type SessionInfo, type TerminalSize } from '../shared/host-protocol';
+import { anchorHistory } from '../shared/restored-history';
 import type { LookoutSettings, ProfileDefinition } from '../shared/settings';
 import { selectUnicode } from '../shared/xterm-unicode';
 import { CommandTracker, type CommandRecord, type StickyCommand } from './command-tracker';
@@ -95,6 +96,8 @@ interface PaneTerminal {
   adopting?: string;
   creating?: Promise<unknown>;
   replay?: Replay;
+  firstFit?: () => void;
+  restoringGrid?: number;
   exited: boolean;
   /** When the current shell was started (its startup banner/prompt is not "activity"). */
   startedAt: number;
@@ -884,6 +887,20 @@ export class TerminalManager {
     // reading scrollback must never recreate a removed pane or start two PTYs.
     const restoredBuffer = buffer ? await buffer.catch(() => null) : null;
     if (!this.current(pane, generation)) return;
+    if (restoredBuffer && !pane.opened && this.hooks.isPaneVisible(paneId)) {
+      // Let React mount before parsing large histories. A hidden or stalled
+      // view must never prevent a startup command from running.
+      await new Promise<void>((resolve) => {
+        const ready = () => {
+          window.clearTimeout(timer);
+          if (pane.firstFit === ready) pane.firstFit = undefined;
+          resolve();
+        };
+        const timer = window.setTimeout(ready, 150);
+        pane.firstFit = ready;
+      });
+      if (!this.current(pane, generation)) return;
+    }
     const size = this.currentSize(pane);
     if (pane.term.cols !== size.cols || pane.term.rows !== size.rows) {
       pane.term.resize(size.cols, size.rows);
@@ -893,9 +910,27 @@ export class TerminalManager {
     if (restoredBuffer) {
       // Write the previous session, then let ConPTY inherit the cursor so the new
       // shell continues right below it (like VS Code) instead of clearing it.
-      const restoredText = `${restoredBuffer}\x1b[0m\r\n\x1b[2m\x1b[38;5;244m── restored · ${new Date().toLocaleString()} ──\x1b[0m\r\n`;
+      let restoredText = `${restoredBuffer}\x1b[0m\r\n\x1b[2m\x1b[38;5;244m── restored · ${new Date().toLocaleString()} ──\x1b[0m\r\n`;
       await new Promise<void>((resolve) => pane.term.write(restoredText, resolve));
       if (!this.current(pane, generation)) return;
+      // Measure actual wrapped rows, including wide glyphs and styled text.
+      // A full screen of hard lines already anchors the cursor at any width.
+      const history = pane.term.buffer.normal;
+      let padding = history.cursorY + 1;
+      for (let y = history.baseY + history.cursorY; y > 0 && padding; y--) {
+        if (!history.getLine(y)?.isWrapped) padding--;
+      }
+      padding = Math.min(padding, this.settings.terminal.scrollback);
+      if (padding || pane.term.cols !== size.cols || pane.term.rows !== size.rows) {
+        // A mount may also have changed the grid during the first parse.
+        // Replay at the final size and defer any further fits until binding.
+        pane.restoringGrid = generation;
+        this.resetTerminal(pane);
+        restoredText = anchorHistory(restoredText, padding);
+        await new Promise<void>((resolve) => pane.term.write(restoredText, resolve));
+        if (!this.current(pane, generation)) return;
+        pane.restoringGrid = undefined;
+      }
       // The host mirror gets the identical text, so reattach snapshots match exactly.
       spawnLaunch = { ...launch, inheritCursor: true, restoredBuffer: restoredText };
       patchRuntime(paneId, { restored: true });
@@ -995,7 +1030,7 @@ export class TerminalManager {
       cwd: preserveCwd ? (getState().runtime[pane.paneId]?.cwd ?? (session.cwd || undefined)) : (session.cwd || undefined),
       kind: session.kind,
     });
-    this.layout(pane.paneId);
+    this.layout(pane.paneId, getState().runtime[pane.paneId]?.restored ? 'commit' : 'fit');
   }
 
   private handleExit(pane: PaneTerminal, exitCode: number): 'retain' | void {
@@ -1139,6 +1174,7 @@ export class TerminalManager {
     if (killSession && sessionId) this.host.kill(sessionId);
     const pane = this.panes.get(paneId);
     if (!pane) return;
+    pane.firstFit?.();
     this.cancelFindTimer(pane);
     if (pane.resizeTimer !== null) window.clearTimeout(pane.resizeTimer);
     if (pane.copyOnSelectTimer !== null) window.clearTimeout(pane.copyOnSelectTimer);
@@ -1283,7 +1319,8 @@ export class TerminalManager {
    * previews the grid even when reflow must wait until pointer release. */
   layout(paneId: string, mode: 'fit' | 'preview' | 'commit' = 'fit'): TerminalSize | undefined {
     const pane = this.panes.get(paneId);
-    if (!pane || pane.replay || !pane.opened || !pane.host.isConnected || pane.host.clientWidth < 10 || pane.host.clientHeight < 10) {
+    if (!pane || pane.replay || pane.restoringGrid === pane.generation || !pane.opened ||
+        !pane.host.isConnected || pane.host.clientWidth < 10 || pane.host.clientHeight < 10) {
       return;
     }
 
@@ -1311,6 +1348,7 @@ export class TerminalManager {
       pane.term.resize(dims.cols, dims.rows);
     }
     this.lastKnownSize = dims;
+    pane.firstFit?.();
 
     if (!pane.sessionId) return dims;
 

@@ -145,6 +145,7 @@ describe('shell launch ownership', () => {
   });
 
   it('drains an outstanding xterm restore before restarting', async () => {
+    openPane('p');
     const first = manager.start('p', launch, undefined, Promise.resolve('old text'));
     await Promise.resolve();
     await Promise.resolve();
@@ -152,6 +153,41 @@ describe('shell launch ownership', () => {
     expect(manager.bufferText('p')).not.toContain('old text');
     expect(manager.host.create).toHaveBeenCalledOnce();
     expect(getState().runtime.p).toMatchObject({ sessionId: 'new', status: 'running', restored: false });
+  });
+
+  it('waits for the first visible grid and immediately sends a fit made during shell creation', async () => {
+    const pending = delayed<{ ok: true; session: SessionInfo }>();
+    const resize = vi.spyOn(manager.host, 'resize');
+    vi.mocked(manager.host.create).mockReturnValueOnce(pending.promise);
+    const starting = manager.start('p', launch, undefined, Promise.resolve('history\r\n'.repeat(40)));
+    await Promise.resolve();
+    await Promise.resolve();
+    const pane = manager.ensure('p');
+    expect(pane.firstFit).toBeDefined();
+    openPane('p');
+    Object.assign(pane.host, { clientWidth: 600, clientHeight: 400 });
+    const fit = vi.spyOn(pane.fit, 'proposeDimensions').mockReturnValue({ cols: 70, rows: 21 });
+    manager.layout('p');
+    await vi.waitFor(() => expect(manager.host.create).toHaveBeenCalledOnce());
+    expect(vi.mocked(manager.host.create).mock.calls[0].slice(2, 4)).toEqual([70, 21]);
+    fit.mockReturnValue({ cols: 62, rows: 21 });
+    manager.layout('p');
+    pending.resolve({ ok: true, session: { ...session('new'), cols: 70, rows: 21 } });
+    await starting;
+    expect(resize).toHaveBeenCalledExactlyOnceWith('new', 62, 21);
+    expect(pane.resizeTimer).toBeNull();
+  });
+
+  it('cancels a pending first fit when the pane closes', async () => {
+    const starting = manager.start('p', launch, undefined, Promise.resolve('old text'));
+    await Promise.resolve();
+    await Promise.resolve();
+    const pane = manager.ensure('p');
+    expect(pane.firstFit).toBeDefined();
+    manager.destroy('p');
+    await starting;
+    expect(pane.firstFit).toBeUndefined();
+    expect(manager.host.create).not.toHaveBeenCalled();
   });
 
   it('starts ConPTY on the fitted grid if the pane mounts during a scrollback write', async () => {
@@ -179,6 +215,33 @@ describe('shell launch ownership', () => {
     expect(mirror.buffer.active.cursorY).toBe(pane.term.buffer.active.cursorY);
     expect([cols, rows]).toEqual([70, 21]);
     expect(spec.inheritCursor).toBe(true);
+  });
+
+  it.each([70, 120])('keeps the inherited prompt row when resizing history started at %i columns', async (initial) => {
+    const { pane } = openPane('p');
+    Object.assign(pane.host, { clientWidth: 700, clientHeight: 400 });
+    const fit = vi.spyOn(pane.fit, 'proposeDimensions').mockReturnValue({ cols: initial, rows: 21 });
+    vi.mocked(manager.host.create).mockImplementationOnce(async (_id, _spec, cols, rows) => ({
+      ok: true, session: { ...session('new'), cols, rows },
+    }));
+    const rows = Array.from({ length: 7 }, (_, i) => 'row' + i + '-'.repeat(85));
+    await manager.start('p', launch, undefined, Promise.resolve(rows.join('\r\n') + '\r\nlast row'));
+    const term = pane.term;
+    const write = (text: string) => new Promise<void>((done) => term.write(text, done));
+    const inherited = term.buffer.normal.cursorY;
+    expect(inherited).toBe(initial === 70 ? 16 : 9);
+    await write('PS> ');
+    for (const cols of [145, 70, 120, 60]) {
+      fit.mockReturnValue({ cols, rows: 21 });
+      manager.layout('p', 'commit');
+      // ConPTY has no copy of the history above its inherited cursor.
+      // PSReadLine redraws typed input at the same absolute row after resizing.
+      expect(term.buffer.normal.cursorY).toBe(inherited);
+      await write(`\x1b[${inherited + 1};5Htyped`);
+      const text = manager.bufferText('p').replaceAll('\n', '');
+      expect(text).toContain(rows.join('') + 'last row');
+      expect(text).toMatch(/restored.*PS> typed$/);
+    }
   });
 
   it('disposes a fresh shell that completes after a newer restart', async () => {

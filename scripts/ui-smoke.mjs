@@ -202,7 +202,7 @@ try {
     .waitForFunction((id) => /temp/i.test(window.__lookoutDebug.state().runtime[id]?.cwd ?? ''), second, { timeout: 20_000 })
     .then(() => true, () => false);
   check(inherited, 'new split inherits the folder of the focused pane');
-  await page.keyboard.type('Get-ChildItem $env:WINDIR | Select-Object -First 12');
+  await page.keyboard.type("1..7 | ForEach-Object { 'Windows-' + $_ + '-' + ('x' * 80) }");
   await page.keyboard.press('Enter');
   await page.waitForTimeout(2500);
   await page.screenshot({ path: path.join(shots, '02-splits.png') });
@@ -345,6 +345,27 @@ try {
     check(moved.tabs === 1 && moved.panes === 3, `the moved tab keeps its panes (${moved.tabs} tab, ${moved.panes} panes)`);
     check(moved.running === 'running' && moved.text.trim().length > 0 && restored.focusedText.includes(moved.text.trim().split('\n')[0]), 'the moved tab keeps its live shells and scrollback');
     check(moved.text.includes('restored'), 'restored scrollback survives moving the tab to another window');
+    // PSReadLine repaints at an absolute cursor row on the first keystroke.
+    // Narrow the split so old lines wrap and verify output after typing.
+    const cols = await torn.evaluate((id) => window.__lookoutDebug.info(id).cols, restored.focused);
+    const win = await app.browserWindow(torn);
+    await win.evaluate((window) => {
+      if (window.isMaximized()) window.unmaximize();
+      const [width, height] = window.getSize();
+      window.setSize(width - 220, height);
+    });
+    await torn.waitForFunction(({ id, cols }) => window.__lookoutDebug.info(id).cols < cols,
+      { id: restored.focused, cols }, { timeout: 10_000 });
+    await torn.locator(`[data-pane-id="${restored.focused}"] .pane__viewport`).click();
+    await torn.keyboard.type('echo resized-$(6*7)');
+    await torn.keyboard.press('Enter');
+    await torn.waitForFunction((id) => window.__lookoutDebug.bufferText(id).replaceAll('\n', '').includes('resized-42'),
+      restored.focused, { timeout: 15_000 });
+    const afterInput = await torn.evaluate((id) => window.__lookoutDebug.bufferText(id).replaceAll('\n', ''), restored.focused);
+    const marker = afterInput.lastIndexOf('restored');
+    const history = Array.from({ length: 7 }, (_, i) => 'Windows-' + (i + 1) + '-' + 'x'.repeat(80)).join('');
+    check(afterInput.slice(0, marker).includes(history) && marker >= 0 && afterInput.indexOf('resized-42') > marker,
+      'typing after resize keeps restored rows intact above the live prompt');
     const originalTabs = await restoredPage.evaluate(() => window.__lookoutDebug.state().tabs.length);
     check(originalTabs === 1, 'the original window no longer has the tab');
     await torn.screenshot({ path: path.join(shots, '09-torn-off-window.png') });

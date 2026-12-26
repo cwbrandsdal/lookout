@@ -1,6 +1,7 @@
 import * as unicode11Module from '@xterm/addon-unicode11';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FLOW_HIGH_WATERMARK, HOST_DEVICE_QUERIES } from '../../src/shared/host-protocol';
+import { anchorHistory } from '../../src/shared/restored-history';
 import { HeadlessTerminal, OUTPUT_FLUSH_CHARS, SerializeAddon, Session } from './session';
 import { FakePort, FakePty, until } from './test/pty-fixtures';
 
@@ -45,6 +46,55 @@ function reference() {
 }
 
 describe('ordered headless mirror', () => {
+  it('keeps restored rows aligned through reattach and omits only synthetic rows on disk', async () => {
+    const { session, pty, port } = setup();
+    const persist = { scrollback: 200, excludeAltBuffer: true, excludeModes: true };
+    const rows = Array.from({ length: 7 }, (_, i) => 'row' + i + '-'.repeat(85));
+    const history = '\r\n' + rows.join('\r\n') + '\r\nlast row\r\nrestored\r\n';
+    session.primeMirror(anchorHistory(history, 8));
+    pty.emitData('\x1b[6nPS> ');
+    expect(await session.serialize(persist)).toBe(history + 'PS> ');
+    expect(pty.writes).toEqual(['\x1b[18;1R']);
+
+    session.resize(145, 24);
+    expect(await session.serialize(persist)).toBe(history + 'PS> ');
+    session.attach(port, 'window', 'pane', 'move', 60, 24);
+    pty.emitData('\x1b[18;5Htyped');
+    expect(await session.serialize(persist)).toBe(history + 'PS> typed');
+    const reply = port.messages[0];
+    if (reply.type !== 'attach-result' || !reply.ok) throw new Error('attach failed');
+    const { term, write } = reference();
+    try {
+      term.resize(reply.session.cols, reply.session.rows);
+      await write(reply.snapshot);
+      term.resize(reply.target.cols, reply.target.rows);
+      expect(term.buffer.normal.cursorY).toBe(17);
+      expect(term.buffer.normal.getLine(term.buffer.normal.baseY + 17)?.translateToString(true)).toBe('PS> ');
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it('tracks partial and complete trimming of the restore padding without losing real blank lines', async () => {
+    const { session, pty } = setup();
+    const history = '\r\nreal history\r\nrestored\r\nPS> ';
+    session.primeMirror(anchorHistory(history, 8));
+    for (const scrollback of [8, 2, 0, 12]) {
+      session.setScrollback(scrollback);
+      expect(await session.serialize({ scrollback })).toBe(history);
+    }
+    pty.emitData('\x1b[Hfirst row');
+    expect(await session.serialize({ scrollback: 12 })).toContain('first row\r\nreal history');
+  });
+
+  it('keeps output written into an exposed spacer before it scrolls out of view', async () => {
+    const { session, pty } = setup();
+    session.primeMirror(anchorHistory('x'.repeat(90) + '\r\nrestored\r\n', 2));
+    session.resize(120, 24);
+    pty.emitData('\x1b[1;1Hreal output\x1b[24;1H\r\n\r\n');
+    expect(await session.serialize({ scrollback: 200 })).toContain('real output\r\n' + 'x'.repeat(90));
+  });
+
   it('starts cleanup immediately but lets the relay deliver a pending kill before acknowledging it', async () => {
     const { session, pty } = setup();
     let ready!: () => void;

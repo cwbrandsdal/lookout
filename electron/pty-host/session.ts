@@ -5,10 +5,11 @@
 import * as headlessModule from '@xterm/headless';
 import * as serializeModule from '@xterm/addon-serialize';
 import type { ISerializeOptions } from '@xterm/addon-serialize';
-import type { Terminal as HeadlessTerminalType } from '@xterm/headless';
+import type { IMarker, Terminal as HeadlessTerminalType } from '@xterm/headless';
 import { FLOW_HIGH_WATERMARK, FLOW_LOW_WATERMARK } from '../../src/shared/host-protocol';
 import type { HostToRenderer, SessionInfo } from '../../src/shared/host-protocol';
 import type { PtyLike } from '../../src/shared/pty';
+import { historyPadding } from '../../src/shared/restored-history';
 import type { ShellKind, UnicodeVersion } from '../../src/shared/settings';
 import { selectUnicode, xtermModule } from '../../src/shared/xterm-unicode';
 import { compactSerializeTerminal } from './compact-serialize';
@@ -144,6 +145,7 @@ export class Session {
   private disposed = false;
   private readonly terminal: HeadlessTerminalType;
   private readonly serializer: SerializeAddonInstance;
+  private lastPaddingRow?: IMarker;
   private readonly subscriptions: Array<{ dispose(): void }> = [];
   private readonly mirror: MirrorQueue;
   private readonly mirrorLimits: typeof MIRROR_LIMITS;
@@ -291,6 +293,10 @@ export class Session {
   /** Restored bytes already went to the renderer. Never answer their queries. */
   primeMirror(data: string): void {
     if (this.disposed || !data) return;
+    const padding = historyPadding(data);
+    if (padding > 0 && padding <= this.rows) {
+      this.lastPaddingRow = this.terminal.registerMarker(padding - 1);
+    }
     this.enqueueChunks(data, true);
     this.updatePause();
   }
@@ -432,7 +438,7 @@ export class Session {
         resolve(data);
         if (this.disposeAfterSave && !this.mirrorWaiters.size) this.dispose();
       };
-      const save = () => finish(this.serializeNow(options));
+      const save = () => finish(this.serializeNow(options, true));
       const cancel = () => {
         if (!this.mirrorWaiters.has(cancel)) return;
         this.mirror.cancel(save);
@@ -594,10 +600,24 @@ export class Session {
     this.flush();
   }
 
-  private serializeNow(options: ISerializeOptions): string | null {
+  private serializeNow(options: ISerializeOptions, forDisk = false): string | null {
     if (this.mirror.failed) return null;
     try {
-      return compactSerializeTerminal(this.terminal, this.serializer, options);
+      // Live attachments need the exact scrollback and cursor. Only disk
+      // saves omit our spacer rows. A trimmed marker has line -1.
+      const end = forDisk ? (this.lastPaddingRow?.line ?? -1) + 1 : 0;
+      if (!end) return compactSerializeTerminal(this.terminal, this.serializer, options);
+      const normal = this.terminal.buffer.normal;
+      let padding = 0;
+      while (padding < end && normal.getLine(padding)?.translateToString(true) === '') padding++;
+      const available = Math.max(0, normal.baseY - padding);
+      const scrollback = Math.min(options.scrollback ?? available, available);
+      const data = compactSerializeTerminal(this.terminal, this.serializer, { ...options, scrollback });
+      // Widening can expose padding in the viewport. Never trim beyond
+      // the marker, or past a line that the shell has since drawn into.
+      let skip = 0;
+      while (skip < padding - normal.baseY && data.startsWith('\r\n', skip * 2)) skip++;
+      return data.slice(skip * 2);
     } catch (error) {
       this.log('error', `Session ${this.id}: serialize failed: ${describeError(error)}`);
       return null;
