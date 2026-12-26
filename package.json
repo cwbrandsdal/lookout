@@ -72,9 +72,21 @@
     "nodeGypRebuild": false,
     "files": [
       "dist/**",
+      "!dist/app-icon.ico",
       "dist-electron/**",
-      "node_modules/**",
-      "package.json"
+      "!dist-electron/**/*.map",
+      "package.json",
+      {
+        "from": ".",
+        "filter": [
+          "!node_modules/**",
+          "node_modules/**/{LICENSE,LICENCE,NOTICE,COPYING,license,licence,notice,copying}{,.txt,.TXT,.md,.MD,-*}",
+          "node_modules/node-pty/package.json",
+          "node_modules/node-pty/lib/**/*.js",
+          "!node_modules/node-pty/lib/**/*.test.js",
+          "node_modules/node-pty/prebuilds/win32-x64/**"
+        ]
+      }
     ],
     "extraResources": [
       {

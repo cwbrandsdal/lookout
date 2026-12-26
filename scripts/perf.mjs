@@ -12,6 +12,7 @@ const { values } = parseArgs({
   options: {
     root: { type: 'string' },
     exe: { type: 'string' },
+    'verify-package': { type: 'boolean', default: false },
     switches: { type: 'string', default: '0' },
     tabs: { type: 'string', default: '8' },
     panes: { type: 'string', default: '1' },
@@ -34,6 +35,7 @@ assert.ok([tabs, panes, lines, cycles, idle, soak, switches].every(Number.isSafe
 assert.ok(tabs > 0 && panes > 0 && panes <= 8 && tabs * panes <= 128);
 assert.ok(lines > 0 && lines <= 200_000 && cycles > 0 && idle >= 0 && soak >= 0 && switches >= 0);
 assert.ok(['auto', 'off'].includes(values.gpu));
+assert.ok(!values['verify-package'] || values.exe, '--verify-package needs a packaged --exe');
 const total = tabs * panes;
 const temp = await realpath(os.tmpdir());
 const userData = await mkdtemp(path.join(temp, 'lookout-perf-'));
@@ -114,6 +116,29 @@ async function launch() {
     return ids.length === count && ids.every((id) => debug.info(id)?.commands > 0 && debug.state().runtime[id].status === 'running');
   }, total);
   return { viewMs, activeMs, allMs: round(performance.now() - start) };
+}
+
+// Exercise dynamic imports in the actual packaged app without making any
+// update requests. The regular shell launch already checks node-pty and ConPTY.
+async function verifyPackage() {
+  await app.evaluate(async ({ app }) => {
+    if (!app.isPackaged) throw new Error('Expected the packaged app');
+    const { createRequire } = process.getBuiltinModule('node:module');
+    const { join } = process.getBuiltinModule('node:path');
+    const { existsSync } = process.getBuiltinModule('node:fs');
+    const load = createRequire(join(app.getAppPath(), 'dist-electron', 'main.cjs'));
+    const { autoUpdater } = load('./auto-updater.cjs');
+    for (const method of ['checkForUpdates', 'downloadUpdate', 'quitAndInstall']) {
+      if (typeof autoUpdater[method] !== 'function') throw new Error('Missing updater method ' + method);
+    }
+    for (const file of ['app-icon.ico', 'native/LookoutHandoff.exe', 'native/LookoutHandoffProxy.dll', 'native/conpty.dll',
+      'shell-integration/lookout.ps1', 'shell-integration/lookout.bash']) {
+      if (!existsSync(join(process.resourcesPath, file))) throw new Error('Missing resource ' + file);
+    }
+    const reader = load(join(process.resourcesPath, 'native', 'lookout_environment.node'));
+    const entries = await reader.readEnvironment();
+    if (!Array.isArray(entries.system) || !Array.isArray(entries.user)) throw new Error('Environment reader failed');
+  });
 }
 
 async function quit() {
@@ -281,6 +306,7 @@ try {
   result.restore = await launch();
   await page.waitForFunction((ids) => ids.every((id) => window.__lookoutDebug.bufferText(id).includes('PERF-END')), [...written], { polling: 100 });
   result.afterRestore = await metrics();
+  if (values['verify-package']) await verifyPackage();
   result.finalQuitMs = await quit();
   assert.deepEqual(issues, []);
   console.log(JSON.stringify(result));
