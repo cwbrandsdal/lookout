@@ -52,6 +52,26 @@ describe('window effects', () => {
     expect(bridge.gitWatch).toHaveBeenCalledExactlyOnceWith('C:\\One');
   });
 
+  it('publishes a shared Git status burst once and drops messages from removed watches', () => {
+    patchRuntime('b', { cwd: 'C:\\Two' });
+    vi.advanceTimersByTime(500);
+    const onGit = bridge.onGit.mock.calls[0][0];
+    const onChange = vi.fn();
+    const off = useApp.subscribe(onChange);
+    for (let i = 0; i < 40; i++) {
+      onGit('C:\\One', null);
+      onGit('C:\\Two', null);
+      onGit('C:\\Unknown', null);
+    }
+    vi.advanceTimersByTime(16);
+    expect(onChange).toHaveBeenCalledOnce();
+    expect(getState().git).toEqual({ 'c:\\one': null, 'c:\\two': null });
+    onGit('C:\\One', null);
+    vi.advanceTimersByTime(16);
+    expect(onChange).toHaveBeenCalledOnce();
+    off();
+  });
+
   it('coalesces progress, preserves priority and clears it when panes disappear', () => {
     for (let value = 0; value <= 90; value++) patchRuntime('a', { progress: { state: 1, value } });
     const same = getState();
@@ -90,6 +110,7 @@ describe('window effects', () => {
   it('shares case-insensitive watches, excludes SSH, evicts stale status and ignores late replies', () => {
     const onGit = bridge.onGit.mock.calls[0][0];
     onGit('C:\\ONE', null);
+    vi.advanceTimersByTime(16);
     expect(getState().git).toEqual({ 'c:\\one': null });
     patchRuntime('a', { cwd: 'C:\\ONE' });
     patchRuntime('b', { shellKind: 'ssh' });

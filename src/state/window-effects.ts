@@ -27,6 +27,8 @@ export function installWindowEffects(bridge: Bridge): () => void {
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
   let gitTimer: ReturnType<typeof setTimeout> | undefined;
+  let publishTimer: ReturnType<typeof setTimeout> | undefined;
+  const updates = new Map<string, AppState['git'][string]>();
   const watched = new Map<string, string>();
 
   const save = () => {
@@ -40,7 +42,22 @@ export function installWindowEffects(bridge: Bridge): () => void {
 
   const offGit = bridge.onGit((cwd, status) => {
     const key = gitKey(cwd);
-    if (watched.has(key)) setState((state) => ({ git: { ...state.git, [key]: status } }));
+    if (!watched.has(key)) return;
+    updates.set(key, status);
+    // One shared repository can publish dozens of cwd updates in a burst.
+    // Copy the status map and notify subscribers just once per frame.
+    publishTimer ??= setTimeout(() => {
+      publishTimer = undefined;
+      const { git, settings } = getState();
+      let next = git;
+      for (const [folder, value] of updates) {
+        if (!settings.gitStatus || !watched.has(folder) || git[folder] === value) continue;
+        if (next === git) next = { ...git };
+        next[folder] = value;
+      }
+      updates.clear();
+      if (next !== git) setState({ git: next });
+    }, 16);
   });
 
   const syncGit = () => {
@@ -65,6 +82,7 @@ export function installWindowEffects(bridge: Bridge): () => void {
     for (const [key, cwd] of watched) {
       if (wanted.has(key)) continue;
       watched.delete(key);
+      updates.delete(key);
       bridge.gitUnwatch(cwd);
       if (Object.hasOwn(git, key)) {
         if (retained === git) retained = { ...git };
@@ -142,6 +160,8 @@ export function installWindowEffects(bridge: Bridge): () => void {
     clearTimeout(statusTimer);
     clearTimeout(saveTimer);
     clearTimeout(gitTimer);
+    clearTimeout(publishTimer);
+    updates.clear();
     for (const cwd of watched.values()) bridge.gitUnwatch(cwd);
   };
 }
