@@ -62,7 +62,7 @@ function wildcard(pattern: string): RegExp {
   }
 }
 
-async function expandInclude(pattern: string): Promise<string[]> {
+async function expandInclude(pattern: string, failed: (error: unknown) => void): Promise<string[]> {
   const absolute = resolve(pattern);
   if (!/[*?[]/.test(absolute)) return [absolute];
   const root = parse(absolute).root;
@@ -74,7 +74,10 @@ async function expandInclude(pattern: string): Promise<string[]> {
     }
     const matcher = wildcard(part);
     const matches = await Promise.all(paths.map(async (parent) => {
-      const entries = await readdir(parent).catch(() => [] as string[]);
+      const entries = await readdir(parent).catch((error: unknown) => {
+        failed(error);
+        return [] as string[];
+      });
       return entries.filter((entry) => matcher.test(entry)).sort().map((entry) => join(parent, entry));
     }));
     paths = matches.flat();
@@ -89,7 +92,7 @@ async function expandInclude(pattern: string): Promise<string[]> {
  */
 export async function loadSshConfigHosts(
   filePath: string,
-  options: { env?: NodeJS.ProcessEnv; maxDepth?: number } = {},
+  options: { env?: NodeJS.ProcessEnv; maxDepth?: number; signal?: AbortSignal; onIncomplete?: () => void } = {},
 ): Promise<string[]> {
   const env = options.env ?? process.env;
   const base = dirname(resolve(filePath));
@@ -101,37 +104,58 @@ export async function loadSshConfigHosts(
   const hosts = new Map<string, string>();
   const maxDepth = options.maxDepth ?? 16;
 
+  function failed(error: unknown): void {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') options.onIncomplete?.();
+  }
+
+  function atLimit(): boolean {
+    if (options.signal?.aborted) return true;
+    if (visited.size < MAX_CONFIG_FILES) return false;
+    options.onIncomplete?.();
+    return true;
+  }
+
   function resolveFile(file: string): Promise<string | undefined> {
     let pending = resolved.get(file);
     if (!pending) {
-      pending = realpath(file).catch(() => undefined);
+      pending = realpath(file).catch((error: unknown) => {
+        failed(error);
+        return undefined;
+      });
       resolved.set(file, pending);
     }
     return pending;
   }
 
   async function visit(file: string, depth: number): Promise<void> {
-    if (depth > maxDepth || visited.size >= MAX_CONFIG_FILES) return;
+    if (options.signal?.aborted) return;
     try {
       const canonical = await resolveFile(file);
       if (!canonical) return;
       const key = process.platform === 'win32' ? canonical.toLowerCase() : canonical;
       if (visited.has(key)) return;
       visited.add(key);
-      for (const [keyword, ...values] of statements(await readFile(canonical, 'utf8'))) {
+      const text = await readFile(canonical, 'utf8');
+      if (text.includes('\0')) return options.onIncomplete?.();
+      for (const [keyword, ...values] of statements(text)) {
         if (keyword?.toLowerCase() === 'host') addHosts(hosts, values);
-        if (keyword?.toLowerCase() !== 'include' || depth >= maxDepth || visited.size >= MAX_CONFIG_FILES) continue;
+        if (keyword?.toLowerCase() !== 'include') continue;
+        if (depth >= maxDepth) {
+          options.onIncomplete?.();
+          continue;
+        }
         for (const value of values) {
-          if (visited.size >= MAX_CONFIG_FILES) break;
+          if (atLimit()) break;
           const expanded = expandEnvVars(value, env);
           const pattern = isAbsolute(expanded) ? expanded : resolve(base, expanded);
           let files = includes.get(pattern);
           if (!files) {
-            files = await expandInclude(pattern);
+            files = await expandInclude(pattern, failed);
             includes.set(pattern, files);
           }
           for (const [index, included] of files.entries()) {
-            if (visited.size >= MAX_CONFIG_FILES) break;
+            if (atLimit()) break;
             // Resolve just the next path during this read. Keep file contents,
             // alias precedence and the visit limit in depth-first order.
             const next = files[index + 1];
@@ -140,8 +164,8 @@ export async function loadSshConfigHosts(
           }
         }
       }
-    } catch {
-      // Discovery must still work when one optional fragment is inaccessible.
+    } catch (error) {
+      failed(error);
     }
   }
 

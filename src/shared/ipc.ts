@@ -11,6 +11,13 @@ import type { TabSpec, WindowSpec, WorkspaceTemplate } from './session';
 
 export const HOST_PORT_MESSAGE = 'lookout:host-port';
 
+export interface ProfileScanSummary {
+  added: number;
+  /** A short sample for the completion toast. */
+  names: string[];
+  incomplete: boolean;
+}
+
 export interface GitStatus {
   repoRoot: string;
   branch: string;
@@ -157,8 +164,8 @@ export interface LookoutBridge {
   patchSettings(patch: SettingsPatch, revision: number): Promise<SettingsReply>;
   onSettings(listener: (update: SettingsUpdate) => void): Unsubscribe;
   openSettingsFile(): void;
-  redetectProfiles(): Promise<LookoutSettings>;
-  importWindowsTerminal(): Promise<{ settings: LookoutSettings; summary: string[] }>;
+  redetectProfiles(): Promise<ProfileScanSummary>;
+  importWindowsTerminal(): Promise<{ summary: string[] }>;
   listFonts(): Promise<string[]>;
 
   // State

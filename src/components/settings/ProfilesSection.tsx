@@ -199,14 +199,14 @@ export function ProfilesSection() {
 
   const detect = async () => {
     setBusy('detect');
-    const before = new Set(getState().settings.profiles.map((profile) => profile.id));
     try {
-      const next = await bridge().redetectProfiles();
-      const added = next.profiles.filter((profile) => !before.has(profile.id));
+      const { added, names, incomplete } = await bridge().redetectProfiles();
+      const found = names.join(', ') + (added > names.length ? ` and ${added - names.length} more` : '');
+      const notice = incomplete ? 'Some checks could not finish. Their saved profiles were kept.' : '';
       pushToast({
-        tone: 'success',
-        title: added.length ? `Found ${added.length} new ${added.length === 1 ? 'shell' : 'shells'}` : 'No new shells found',
-        body: added.length ? added.map((profile) => profile.name).join(', ') : 'Shells that are gone were hidden; your edits were kept.',
+        tone: incomplete ? 'info' : 'success',
+        title: added ? `Found ${added} new ${added === 1 ? 'shell' : 'shells'}` : incomplete ? 'Shell scan incomplete' : 'No new shells found',
+        body: [found, notice].filter(Boolean).join('\n') || 'Missing shells were hidden. Your edits were kept.',
       });
     } catch (error) {
       pushToast({ tone: 'error', title: 'Could not detect shells', body: error instanceof Error ? error.message : String(error) });

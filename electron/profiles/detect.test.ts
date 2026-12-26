@@ -23,7 +23,7 @@ vi.mock('node:fs/promises', () => ({
 vi.mock('node:child_process', () => ({ execFile: mocks.run }));
 vi.mock('./ssh-config', () => ({ loadSshConfigHosts: mocks.ssh }));
 
-import { detectProfiles, mergeDetectedProfiles } from './detect';
+import { detectProfiles, detectProfilesWithStatus, mergeDetectedProfiles } from './detect';
 
 const env = { SystemRoot: 'C:\\Windows', ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)', LOCALAPPDATA: 'C:\\Users\\test\\AppData\\Local', USERPROFILE: 'C:\\Users\\test' };
 const system32 = join(env.SystemRoot, 'System32');
@@ -77,6 +77,56 @@ describe('detectProfiles', () => {
     const detected = await detectProfiles({ env, timeoutMs: 25 });
     expect(detected.map((item) => item.id)).toEqual(['pwsh']);
     expect(mocks.run.mock.calls.every((call) => (call[2] as { timeout: number }).timeout === 25)).toBe(true);
+  });
+
+  it('only hides confirmed misses in a mixed scan and discards partial process output', async () => {
+    mocks.files.add(pwsh);
+    mocks.ssh.mockResolvedValue(['newbox']);
+    mocks.run.mockImplementation((file, args, _options, done) => {
+      if (args[0] === 'claude' || file === pwsh) {
+        done({ code: 1, killed: true }, file === pwsh ? 'Use-AzPartial' : 'partial.exe');
+      } else if (args[0] === 'codex') {
+        done({ code: 1 }, '');
+      } else if (args.includes('DistributionName')) {
+        done({ code: 1 }, '', 'Access is denied.');
+      } else {
+        done(null, '');
+      }
+    });
+    const { profiles, incompleteProviders } = await detectProfilesWithStatus({ env });
+    expect(profiles.map((p) => p.id)).toEqual(['pwsh', 'ssh-newbox']);
+    expect([...incompleteProviders].sort()).toEqual(['azure', 'claude', 'wsl']);
+    const saved: ProfileDefinition[] = ['claude', 'codex', 'wsl-ubuntu', 'ssh-former', 'use-azexample']
+      .map((id) => ({ id, source: 'detected', name: 'Customized', commandline: 'custom.exe' }));
+    const merged = mergeDetectedProfiles(saved, profiles, incompleteProviders);
+    expect(merged.filter((p) => p.hidden).map((p) => p.id)).toEqual(['codex', 'ssh-former']);
+    expect(merged.find((p) => p.id === 'wsl-ubuntu')).toEqual(saved[2]);
+    expect(merged.at(-1)?.id).toBe('ssh-newbox');
+  });
+
+  it('distinguishes malformed output from authoritative misses and propagates a missing shell probe to Azure', async () => {
+    const vs = join(env['ProgramFiles(x86)'], 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
+    mocks.files.add(vs);
+    mocks.run.mockImplementation((file, args, _options, done) => {
+      if (file === vs) done(null, '{');
+      else if (args[0] === 'pwsh.exe') done({ code: 'ETIMEDOUT' }, '');
+      else if (args.includes('DistributionName')) done(null, 'DistributionName    REG_DWORD    0');
+      else if (args.includes('InstallPath')) done({ code: 1 }, '', 'The system was unable to find the specified registry key or value.');
+      else done({ code: 1 }, '');
+    });
+    const { profiles, incompleteProviders } = await detectProfilesWithStatus({ env });
+    expect(profiles).toEqual([]);
+    expect([...incompleteProviders].sort()).toEqual(['azure', 'pwsh', 'visualStudio', 'wsl']);
+  });
+
+  it('allows a confirmed zero-match registry response to retire a removed distribution', async () => {
+    mocks.run.mockImplementation((_file, args, _options, done) => {
+      done(null, args.includes('DistributionName') ? 'End of search: 0 match(es) found.\r\n' : '');
+    });
+    const { profiles, incompleteProviders } = await detectProfilesWithStatus({ env });
+    expect(incompleteProviders.has('wsl')).toBe(false);
+    const prior: ProfileDefinition = { id: 'wsl-ubuntu', name: 'Ubuntu', commandline: 'wsl.exe', source: 'detected' };
+    expect(mergeDetectedProfiles([prior], profiles, incompleteProviders)[0].hidden).toBe(true);
   });
 
   it('starts the profile helper for a known installation while waiting for PATH', async () => {

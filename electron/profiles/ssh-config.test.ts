@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadSshConfigHosts, parseSshConfigHosts } from './ssh-config';
 
 const folders: string[] = [];
@@ -10,6 +10,21 @@ afterEach(async () => {
 });
 
 describe('SSH config', () => {
+  it('distinguishes optional missing Includes from unreadable or truncated discovery', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'lookout-ssh-'));
+    folders.push(folder);
+    const config = join(folder, 'config');
+    const onIncomplete = vi.fn();
+    await writeFile(config, 'Host top\nInclude optional.conf\nHost end');
+    expect(await loadSshConfigHosts(config, { onIncomplete })).toEqual(['top', 'end']);
+    expect(onIncomplete).not.toHaveBeenCalled();
+    await writeFile(join(folder, 'optional.conf'), 'Host bad\0name');
+    expect(await loadSshConfigHosts(config, { onIncomplete })).toEqual(['top', 'end']);
+    expect(onIncomplete).toHaveBeenCalledOnce();
+    onIncomplete.mockClear();
+    expect(await loadSshConfigHosts(config, { onIncomplete, maxDepth: 0 })).toEqual(['top', 'end']);
+    expect(onIncomplete).toHaveBeenCalledOnce();
+  });
   it('extracts concrete aliases, handles quotes/comments/case/equals, and ignores patterns', () => {
     expect(parseSshConfigHosts(`\uFEFF# user config
 Host devbox buildbox *.internal !blocked host?name

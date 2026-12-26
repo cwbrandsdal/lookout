@@ -22,7 +22,7 @@ import { disableCliPath, enableCliPath, getCliPathStatus } from './integrations/
 import { disableDefaultTerminal, enableDefaultTerminal, getDefaultTerminalStatus, HANDOFF_PIPE_NAME } from './integrations/default-terminal';
 import { disableExplorerMenu, enableExplorerMenu, getExplorerMenuStatus } from './integrations/explorer-menu';
 import { paths } from './paths';
-import { detectProfiles, mergeDetectedProfiles } from './profiles/detect';
+import { ProfileRescanner } from './profiles/rescan';
 import { importWindowsTerminal } from './profiles/windows-terminal';
 import { PtyHostClient } from './pty-host-client';
 import { SessionPersistence } from './session-persistence';
@@ -84,6 +84,7 @@ Menu.setApplicationMenu(null);
 const windowsBuild = Number(os.release().split('.')[2] ?? 0) || 0;
 
 let settingsStore: SettingsStore;
+let profileRescanner: ProfileRescanner;
 let stateStore: StateStore;
 let host: PtyHostClient;
 let sessions: SessionPersistence;
@@ -186,6 +187,7 @@ async function bootstrap(): Promise<void> {
     onWindowClosed: (managed, last) => void handleWindowClosed(managed, last),
   });
 
+  profileRescanner = new ProfileRescanner(settingsStore);
   registerIpc();
   settingsStore.onChange((change) => applySettings(change.settings, change.previous, change.warnings, change.delta));
   settingsStore.onError((error) => {
@@ -199,22 +201,7 @@ async function bootstrap(): Promise<void> {
     stateStore.setFirstRunComplete();
   } else if (!testMode) {
     // New WSL distros, SSH hosts or shells installed since last time show up on their own.
-    setTimeout(() => {
-      if (quitting) return;
-      void detectProfiles()
-        .then(async (detected) => {
-          if (quitting) return;
-          const current = settings().profiles;
-          const merged = mergeDetectedProfiles(current, detected);
-          if (merged !== current) {
-            await settingsStore.update((draft) => {
-              // An editor save or UI change can finish while this update waits in the queue.
-              draft.profiles = settings().profiles === current ? merged : mergeDetectedProfiles(draft.profiles, detected);
-            });
-          }
-        })
-        .catch((error: unknown) => console.warn('[lookout] profile detection failed', error));
-    }, 4000);
+    profileRescanner.schedule();
   }
 
   // Start loading the renderer before synchronous login, hotkey and tray work.
@@ -806,19 +793,14 @@ function registerIpc(): void {
   ipcMain.on('lookout:open-settings-file', () => {
     void shell.openPath(settingsStore.path);
   });
-  ipcMain.handle('lookout:redetect-profiles', async () => {
-    const detected = await detectProfiles();
-    return settingsStore.update((draft) => {
-      draft.profiles = mergeDetectedProfiles(draft.profiles, detected);
-    });
-  });
+  ipcMain.handle('lookout:redetect-profiles', () => profileRescanner.refresh());
   ipcMain.handle('lookout:import-wt', async () => {
     const result = await importWindowsTerminal();
     if (!result) {
-      return { settings: settings(), summary: ['No Windows Terminal settings were found.'] };
+      return { summary: ['No Windows Terminal settings were found.'] };
     }
 
-    const next = await settingsStore.update((draft) => {
+    await settingsStore.update((draft) => {
       const byId = new Map(draft.profiles.map((profile) => [profile.id, profile]));
       for (const profile of result.profiles) {
         byId.set(profile.id, { ...byId.get(profile.id), ...profile });
@@ -837,7 +819,6 @@ function registerIpc(): void {
     });
 
     return {
-      settings: next,
       summary: [
         `Imported ${result.profiles.length} profiles and ${result.schemes.length} color schemes from Windows Terminal.`,
         ...result.warnings,
@@ -1107,6 +1088,7 @@ app.on('before-quit', (event) => {
   }
 
   quitting = true;
+  profileRescanner?.dispose();
   host.beginShutdown();
   const shutdown = shutdownWindows();
   let deadline: NodeJS.Timeout | undefined;

@@ -88,7 +88,9 @@ Everything lives in `%APPDATA%\Lookout`:
 
 The administrator window keeps its own `state.json` and `buffers\` in `%APPDATA%\Lookout-Admin`, but uses the same `settings.json`. Workspaces marked "Run as administrator" are copied into it whenever they're opened. A copy edited in the administrator window is kept until the original changes.
 
-Settings edits are saved immediately or after a short typing delay. If another window or an external editor changed the settings first, Lookout rebuilds the pending edit against the latest revision. Revisions are local to the running app and never added to the JSON file. A save rotates the previous valid file to `.bak`. A broken file is set aside with a `.corrupt-<timestamp>` suffix during recovery.
+Settings edits are saved immediately or after a short typing delay. Normal and administrator instances take turns writing the shared file. If Lookout detects a change from another window or an external editor, it rebuilds the pending edit against the latest revision. Revisions are local to the running app and never added to the JSON file. A save rotates the previous valid file to `.bak`. A broken file is set aside with a `.corrupt-<timestamp>` suffix during recovery.
+
+An early refresh in Settings → Profiles takes the place of the scheduled startup scan. Windows that refresh together share the same scan. Lookout keeps existing profiles visible when their detection check times out or fails. A later refresh checks again.
 
 A v1 `lookout-state.json` is migrated on first launch: project spaces become workspaces and open spaces become tabs. The old file is kept as `lookout-state.v1-migrated.json`.
 
