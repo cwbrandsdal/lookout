@@ -175,6 +175,7 @@ async function isDirectory(candidate: string): Promise<boolean> {
 export class PtyHost {
   private readonly sessions = new Map<string, Session>();
   private readonly windows = new Map<string, WindowConnection>();
+  private readonly pendingKills = new Set<Promise<void>>();
   private config: HostConfig = {
     shellIntegrationDir: '',
     handoffPipeName: null,
@@ -205,6 +206,7 @@ export class PtyHost {
       this.closeConnection(connection);
     }
     await this.killSessions([...this.sessions.values()]);
+    await Promise.allSettled(this.pendingKills);
   }
 
   /** @internal For tests and diagnostics. */
@@ -373,7 +375,10 @@ export class PtyHost {
     }
     const requestId = message.requestId;
     const scrollback = isScrollback(message.scrollbackLines) ? message.scrollbackLines : this.config.scrollback;
-    const sessions = [...this.sessions.values()];
+    const owners = Array.isArray(message.windowIds) ? new Set(message.windowIds) : null;
+    const panes = Array.isArray(message.paneIds) ? new Set(message.paneIds) : null;
+    const sessions = [...this.sessions.values()].filter((session) =>
+      (!owners || owners.has(session.ownerWindowId)) && (!panes || panes.has(session.paneId)));
     const buffers = await Promise.all(sessions.map(async (session) => ({
       sessionId: session.id,
       paneId: session.paneId,
@@ -389,7 +394,9 @@ export class PtyHost {
       return;
     }
     const requestId = message.requestId;
-    await this.killSessions([...this.sessions.values()]);
+    // This is the final shutdown request. Disconnect first so an in-flight
+    // create cannot start a shell after we've enumerated the live sessions.
+    await this.dispose();
     this.postToMain({ type: 'kill-all-result', requestId });
   }
 
@@ -659,12 +666,16 @@ export class PtyHost {
   }
 
   private async killSessions(sessions: Session[]): Promise<void> {
+    // A disconnect removes sessions immediately. Track the remaining tree
+    // cleanup so a subsequent kill-all waits for it before the host exits.
     const kills = sessions.map((session) => {
       const killed = session.kill();
+      this.pendingKills.add(killed);
       this.removeSession(session);
       return killed;
     });
     await Promise.allSettled(kills);
+    for (const kill of kills) this.pendingKills.delete(kill);
   }
 
   private closeConnection(connection: WindowConnection): void {

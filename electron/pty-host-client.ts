@@ -112,7 +112,7 @@ export class PtyHostClient {
     this.child?.postMessage(message, transfer);
   }
 
-  private request(build: (requestId: string) => MainToHost): Promise<HostToMain | null> {
+  private request(build: (requestId: string) => MainToHost, timeoutMs = REQUEST_TIMEOUT_MS): Promise<HostToMain | null> {
     if (!this.child) {
       return Promise.resolve(null);
     }
@@ -122,7 +122,7 @@ export class PtyHostClient {
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
         resolve(null);
-      }, REQUEST_TIMEOUT_MS);
+      }, timeoutMs);
       this.pending.set(requestId, { resolve, timer });
       this.post(build(requestId));
     });
@@ -145,9 +145,10 @@ export class PtyHostClient {
     this.post({ type: 'disconnect-window', windowId, killSessions });
   }
 
-  async serialize(scrollbackLines: number): Promise<SerializedBuffer[]> {
-    const result = await this.request((requestId) => ({ type: 'serialize', requestId, scrollbackLines }));
-    return result?.type === 'serialize-result' ? result.buffers : [];
+  async serialize(scrollbackLines: number, windowIds: string[], paneIds: string[]): Promise<SerializedBuffer[] | null> {
+    // Leave time inside the five-second quit budget to clean up process trees.
+    const result = await this.request((requestId) => ({ type: 'serialize', requestId, scrollbackLines, windowIds, paneIds }), 3500);
+    return result?.type === 'serialize-result' ? result.buffers : null;
   }
 
   async list(): Promise<ListedSession[]> {

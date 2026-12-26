@@ -25,6 +25,7 @@ import { paths } from './paths';
 import { detectProfiles, mergeDetectedProfiles } from './profiles/detect';
 import { importWindowsTerminal } from './profiles/windows-terminal';
 import { PtyHostClient } from './pty-host-client';
+import { SessionPersistence } from './session-persistence';
 import { SettingsStore } from './settings-store';
 import { readWorkspaces, StateStore } from './state-store';
 import { createUpdater } from './updater';
@@ -83,6 +84,7 @@ const windowsBuild = Number(os.release().split('.')[2] ?? 0) || 0;
 let settingsStore: SettingsStore;
 let stateStore: StateStore;
 let host: PtyHostClient;
+let sessions: SessionPersistence;
 let windows: WindowManager;
 let gitService: GitService;
 let updater: ReturnType<typeof createUpdater>;
@@ -138,6 +140,7 @@ async function bootstrap(): Promise<void> {
     windowsBuild,
     scrollback: settings().terminal.scrollback,
   });
+  sessions = new SessionPersistence(stateStore, host, settings);
   host.onHandoff = (session) => {
     const target = windows.lastFocusedNormal() ?? openWindow({});
     windows.dispatch(target, { type: 'adopt-session', session });
@@ -294,45 +297,10 @@ async function handleWindowClosed(managed: ManagedWindow, last: boolean): Promis
     return;
   }
 
-  if (last && settings().window.restoreSession) {
-    // Keep the layout for the next time a window opens; save scrollback too.
-    await persistBuffers([managed.id]);
-    stateStore.setWindow(managed.spec);
-  } else {
-    managed.spec.tabs.forEach((tab) => stateStore.pushClosedTab(tab));
-    stateStore.removeWindow(managed.id);
-  }
-
-  host.disconnectWindow(managed.id, true);
-  await stateStore.flush();
-
-  if (last && !settings().window.keepRunningInTray) {
+  await sessions.close(managed.spec, last);
+  if (!quitting && last && !settings().window.keepRunningInTray && !windows.lastFocusedNormal()) {
     app.quit();
   }
-}
-
-async function persistBuffers(windowIds?: string[]): Promise<void> {
-  if (!settings().window.restoreBuffers) {
-    return;
-  }
-
-  const buffers = await host.serialize(Math.min(settings().terminal.scrollback, 5000));
-  const knownPaneIds = new Set(
-    stateStore
-      .get()
-      .windows.filter((spec) => !windowIds || windowIds.includes(spec.id))
-      .flatMap((spec) => spec.tabs.flatMap((tab) => Object.keys(tab.panes))),
-  );
-  for (const managed of windows.all()) {
-    if (!windowIds || windowIds.includes(managed.id)) {
-      managed.spec.tabs.forEach((tab) => Object.keys(tab.panes).forEach((paneId) => knownPaneIds.add(paneId)));
-    }
-  }
-
-  const entries = buffers
-    .filter((buffer) => buffer.paneId && knownPaneIds.has(buffer.paneId) && (!windowIds || (buffer.ownerWindowId && windowIds.includes(buffer.ownerWindowId))))
-    .map((buffer) => ({ paneId: buffer.paneId as string, data: buffer.data }));
-  await stateStore.saveBuffers(entries);
 }
 
 // ---------------------------------------------------------------------------
@@ -648,6 +616,10 @@ function registerIpc(): void {
       throw new Error('Unknown window');
     }
 
+    // A quick tray reopen can reuse the closing window's id. Wait until
+    // its old sessions are disconnected and the buffer files are ready.
+    const saving = sessions.pendingClose(managed.id);
+    if (saving) await saving;
     const state = stateStore.get();
     const payload: BootstrapPayload = {
       windowId: managed.id,
@@ -812,7 +784,7 @@ function registerIpc(): void {
     }
     const data = await stateStore.readBuffer(paneId);
     if (data !== null) {
-      void stateStore.deleteBuffer(paneId);
+      void stateStore.deleteBuffer(paneId).catch((error: unknown) => console.warn('[lookout] restored buffer cleanup failed', error));
     }
     return data;
   });
@@ -1040,25 +1012,19 @@ app.on('before-quit', (event) => {
   }
 
   quitting = true;
-  const shutdown = async () => {
-    await persistBuffers();
-    for (const managed of windows.all()) {
-      stateStore.setWindow(managed.spec);
-    }
-    await stateStore.flush();
-    await host.killAll();
-  };
-
-  void Promise.race([shutdown(), new Promise((resolve) => setTimeout(resolve, 5000))]).finally(() => {
-    quitReady = true;
-    host.dispose();
-    gitService.dispose();
-    globalShortcut.unregisterAll();
-    if (elevated) {
-      removeInstanceMarker(path.join(app.getPath('userData'), INSTANCE_MARKER_FILE));
-    }
-    app.quit();
-  });
+  const shutdown = sessions.shutdown(windows.all().map((managed) => managed.spec));
+  void Promise.race([shutdown, new Promise((resolve) => setTimeout(resolve, 5000))])
+    .catch((error: unknown) => console.warn('[lookout] shutdown failed', error))
+    .finally(() => {
+      quitReady = true;
+      host.dispose();
+      gitService.dispose();
+      globalShortcut.unregisterAll();
+      if (elevated) {
+        removeInstanceMarker(path.join(app.getPath('userData'), INSTANCE_MARKER_FILE));
+      }
+      app.quit();
+    });
 });
 
 app.on('web-contents-created', (_event, contents) => {

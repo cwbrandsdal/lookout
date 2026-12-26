@@ -1,6 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FLOW_HIGH_WATERMARK, FLOW_LOW_WATERMARK } from '../../src/shared/host-protocol';
 import type { HostToMain, HostToRenderer, SessionInfo } from '../../src/shared/host-protocol';
 import type { HandoffOffer, PtyLike, ShellLaunchInput } from '../../src/shared/pty';
@@ -466,6 +466,36 @@ describe('PtyHost robustness', () => {
     await until(() => port.data(healthy.sessionId) === 'still alive');
     expect(healthyPty.writes).toEqual(['y']);
     expect(h.main.some((message) => message.type === 'log' && message.message.includes('pipe closed'))).toBe(true);
+  });
+
+  it('filters by both owner and pane before starting any mirror serialization', async () => {
+    const h = harness();
+    const w1 = h.connect('a');
+    const w2 = h.connect('b');
+    const keep = await h.create(w1, { paneId: 'p1' });
+    const otherPane = await h.create(w1, { paneId: 'p2' });
+    const otherWindow = await h.create(w2, { paneId: 'p3' });
+    const skipped = [otherPane, otherWindow].map((entry) => vi.spyOn(h.host.getSession(entry.sessionId)!, 'serialize'));
+    const result = await h.mainRequest({
+      type: 'serialize', scrollbackLines: 50, windowIds: ['a'], paneIds: ['p1', 'p3'],
+    }, 'serialize-result');
+    expect(result.buffers.map((entry) => entry.sessionId)).toEqual([keep.sessionId]);
+    for (const spy of skipped) expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('waits for disconnect cleanup even after a session disappears from the live list', async () => {
+    const h = harness();
+    const pane = await h.create(h.connect('w'));
+    let finish!: () => void;
+    const killed = new Promise<void>((resolve) => { finish = resolve; });
+    vi.spyOn(h.host.getSession(pane.sessionId)!, 'kill').mockReturnValue(killed);
+    h.host.handleMainMessage({ type: 'disconnect-window', windowId: 'w', killSessions: true });
+    expect(h.host.sessionIds).toEqual([]);
+    const stopped = h.mainRequest({ type: 'kill-all' }, 'kill-all-result');
+    await sleep(10);
+    expect(h.main.some((entry) => entry.type === 'kill-all-result')).toBe(false);
+    finish();
+    await stopped;
   });
 
   it('serializes persistence buffers without the alt buffer and kills all sessions', async () => {
