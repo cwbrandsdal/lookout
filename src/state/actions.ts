@@ -114,7 +114,9 @@ export function isPaneVisible(paneId: string): boolean {
 /** True when closing the pane would interrupt something the user cares about. */
 export function isPaneBusy(paneId: string): boolean {
   const runtime = runtimeOf(paneId);
-  if (!runtime || runtime.status === 'exited' || runtime.status === 'error' || !runtime.sessionId) {
+  // An attach error can leave a live session in the host. Failed launches
+  // and confirmed missing sessions have no session ID.
+  if (!runtime || runtime.status === 'exited' || !runtime.sessionId) {
     return false;
   }
   if (runtime.commandRunning) {
@@ -631,11 +633,26 @@ export function closeOtherTabs(tabId?: string): void {
 }
 
 export function requestWindowClose(): void {
-  const paneIds = getState().tabs.flatMap((tab) => Object.keys(tab.panes));
-  confirmIfBusy(paneIds, 'Close this window?', 'Close window', () => {
-    window.lookout.saveWindow(snapshotWindow());
+  const { ready, tabs, settings } = getState();
+  const close = () => {
+    // Until hydration completes main has the only reliable snapshot.
+    if (getState().ready) window.lookout.saveWindow(snapshotWindow());
     window.lookout.closeConfirmed();
-  });
+  };
+  if (!ready && tabs.length && settings.window.confirmCloseRunning) {
+    patchUi({
+      dialog: {
+        kind: 'confirm',
+        title: 'Close this window?',
+        message: 'Lookout could not check all sessions yet. Closing this window may stop running processes.',
+        confirmLabel: 'Close window',
+        danger: true,
+        onConfirm: close,
+      },
+    });
+    return;
+  }
+  confirmIfBusy(tabs.flatMap((tab) => Object.keys(tab.panes)), 'Close this window?', 'Close window', close);
 }
 
 export function restartPane(paneId?: string): void {

@@ -57,9 +57,9 @@ export async function boot(): Promise<void> {
       }
     }
   });
+  let closePending = false;
   bridge.onCloseRequested(() => {
-    // Until the bootstrap reply, only main has a valid window snapshot.
-    if (!getState().windowId || getState().bootError) bridge.closeConfirmed();
+    if (!getState().windowId && !getState().bootError) closePending = true;
     else requestWindowClose();
   });
   bridge.onUpdateState((update) => {
@@ -85,6 +85,7 @@ export async function boot(): Promise<void> {
     payload = await bridge.bootstrap();
   } catch (error) {
     setState({ bootError: error instanceof Error ? error.message : String(error) });
+    if (closePending) requestWindowClose();
     return;
   }
 
@@ -110,6 +111,7 @@ export async function boot(): Promise<void> {
     activeTabId: payload.window.activeTabId && tabs.some((tab) => tab.id === payload.window.activeTabId) ? payload.window.activeTabId : (tabs[0]?.id ?? null),
   });
 
+  if (closePending) requestWindowClose();
   for (const update of earlySettings) {
     if ('delta' in update && update.revision > getState().settingsRevision + 1) {
       try {

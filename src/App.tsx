@@ -2,6 +2,7 @@ import { Component, useEffect, useLayoutEffect, useState, type ErrorInfo, type R
 import { useShallow } from 'zustand/react/shallow';
 
 import lookoutLogo from '/app-icon.png';
+import { DialogHost } from './components/overlays/Dialogs';
 import { restoreTerminalFocus } from './components/overlays/focus';
 import { Overlays } from './components/overlays/Overlays';
 import { PaneDragLayer } from './components/PaneDragLayer';
@@ -117,16 +118,20 @@ function SettingsOverlay() {
 }
 
 function BootScreen({ message, error = false }: { message: string; error?: boolean }) {
+  const dialog = useApp((state) => state.ui.dialog);
   return (
-    <div className="boot drag">
-      <img alt="" className="boot__logo" src={lookoutLogo} />
-      <span className={error ? 'boot__error' : 'boot__message'}>{message}</span>
-      {error && (
-        <button className="btn no-drag" onClick={() => window.location.reload()} type="button">
-          Retry loading window
-        </button>
-      )}
-    </div>
+    <>
+      <div className={dialog ? 'boot' : 'boot drag'}>
+        <img alt="" className="boot__logo" src={lookoutLogo} />
+        <span className={error ? 'boot__error' : 'boot__message'}>{message}</span>
+        {error && (
+          <button className="btn no-drag" onClick={() => window.location.reload()} type="button">
+            Retry loading window
+          </button>
+        )}
+      </div>
+      {dialog && <DialogHost dialog={dialog} />}
+    </>
   );
 }
 

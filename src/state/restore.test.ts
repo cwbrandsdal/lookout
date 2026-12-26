@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionInfo } from '../shared/host-protocol';
 import { terminals } from '../terminal/terminal-manager';
-import { activateTab, closePane, hydrateWindow, isPaneBusy, moveTabToNewWindow, newTab, restartPane } from './actions';
+import { activateTab, closePane, hydrateWindow, isPaneBusy, moveTabToNewWindow, newTab, requestWindowClose, restartPane } from './actions';
 import { createRuntime, getState, setState, useApp, type TabRuntime } from './store';
 
 vi.mock('../terminal/terminal-manager', () => ({
@@ -160,6 +160,36 @@ describe('tab transfer', () => {
 });
 
 describe('window restore', () => {
+  it('protects a retained SSH session after an attach error but skips a failed launch', () => {
+    const failed = { ...createRuntime(), status: 'error' as const, shellKind: 'ssh' as const };
+    setState({ ready: true, tabs: [tab('remote')], runtime: { remote: { ...failed, sessionId: 'live' }, failed } });
+    expect(isPaneBusy('failed')).toBe(false);
+    expect(isPaneBusy('remote')).toBe(true);
+    requestWindowClose();
+    expect(getState().ui.dialog?.kind).toBe('confirm');
+    expect(window.lookout.closeConfirmed).not.toHaveBeenCalled();
+  });
+
+  it.each([null, 'Listing timed out'])('protects unlisted panes and preserves the snapshot during startup (%s)', (bootError) => {
+    setState({ windowId: 'w', tabs: [tab('remote')], bootError });
+    requestWindowClose();
+    const dialog = getState().ui.dialog;
+    expect(dialog?.kind).toBe('confirm');
+    expect(window.lookout.closeConfirmed).not.toHaveBeenCalled();
+    if (dialog?.kind === 'confirm') dialog.onConfirm();
+    expect(window.lookout.closeConfirmed).toHaveBeenCalledOnce();
+    expect(window.lookout.saveWindow).not.toHaveBeenCalled();
+  });
+
+  it('honors disabled close prompts before the session list arrives', () => {
+    const { settings } = getState();
+    setState({ windowId: 'w', tabs: [tab('p')], settings: { ...settings, window: { ...settings.window, confirmCloseRunning: false } } });
+    requestWindowClose();
+    expect(getState().ui.dialog).toBeNull();
+    expect(window.lookout.closeConfirmed).toHaveBeenCalledOnce();
+    expect(window.lookout.saveWindow).not.toHaveBeenCalled();
+  });
+
   it('discovers a history file case-insensitively without changing the pane id', async () => {
     const tabs = [tab('PaneA')];
     setState({ tabs, activeTabId: 'PaneA', restoredPaneIds: new Set(['panea']) });
