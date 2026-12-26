@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { byteLength, preparePaste } from './paste';
+import { byteLength, exceedsPasteLimit, isMultilinePaste, preparePaste } from './paste';
 
 describe('preparePaste', () => {
   it.each(['\n', '\r', '\r\n', '\r\n\r\n', '\n\r\n'])('removes trailing %j from a single-line paste when auto-submit is off', (ending) => {
@@ -40,5 +40,25 @@ describe('paste byte length', () => {
       const text = prefix + '🧪\r\n\ud800x\udfff';
       expect(byteLength(text)).toBe(encoder.encode(text).length);
     }
+  });
+
+  it('warns strictly above the UTF-8 threshold and skips a disabled limit', () => {
+    for (const text of ['ascii', 'äø', '📦', '\ud800', '文'.repeat(100_000) + 'x']) {
+      const size = new TextEncoder().encode(text).length;
+      expect(exceedsPasteLimit(text, 0)).toBe(false);
+      expect(exceedsPasteLimit(text, size)).toBe(false);
+      expect(exceedsPasteLimit(text, size - 1)).toBe(true);
+    }
+  });
+});
+
+describe('multi-line warnings', () => {
+  it('ignores only complete trailing LF and CRLF sequences, including long blank runs', () => {
+    const breaks = '\r\n\n'.repeat(100_000);
+    expect(isMultilinePaste('echo' + breaks)).toBe(false);
+    expect(isMultilinePaste(breaks + 'echo')).toBe(true);
+    expect(isMultilinePaste('echo\r')).toBe(true);
+    expect(isMultilinePaste('echo\r\r\n')).toBe(true);
+    expect(isMultilinePaste('echo\n ')).toBe(true);
   });
 });

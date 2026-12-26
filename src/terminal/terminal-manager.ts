@@ -16,9 +16,10 @@ import { HOST_DEVICE_QUERIES, type LaunchSpec, type SessionInfo, type TerminalSi
 import type { LookoutSettings, ProfileDefinition } from '../shared/settings';
 import { selectUnicode } from '../shared/xterm-unicode';
 import { CommandTracker, type CommandRecord, type StickyCommand } from './command-tracker';
+import { formatCopiedText } from './copy';
 import { HostClient } from './host-client';
 import { createFileLinkProvider, type FileLinkCache, type FileLinkTarget } from './links';
-import { preparePaste } from './paste';
+import { exceedsPasteLimit, isMultilinePaste, preparePaste } from './paste';
 import { fontFamily, resolveAppTheme, resolveScheme, schemeToXtermTheme } from './theme';
 import { isLightScheme } from '../shared/color-schemes';
 import { Win32InputEncoder } from './win32-input';
@@ -1203,14 +1204,7 @@ export class TerminalManager {
       return false;
     }
 
-    let text = pane.term.getSelection();
-    if (this.settings.terminal.trimTrailingWhitespace) {
-      text = text
-        .split('\n')
-        .map((line) => line.replace(/[ \t]+$/, ''))
-        .join('\n');
-    }
-    text = text.replace(/\r?\n/g, '\r\n');
+    const text = formatCopiedText(pane.term.getSelection(), this.settings.terminal.trimTrailingWhitespace);
 
     try {
       if (this.settings.terminal.copyFormatting && typeof ClipboardItem !== 'undefined') {
@@ -1257,9 +1251,8 @@ export class TerminalManager {
 
     // Strip escape sequences so a paste can never inject terminal control codes.
     let safe = text.replace(ESCAPE_CHARS, '');
-    const multiline = /\r|\n/.test(safe.replace(/(\r?\n)+$/, ''));
-    const large = new Blob([safe]).size > this.settings.terminal.warnLargePasteBytes && this.settings.terminal.warnLargePasteBytes > 0;
-    const needsMultilineWarning = multiline && this.settings.terminal.warnMultilinePaste && !pane.term.modes.bracketedPasteMode;
+    const large = exceedsPasteLimit(safe, this.settings.terminal.warnLargePasteBytes);
+    const needsMultilineWarning = this.settings.terminal.warnMultilinePaste && !pane.term.modes.bracketedPasteMode && isMultilinePaste(safe);
 
     if (needsMultilineWarning || large) {
       const confirmed = await this.hooks.confirmPaste(paneId, safe, needsMultilineWarning && large ? 'both' : large ? 'large' : 'multiline');
@@ -1353,7 +1346,7 @@ export class TerminalManager {
     return true;
   }
 
-  outputOf(paneId: string, record?: CommandRecord): string | null {
+  outputOf(paneId: string, record?: CommandRecord, newline: '\n' | '\r\n' = '\n'): string | null {
     const pane = this.panes.get(paneId);
     if (!pane) {
       return null;
@@ -1364,27 +1357,28 @@ export class TerminalManager {
     }
 
     const buffer = pane.term.buffer.active;
-    let text = '';
-    for (let line = target.output.line; line < target.end.line; line += 1) {
-      const bufferLine = buffer.getLine(line);
-      if (!bufferLine) {
-        continue;
-      }
+    const start = target.output.line;
+    const end = target.end.line;
+    const chunks: string[] = [];
+    let current = start < end ? buffer.getLine(start) : undefined;
+    for (let line = start; line < end; line += 1) {
       const next = buffer.getLine(line + 1);
-      text += bufferLine.translateToString(!next?.isWrapped);
-      if (!next?.isWrapped) {
-        text += '\n';
+      if (current) {
+        chunks.push(current.translateToString(!next?.isWrapped));
+        if (!next?.isWrapped) chunks.push(newline);
       }
+      current = next;
     }
-    return text.replace(/\n+$/, '');
+    while (chunks.length && (chunks.at(-1) === newline || chunks.at(-1) === '')) chunks.pop();
+    return chunks.join('');
   }
 
   async copyLastOutput(paneId: string): Promise<boolean> {
-    const output = this.outputOf(paneId);
+    const output = this.outputOf(paneId, undefined, '\r\n');
     if (output === null) {
       return false;
     }
-    await navigator.clipboard.writeText(output.replace(/\n/g, '\r\n'));
+    await navigator.clipboard.writeText(output);
     return true;
   }
 

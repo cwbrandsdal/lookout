@@ -4,6 +4,7 @@ import { BUILTIN_SCHEMES } from '../shared/color-schemes';
 import type { AttachSnapshot, SessionInfo } from '../shared/host-protocol';
 import { createDefaultSettings } from '../shared/settings-defaults';
 import { createRuntime, getState, patchRuntime, setState, useApp } from '../state/store';
+import { formatCopiedText } from './copy';
 import type { ManagerHooks, TerminalManager } from './terminal-manager';
 
 const launch = { profileId: 'test', commandline: 'cmd', shellIntegration: true };
@@ -45,6 +46,67 @@ afterEach(() => {
   manager?.destroy('q', false);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe('terminal clipboard', () => {
+  it('normalizes mixed line endings, preserving empty rows, internal tabs and standalone CR', () => {
+    const text = 'a  \tb \t \r\nc   \n \n🧪 \rtest\r\n\r\nlast \t';
+    expect(formatCopiedText(text, true)).toBe('a  \tb\r\nc\r\n\r\n🧪 \rtest\r\n\r\nlast');
+    expect(formatCopiedText(text, false)).toBe(text.replace(/\r?\n/g, '\r\n'));
+    expect(formatCopiedText('   ', true)).toBe('');
+    expect(formatCopiedText('\r\n\n', true)).toBe('\r\n\r\n');
+  });
+
+  it('trims Windows selections and only clears a selection after a successful explicit copy', async () => {
+    const pane = manager.ensure('p');
+    const writeText = vi.fn().mockRejectedValueOnce(new Error('busy')).mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    vi.spyOn(pane.term, 'hasSelection').mockReturnValue(true);
+    vi.spyOn(pane.term, 'getSelection').mockReturnValue('first   \r\nsecond\t \r\nthird  ');
+    const clear = vi.spyOn(pane.term, 'clearSelection');
+    expect(await manager.copySelection('p')).toBe(false);
+    expect(await manager.copySelection('p', false)).toBe(true);
+    expect(clear).not.toHaveBeenCalled();
+    expect(await manager.copySelection('p')).toBe(true);
+    expect(writeText).toHaveBeenLastCalledWith('first\r\nsecond\r\nthird');
+    expect(clear).toHaveBeenCalledOnce();
+  });
+
+  it('joins wrapped output, keeps internal blank rows and strips trailing blank rows', async () => {
+    const osc = (value: string) => '\x1b]633;' + value + '\x07';
+    const pane = manager.ensure('p');
+    pane.term.resize(12, 10);
+    await new Promise<void>((done) => pane.term.write(
+      osc('A') + osc('E;wrap') + '\r\n' + osc('C') + '0123456789ABCDEF\r\n\r\nsecond\r\n\r\n\r\n' + osc('D;0') + osc('A'),
+      done,
+    ));
+    expect(manager.outputOf('p')).toBe('0123456789ABCDEF\n\nsecond');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    expect(await manager.copyLastOutput('p')).toBe(true);
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('0123456789ABCDEF\r\n\r\nsecond');
+  });
+
+  it('retains bracketed paste, confirmation, cancellation and single-line submit behavior', async () => {
+    const settings = createDefaultSettings();
+    settings.terminal.warnLargePasteBytes = 4;
+    settings.terminal.warnMultilinePaste = true;
+    const confirmPaste = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce('ok\n');
+    manager.init({ settings, windowsBuild: 26100, hooks: { confirmPaste } as unknown as ManagerHooks });
+    const pane = manager.ensure('p');
+    const paste = vi.spyOn(pane.term, 'paste').mockImplementation(() => {});
+    vi.spyOn(pane.term, 'focus').mockImplementation(() => {});
+    await manager.paste('p', '📦\x1b\nb');
+    expect(confirmPaste).toHaveBeenLastCalledWith('p', '📦\nb', 'both');
+    expect(paste).not.toHaveBeenCalled();
+    await new Promise<void>((done) => pane.term.write('\x1b[?2004h', done));
+    await manager.paste('p', '📦\nb');
+    expect(confirmPaste).toHaveBeenLastCalledWith('p', '📦\nb', 'large');
+    expect(paste).toHaveBeenLastCalledWith('ok');
+    await manager.paste('p', 'a\nb\n');
+    expect(paste).toHaveBeenLastCalledWith('a\nb\n');
+    expect(confirmPaste).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('shell launch ownership', () => {

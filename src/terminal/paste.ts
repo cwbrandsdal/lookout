@@ -17,6 +17,21 @@ export function preparePaste(text: string, autoSubmitSingleLinePaste: boolean): 
   return trimmed.includes('\n') || trimmed.includes('\r') ? text : trimmed;
 }
 
+/** Ignore complete trailing LF / CRLF pairs only. A lone CR still warrants a warning. */
+export function isMultilinePaste(text: string): boolean {
+  let end = text.length;
+  while (end > 0 && text[end - 1] === '\n') {
+    end--;
+    if (text[end - 1] === '\r') end--;
+  }
+  return /[\r\n]/.test(text.slice(0, end));
+}
+
+/** A UTF-16 code unit accounts for one to three UTF-8 bytes, even for lone surrogates. */
+export function exceedsPasteLimit(text: string, limit: number): boolean {
+  return limit > 0 && (text.length > limit || (3 * text.length > limit && byteLength(text) > limit));
+}
+
 /** Count UTF-8 bytes without allocating a second full copy of a large paste. */
 export function byteLength(text: string): number {
   const encoder = new TextEncoder();
