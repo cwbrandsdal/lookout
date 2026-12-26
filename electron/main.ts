@@ -42,6 +42,7 @@ import type {
   WindowAction,
 } from '../src/shared/ipc';
 import type { LookoutSettings } from '../src/shared/settings';
+import type { SettingsDelta, SettingsSnapshot, SettingsUpdate } from '../src/shared/settings-update';
 import { paneLeaf, splitPane as splitLayoutPane } from '../src/shared/layout';
 import { newId, type LayoutNode, type PaneSpec, type TabSpec, type WindowSpec, type WorkspaceTemplate } from '../src/shared/session';
 
@@ -186,10 +187,10 @@ async function bootstrap(): Promise<void> {
   });
 
   registerIpc();
-  settingsStore.onChange((change) => applySettings(change.settings, change.previous, change.warnings));
+  settingsStore.onChange((change) => applySettings(change.settings, change.previous, change.warnings, change.delta));
   settingsStore.onError((error) => {
     const message = error.kind === 'parse' ? `settings.json has a syntax error; keeping the last good settings. ${error.message}` : error.message;
-    broadcast('lookout:settings', settings(), [message, ...(error.details ?? [])]);
+    broadcast('lookout:settings', { ...settingsSnapshot(), warnings: [message, ...(error.details ?? [])] });
   });
   nativeTheme.on('updated', () => {
     if (settings().appTheme === 'system') windows.applyTheme(settings());
@@ -324,10 +325,15 @@ async function handleWindowClosed(managed: ManagedWindow, last: boolean): Promis
 // Settings side effects
 // ---------------------------------------------------------------------------
 
-function applySettings(next: LookoutSettings, previous?: LookoutSettings, warnings: string[] = []): void {
+function settingsSnapshot(): SettingsSnapshot {
+  return { revision: settingsStore.revision, settings: settings(), warnings: lastSettingsWarnings };
+}
+
+function applySettings(next: LookoutSettings, previous?: LookoutSettings, warnings: string[] = [], delta?: SettingsDelta): void {
   if (previous) {
     lastSettingsWarnings = warnings;
-    broadcast('lookout:settings', next, lastSettingsWarnings);
+    const update: SettingsUpdate = delta ? { revision: settingsStore.revision, delta, warnings } : settingsSnapshot();
+    broadcast('lookout:settings', update);
     if (previous.terminal.scrollback !== next.terminal.scrollback) host.setScrollback(next.terminal.scrollback);
     if (previous.terminal.unicodeVersion !== next.terminal.unicodeVersion) host.setUnicodeVersion(next.terminal.unicodeVersion);
   }
@@ -609,8 +615,11 @@ function senderWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent
 
 function broadcast(channel: string, ...args: unknown[]): void {
   for (const managed of windows?.all() ?? []) {
-    if (!managed.win.isDestroyed()) {
+    try {
+      if (managed.win.isDestroyed() || managed.win.webContents.isDestroyed()) continue;
       managed.win.webContents.send(channel, ...args);
+    } catch {
+      // A closing renderer must not suppress updates to other windows.
     }
   }
 }
@@ -657,6 +666,7 @@ function registerIpc(): void {
       windowKind: managed.kind,
       window: managed.spec,
       settings: settings(),
+      settingsRevision: settingsStore.revision,
       settingsPath: settingsStore.path,
       settingsWarnings: lastSettingsWarnings,
       workspaces: state.workspaces,
@@ -791,6 +801,8 @@ function registerIpc(): void {
 
   // Settings
   ipcMain.handle('lookout:set-settings', (_event, next: LookoutSettings) => settingsStore.replace(next));
+  ipcMain.handle('lookout:get-settings', settingsSnapshot);
+  ipcMain.handle('lookout:patch-settings', (_event, patch: unknown, revision: number) => settingsStore.patch(patch, revision));
   ipcMain.on('lookout:open-settings-file', () => {
     void shell.openPath(settingsStore.path);
   });

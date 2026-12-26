@@ -1,12 +1,7 @@
 import { DEFAULT_WORD_SEPARATORS, SETTINGS_LIMITS } from '../../shared/settings-defaults';
-import type { LookoutSettings } from '../../shared/settings';
 import { useApp } from '../../state/store';
 import { Group, NumberField, Row, SelectField, Switch, TextField } from './controls';
 import { updateSettings } from './save';
-
-function save(mutate: (draft: LookoutSettings) => void): void {
-  void updateSettings(mutate);
-}
 
 export function TerminalSection() {
   const terminal = useApp((state) => state.settings.terminal);
@@ -25,7 +20,7 @@ export function TerminalSection() {
               value={terminal.scrollback}
               min={SETTINGS_LIMITS.scrollback.min}
               max={SETTINGS_LIMITS.scrollback.max}
-              onCommit={(value) => value !== undefined && updateSettings((draft) => { draft.terminal.scrollback = value; })}
+              onCommit={(value) => value !== undefined && updateSettings({ terminal: { scrollback: value } })}
             />
           )}
         </Row>
@@ -33,14 +28,14 @@ export function TerminalSection() {
 
       <Group section="terminal" title="Clipboard">
         <Row id="terminal.copyOnSelect">
-          {(id) => <Switch id={id} checked={terminal.copyOnSelect} onChange={(value) => save((draft) => { draft.terminal.copyOnSelect = value; })} />}
+          {(id) => <Switch id={id} checked={terminal.copyOnSelect} onChange={(value) => void updateSettings({ terminal: { copyOnSelect: value } })} />}
         </Row>
         <Row id="terminal.copyFormatting">
-          {(id) => <Switch id={id} checked={terminal.copyFormatting} onChange={(value) => save((draft) => { draft.terminal.copyFormatting = value; })} />}
+          {(id) => <Switch id={id} checked={terminal.copyFormatting} onChange={(value) => void updateSettings({ terminal: { copyFormatting: value } })} />}
         </Row>
         <Row id="terminal.trimTrailingWhitespace">
           {(id) => (
-            <Switch id={id} checked={terminal.trimTrailingWhitespace} onChange={(value) => save((draft) => { draft.terminal.trimTrailingWhitespace = value; })} />
+            <Switch id={id} checked={terminal.trimTrailingWhitespace} onChange={(value) => void updateSettings({ terminal: { trimTrailingWhitespace: value } })} />
           )}
         </Row>
         <Row id="terminal.rightClick">
@@ -53,18 +48,18 @@ export function TerminalSection() {
                 { value: 'copyPaste', label: 'Copy selection or paste' },
                 { value: 'menu', label: 'Open the context menu' },
               ]}
-              onChange={(value) => save((draft) => { draft.terminal.rightClick = value; })}
+              onChange={(value) => void updateSettings({ terminal: { rightClick: value } })}
             />
           )}
         </Row>
         <Row id="terminal.middleClickPaste">
-          {(id) => <Switch id={id} checked={terminal.middleClickPaste} onChange={(value) => save((draft) => { draft.terminal.middleClickPaste = value; })} />}
+          {(id) => <Switch id={id} checked={terminal.middleClickPaste} onChange={(value) => void updateSettings({ terminal: { middleClickPaste: value } })} />}
         </Row>
         <Row id="terminal.autoSubmitSingleLinePaste">
-          {(id) => <Switch id={id} checked={terminal.autoSubmitSingleLinePaste} onChange={(value) => save((draft) => { draft.terminal.autoSubmitSingleLinePaste = value; })} />}
+          {(id) => <Switch id={id} checked={terminal.autoSubmitSingleLinePaste} onChange={(value) => void updateSettings({ terminal: { autoSubmitSingleLinePaste: value } })} />}
         </Row>
         <Row id="terminal.warnMultilinePaste">
-          {(id) => <Switch id={id} checked={terminal.warnMultilinePaste} onChange={(value) => save((draft) => { draft.terminal.warnMultilinePaste = value; })} />}
+          {(id) => <Switch id={id} checked={terminal.warnMultilinePaste} onChange={(value) => void updateSettings({ terminal: { warnMultilinePaste: value } })} />}
         </Row>
         <Row id="terminal.warnLargePasteBytes">
           {(id) => (
@@ -77,7 +72,7 @@ export function TerminalSection() {
               value={terminal.warnLargePasteBytes}
               min={SETTINGS_LIMITS.warnLargePasteBytes.min}
               max={SETTINGS_LIMITS.warnLargePasteBytes.max}
-              onCommit={(value) => value !== undefined && updateSettings((draft) => { draft.terminal.warnLargePasteBytes = value; })}
+              onCommit={(value) => value !== undefined && updateSettings({ terminal: { warnLargePasteBytes: value } })}
             />
           )}
         </Row>
@@ -92,13 +87,13 @@ export function TerminalSection() {
                 mono
                 width={200}
                 value={terminal.wordSeparators}
-                onCommit={(value) => updateSettings((draft) => { draft.terminal.wordSeparators = value; })}
+                onCommit={(value) => updateSettings({ terminal: { wordSeparators: value } })}
               />
               {terminal.wordSeparators !== DEFAULT_WORD_SEPARATORS ? (
                 <button
                   type="button"
                   className="btn btn--ghost btn--sm"
-                  onClick={() => save((draft) => { draft.terminal.wordSeparators = DEFAULT_WORD_SEPARATORS; })}
+                  onClick={() => void updateSettings({ terminal: { wordSeparators: DEFAULT_WORD_SEPARATORS } })}
                 >
                   Reset
                 </button>
@@ -107,19 +102,19 @@ export function TerminalSection() {
           )}
         </Row>
         <Row id="terminal.linkRequiresCtrl">
-          {(id) => <Switch id={id} checked={terminal.linkRequiresCtrl} onChange={(value) => save((draft) => { draft.terminal.linkRequiresCtrl = value; })} />}
+          {(id) => <Switch id={id} checked={terminal.linkRequiresCtrl} onChange={(value) => void updateSettings({ terminal: { linkRequiresCtrl: value } })} />}
         </Row>
       </Group>
 
       <Group section="terminal" title="Bell">
         <Row id="terminal.bellSound">
-          {(id) => <Switch id={id} checked={terminal.bell.sound} onChange={(value) => save((draft) => { draft.terminal.bell.sound = value; })} />}
+          {(id) => <Switch id={id} checked={terminal.bell.sound} onChange={(value) => void updateSettings({ terminal: { bell: { sound: value } } })} />}
         </Row>
         <Row id="terminal.bellVisual">
-          {(id) => <Switch id={id} checked={terminal.bell.visual} onChange={(value) => save((draft) => { draft.terminal.bell.visual = value; })} />}
+          {(id) => <Switch id={id} checked={terminal.bell.visual} onChange={(value) => void updateSettings({ terminal: { bell: { visual: value } } })} />}
         </Row>
         <Row id="terminal.bellTaskbar">
-          {(id) => <Switch id={id} checked={terminal.bell.taskbar} onChange={(value) => save((draft) => { draft.terminal.bell.taskbar = value; })} />}
+          {(id) => <Switch id={id} checked={terminal.bell.taskbar} onChange={(value) => void updateSettings({ terminal: { bell: { taskbar: value } } })} />}
         </Row>
       </Group>
 
@@ -135,12 +130,12 @@ export function TerminalSection() {
                 { value: 'always', label: 'Always close' },
                 { value: 'never', label: 'Keep the pane open' },
               ]}
-              onChange={(value) => save((draft) => { draft.terminal.closeOnExit = value; })}
+              onChange={(value) => void updateSettings({ terminal: { closeOnExit: value } })}
             />
           )}
         </Row>
         <Row id="terminal.smoothScroll">
-          {(id) => <Switch id={id} checked={terminal.smoothScroll} onChange={(value) => save((draft) => { draft.terminal.smoothScroll = value; })} />}
+          {(id) => <Switch id={id} checked={terminal.smoothScroll} onChange={(value) => void updateSettings({ terminal: { smoothScroll: value } })} />}
         </Row>
       </Group>
     </>

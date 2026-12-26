@@ -13,7 +13,6 @@ import { fontAdvice, useInstalledFonts } from './fonts';
 import {
   duplicateProfile,
   formatEnvText,
-  moveItem,
   parseEnvText,
   PROFILE_TEMPLATES,
   profileFromTemplate,
@@ -26,12 +25,18 @@ import { useDebouncedCommit } from './use-debounced';
 
 const KIND_LABEL: Record<ProfileKind, string> = { detected: 'detected', imported: 'imported', user: 'user' };
 
-function patchProfile(id: string, mutate: (profile: ProfileDefinition, draft: LookoutSettings) => void): Promise<boolean> {
-  return updateSettings((draft) => {
-    const profile = draft.profiles.find((entry) => entry.id === id);
-    if (!profile) return false;
-    mutate(profile, draft);
+function patchProfile(id: string, mutate: (profile: ProfileDefinition) => void) {
+  return updateSettings(({ profiles }) => {
+    const index = profiles.findIndex((entry) => entry.id === id);
+    if (index < 0) return false;
+    const profile = structuredClone(profiles[index]);
+    mutate(profile);
+    return { profileEdit: { op: 'replace', index, profile } };
   });
+}
+
+function makeDefault(id: string): void {
+  void updateSettings(({ profiles }) => profiles.some((profile) => profile.id === id) && { defaultProfile: id });
 }
 
 function setOptional<K extends keyof ProfileDefinition>(profile: ProfileDefinition, key: K, value: ProfileDefinition[K] | undefined): void {
@@ -41,7 +46,7 @@ function setOptional<K extends keyof ProfileDefinition>(profile: ProfileDefiniti
 
 // ---- List -------------------------------------------------------------------------
 
-// Settings arrive as a fresh IPC copy on every save. Pass only what each row displays
+// Full imports can replace every profile. Pass only what each row displays
 // and read the full profile at action time, including any edits to hidden fields.
 interface ProfileRowProps extends Pick<ProfileDefinition, 'id' | 'name' | 'icon' | 'source' | 'hidden' | 'elevate'> {
   isDefault: boolean;
@@ -57,50 +62,50 @@ const ProfileRow = memo(function ProfileRow({
 }: ProfileRowProps) {
   const kind = profileKind(source);
   const move = (delta: number) =>
-    void updateSettings((draft) => {
-      const index = draft.profiles.findIndex((profile) => profile.id === id);
-      if (index < 0) return false;
-      draft.profiles = moveItem(draft.profiles, index, delta);
+    void updateSettings(({ profiles }) => {
+      const index = profiles.findIndex((profile) => profile.id === id);
+      const to = index + delta;
+      if (index < 0 || to < 0 || to >= profiles.length) return false;
+      return { profileEdit: { op: 'move', index, to } };
     });
 
   const duplicate = () => {
-    const { profiles } = getState().settings;
-    const profile = profiles.find((entry) => entry.id === id);
-    if (!profile) return;
-    const copy = duplicateProfile(profile, profiles.map((entry) => entry.id));
-    void updateSettings((draft) => {
-      const index = draft.profiles.findIndex((entry) => entry.id === id);
-      draft.profiles.splice(index < 0 ? draft.profiles.length : index + 1, 0, copy);
-    }).then((saved) => saved && onSelect(copy.id));
+    void updateSettings(({ profiles }) => {
+      const index = profiles.findIndex((entry) => entry.id === id);
+      if (index < 0) return false;
+      const profile = duplicateProfile(profiles[index], profiles.map((entry) => entry.id));
+      return { profileEdit: { op: 'insert', index: index + 1, profile } };
+    }).then((saved) => {
+      if (saved && saved.addedId) onSelect(saved.addedId);
+    });
   };
 
   const remove = () => {
-    const state = getState().settings;
-    const index = state.profiles.findIndex((entry) => entry.id === id);
-    const wasDefault = state.defaultProfile === id;
-    if (index < 0 || state.profiles.length <= 1) return;
-    const profile = state.profiles[index];
-    void updateSettings((draft) => {
-      // Another queued edit may already have removed this or the other profile.
-      if (draft.profiles.length <= 1 || !draft.profiles.some((entry) => entry.id === id)) return false;
-      draft.profiles = draft.profiles.filter((entry) => entry.id !== id);
-      if (draft.defaultProfile === id) {
-        draft.defaultProfile = (draft.profiles.find((entry) => !entry.hidden) ?? draft.profiles[0]).id;
-      }
+    let index: number;
+    let profile: ProfileDefinition;
+    let wasDefault: boolean;
+    void updateSettings(({ profiles, defaultProfile }) => {
+      index = profiles.findIndex((entry) => entry.id === id);
+      if (index < 0 || profiles.length <= 1) return false;
+      profile = profiles[index];
+      wasDefault = defaultProfile === id;
+      return { profileEdit: { op: 'remove', index } };
     }).then((saved) => {
-      if (!saved) return;
+      if (!saved || !saved.changed) return;
       onSelect(null);
+      const replacement = getState().settings.defaultProfile;
       pushToast({
         tone: 'info',
         title: `Deleted “${profile.name}”`,
         action: {
           label: 'Undo',
-          run: () =>
-            void updateSettings((draft) => {
-              if (draft.profiles.some((entry) => entry.id === id)) return false;
-              draft.profiles.splice(Math.min(index, draft.profiles.length), 0, profile);
-              if (wasDefault) draft.defaultProfile = id;
-            }),
+          run: () => void updateSettings(({ profiles, defaultProfile }) => {
+            if (profiles.some((entry) => entry.id.toLowerCase() === id.toLowerCase())) return false;
+            return {
+              profileEdit: { op: 'insert', index: Math.min(index, profiles.length), profile },
+              ...(wasDefault && defaultProfile === replacement && { defaultProfile: id }),
+            };
+          }),
         },
       });
     });
@@ -144,7 +149,7 @@ const ProfileRow = memo(function ProfileRow({
             className="icon-btn icon-btn--sm"
             aria-label={`Make ${name} the default profile`}
             title="Set as default"
-            onClick={() => void updateSettings((draft) => { draft.defaultProfile = id; })}
+            onClick={() => makeDefault(id)}
           >
             <Star size={13} />
           </button>
@@ -276,17 +281,21 @@ function AddProfile({ onAdded }: { onAdded: (id: string) => void }) {
   const template = PROFILE_TEMPLATES.find((entry) => entry.id === pending);
 
   const add = (id: ProfileTemplateId, text: string) => {
-    const result = profileFromTemplate(id, text, getState().settings.profiles.map((profile) => profile.id));
-    if ('error' in result) {
-      setError(result.error);
+    const check = profileFromTemplate(id, text, []);
+    if ('error' in check) {
+      setError(check.error);
       return;
     }
-    void updateSettings((draft) => { draft.profiles.push(result.profile); }).then((saved) => {
-      if (!saved) return;
+    void updateSettings(({ profiles }) => {
+      const result = profileFromTemplate(id, text, profiles.map((profile) => profile.id));
+      if ('error' in result) return false;
+      return { profileEdit: { op: 'insert', index: profiles.length, profile: result.profile } };
+    }).then((saved) => {
+      if (!saved || !saved.addedId) return;
       setPending(null);
       setInput('');
       setError(null);
-      onAdded(result.profile.id);
+      onAdded(saved.addedId);
     });
   };
 
@@ -565,7 +574,7 @@ function ProfileEditor({ profile, settings, isDefault }: ProfileEditorProps) {
         </Field>
         {!isDefault ? (
           <Field label="Default profile" description="Used for new tabs and the lookout command.">
-            <button type="button" className="btn btn--sm" onClick={() => void updateSettings((draft) => { draft.defaultProfile = id; })}>
+            <button type="button" className="btn btn--sm" onClick={() => makeDefault(id)}>
               Make default
             </button>
           </Field>

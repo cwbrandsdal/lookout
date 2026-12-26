@@ -1,6 +1,8 @@
 import type { SessionInfo } from '../shared/host-protocol';
+import type { SettingsUpdate } from '../shared/settings-update';
+import { catchUpSettings, receiveSettings } from './settings-sync';
 import { installWindowEffects } from './window-effects';
-import { DEFAULT_SIDEBAR_WIDTH, findTabOfPane, getState, patchRuntime, pushToast, setState, type TabRuntime } from './store';
+import { DEFAULT_SIDEBAR_WIDTH, findTabOfPane, getState, patchRuntime, pushToast, setState, useApp, type TabRuntime } from './store';
 import {
   broadcastTargets,
   closePane,
@@ -40,13 +42,8 @@ export async function boot(): Promise<void> {
   const queuedActions: Parameters<typeof handleWindowAction>[0][] = [];
   let actionsReady = false;
   bridge.onAction((action) => (actionsReady ? handleWindowAction(action) : queuedActions.push(action)));
-  bridge.onSettings((settings, warnings) => {
-    setState({ settings, settingsWarnings: warnings });
-    terminals.applySettings(settings, (paneId) => {
-      const tab = findTabOfPane(paneId);
-      return tab ? findProfile(tab.panes[paneId].profileId) : undefined;
-    });
-  });
+  let earlySettings: SettingsUpdate[] | undefined = [];
+  bridge.onSettings((update) => earlySettings ? earlySettings.push(update) : receiveSettings(update));
   bridge.onWorkspaces((workspaces) => setState({ workspaces }));
   bridge.onRecentDirectories((recentDirectories) => setState({ recentDirectories }));
   bridge.onWindowFlags((flags) => {
@@ -101,6 +98,7 @@ export async function boot(): Promise<void> {
     windowsBuild: payload.windowsBuild,
     settingsPath: payload.settingsPath,
     settings: payload.settings,
+    settingsRevision: payload.settingsRevision,
     settingsWarnings: payload.settingsWarnings,
     workspaces: payload.workspaces,
     recentDirectories: payload.recentDirectories,
@@ -112,8 +110,20 @@ export async function boot(): Promise<void> {
     activeTabId: payload.window.activeTabId && tabs.some((tab) => tab.id === payload.window.activeTabId) ? payload.window.activeTabId : (tabs[0]?.id ?? null),
   });
 
+  for (const update of earlySettings) {
+    if ('delta' in update && update.revision > getState().settingsRevision + 1) {
+      try {
+        await catchUpSettings(update.revision);
+      } catch {
+        setState({ bootError: 'Could not refresh settings during startup.' });
+        return;
+      }
+    }
+    receiveSettings(update);
+  }
+  earlySettings = undefined;
   terminals.init({
-    settings: payload.settings,
+    settings: getState().settings,
     windowsBuild: payload.windowsBuild,
     hooks: {
       closePane: (paneId) => closePane(paneId, { force: true }),
@@ -126,6 +136,14 @@ export async function boot(): Promise<void> {
       onCommandFinished: commandFinished,
       showLinkHint: (text, x, y) => window.dispatchEvent(new CustomEvent('lookout:link-hint', { detail: { text, x, y } })),
     },
+  });
+
+  useApp.subscribe((state, previous) => {
+    if (state.settings === previous.settings) return;
+    terminals.applySettings(state.settings, (paneId) => {
+      const tab = findTabOfPane(paneId);
+      return tab ? findProfile(tab.panes[paneId].profileId) : undefined;
+    });
   });
 
   // Keep transfer ownership and queued actions in main until this renderer
@@ -184,8 +202,9 @@ export async function boot(): Promise<void> {
     }
     pushToast({ tone: 'success', title: 'Lookout is set up', body: details.join('\n') || undefined, timeoutMs: 12000 });
   }
-  if (payload.settingsWarnings.length) {
-    pushToast({ tone: 'error', title: 'Some settings were ignored', body: payload.settingsWarnings.slice(0, 3).join('\n'), timeoutMs: 10000 });
+  const { settingsWarnings } = getState();
+  if (settingsWarnings.length) {
+    pushToast({ tone: 'error', title: 'Some settings were ignored', body: settingsWarnings.slice(0, 3).join('\n'), timeoutMs: 10000 });
   }
 
   void bridge.getUpdateState().then((update) => setState({ update }));

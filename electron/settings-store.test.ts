@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { LookoutSettings } from '../src/shared/settings';
 import { createDefaultSettings } from '../src/shared/settings-defaults';
+import { applySettingsDelta } from '../src/shared/settings-update';
 import { SettingsStore, type SettingsChange, type SettingsError } from './settings-store';
 
 let dir: string;
@@ -27,6 +28,91 @@ beforeEach(async () => {
 afterEach(async () => {
   for (const store of stores.splice(0)) store.dispose();
   await rm(dir, { recursive: true, force: true });
+});
+
+describe('revisioned Settings edits', () => {
+  it('checks the revision inside the queue and returns the assigned profile id', async () => {
+    const store = await open(undefined, false);
+    const changes: SettingsChange[] = [];
+    store.onChange((change) => changes.push(change));
+    const first = store.patch({ font: { size: 16 } }, 0);
+    const second = store.patch({ terminal: { bell: { sound: true } } }, 0);
+    expect(await first).toMatchObject({ stale: false, changed: true, revision: 1 });
+    expect(await second).toEqual({ stale: true, revision: 1 });
+    expect(store.get().terminal.bell.sound).toBe(false);
+    await store.patch({ terminal: { bell: { sound: true } } }, 1);
+    const add = await store.patch({ profileEdit: { op: 'insert', index: 0, profile: store.get().profiles[0] } }, 2);
+    expect(add).toMatchObject({ addedId: 'pwsh-2', revision: 3 });
+    expect(store.get().profiles[0].id).toBe('pwsh-2');
+    expect(changes).toHaveLength(3);
+    expect(Object.keys(changes[0].delta!)).toEqual(['font']);
+    for (const change of changes) {
+      expect(applySettingsDelta(change.previous, structuredClone(change.delta!))).toEqual(change.settings);
+    }
+    expect(JSON.parse(await readFile(store.path, 'utf8'))).toEqual(store.get());
+    expect(JSON.parse(await readFile(store.path + '.bak', 'utf8'))).toEqual(changes[1].settings);
+  });
+
+  it('does not apply stale indexes over reordered profiles or a full import', async () => {
+    const store = await open(undefined, false);
+    const imported = store.update((draft) => { draft.profiles.reverse(); });
+    const remove = store.patch({ profileEdit: { op: 'remove', index: 0 } }, 0);
+    await imported;
+    expect(await remove).toEqual({ stale: true, revision: 1 });
+    expect(store.get().profiles.map((p) => p.id)).toEqual(['cmd', 'windows-powershell', 'pwsh']);
+    await store.replace({ gitStatus: false });
+    expect(store.revision).toBe(2);
+    expect(await store.patch({ gitStatus: true }, 1)).toEqual({ stale: true, revision: 2 });
+    expect(store.get().gitStatus).toBe(false);
+  });
+
+  it('leaves comments and timestamps alone on a clamped no-op', async () => {
+    const original = '// my comment\n{"font":{"size":72}}';
+    await writeFile(join(dir, 'settings.json'), original);
+    const store = await open(undefined, false);
+    const changed = vi.fn();
+    store.onChange(changed);
+    expect(await store.patch({ font: { size: 99 } }, 0)).toMatchObject({
+      stale: false, revision: 0, changed: false, warnings: [expect.stringContaining('font.size')],
+    });
+    expect(changed).not.toHaveBeenCalled();
+    expect(await readFile(store.path, 'utf8')).toBe(original);
+    expect(await readdir(dir)).toEqual(['settings.json']);
+  });
+
+  it('rebases around a file edit before the watcher fires and preserves the last good JSONC', async () => {
+    const store = await open(undefined, false);
+    const external = '// outside edit\n{"font":{"size":24}}';
+    await writeFile(store.path, external);
+    const edit = { gitStatus: false };
+    expect(await store.patch(edit, 0)).toEqual({ stale: true, revision: 1 });
+    expect(await readFile(store.path, 'utf8')).toBe(external);
+    expect(await store.patch(edit, 1)).toMatchObject({ changed: true, revision: 2 });
+    expect(store.get().font.size).toBe(24);
+    expect(store.get().gitStatus).toBe(false);
+    expect(await readFile(store.path + '.bak', 'utf8')).toBe(external);
+    await writeFile(store.path, '[]');
+    expect(await store.patch({ gitStatus: true }, 2)).toEqual({ stale: true, revision: 2 });
+    expect(await store.patch({ gitStatus: true }, 2)).toMatchObject({ changed: true, revision: 3 });
+    expect(await readFile(store.path + '.bak', 'utf8')).toBe(external);
+    const files = await readdir(dir);
+    expect(files.some((file) => file.includes('.tmp-'))).toBe(false);
+    expect(await readFile(join(dir, files.find((file) => file.includes('corrupt'))!), 'utf8')).toBe('[]');
+  });
+
+  it('advances once for a watched edit and does not change revision on parse errors or repairs', async () => {
+    const store = await open();
+    const errors: SettingsError[] = [];
+    store.onError((error) => errors.push(error));
+    await writeFile(store.path, '{"font":{"size":15}}');
+    await vi.waitFor(() => expect(store.revision).toBe(1));
+    await writeFile(store.path, 'incomplete');
+    await vi.waitFor(() => expect(errors.some((error) => error.kind === 'parse')).toBe(true));
+    expect(await store.patch({ font: { size: 15 } }, 1)).toMatchObject({ changed: false, revision: 1 });
+    expect(JSON.parse(await readFile(store.path, 'utf8'))).toEqual(store.get());
+    const saved = (await readdir(dir)).find((file) => file.includes('corrupt'));
+    expect(await readFile(join(dir, saved!), 'utf8')).toBe('incomplete');
+  });
 });
 
 describe('SettingsStore.open', () => {

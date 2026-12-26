@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { readJsonWithBackup, writeFileAtomic } from './atomic-file';
+import { FileChangedError, readJsonWithBackup, writeFileAtomic } from './atomic-file';
 import { parseJsonc } from './profiles/jsonc';
 
 let dir: string;
@@ -52,6 +52,21 @@ describe('writeFileAtomic', () => {
       hook.mockRestore();
     }
     expect(await readFile(path, 'utf8')).toBe('{"v":3}');
+    expect(await readFile(path + '.bak', 'utf8')).toBe('{"v":2}');
+  });
+
+  it('abandons an optimistic write on conflict and leaves the queue, primary and backup intact', async () => {
+    const path = join(dir, 'settings.json');
+    await writeFile(path, '{"v":1}');
+    await writeFileAtomic(path, '{"v":2}');
+    const check = vi.fn(() => false);
+    await expect(writeFileAtomic(path, '{"v":3}', { isCurrent: check })).rejects.toThrow(FileChangedError);
+    expect(check).toHaveBeenCalledExactlyOnceWith('{"v":2}');
+    expect(await readFile(path, 'utf8')).toBe('{"v":2}');
+    expect(await readFile(path + '.bak', 'utf8')).toBe('{"v":1}');
+    expect((await readdir(dir)).sort()).toEqual(['settings.json', 'settings.json.bak']);
+    await writeFileAtomic(path, '{"v":4}', { isCurrent: (text) => text === '{"v":2}' });
+    expect(await readFile(path, 'utf8')).toBe('{"v":4}');
     expect(await readFile(path + '.bak', 'utf8')).toBe('{"v":2}');
   });
 

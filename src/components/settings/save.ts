@@ -1,28 +1,36 @@
 import type { LookoutSettings } from '../../shared/settings';
+import type { SettingsPatch, SettingsReply } from '../../shared/settings-update';
+import { catchUpSettings } from '../../state/settings-sync';
 import { getState, pushToast } from '../../state/store';
 import { bridge } from './bridge';
+
+type DirectEdit = Omit<SettingsPatch, 'profileEdit' | 'snippets' | 'keybindings' | 'schemes'>;
+type Edit = DirectEdit | ((current: Readonly<LookoutSettings>) => SettingsPatch | false);
+type Saved = Extract<SettingsReply, { stale: false }>;
 
 let queue: Promise<unknown> = Promise.resolve();
 
 /**
- * Applies `mutate` to a copy of the current settings and saves the result.
- *
- * Saves are serialized and each one copies the store at run time (main broadcasts the
- * saved settings before `setSettings` resolves), so quick successive edits never
- * overwrite each other. Return `false` from `mutate` to skip the save.
+ * Serialize local edits. Rebuild collection changes from the latest revision when
+ * another window, a file reload or auto-detection won the race. Only explicitly
+ * rejected edits can be retried, never an ambiguous IPC failure.
  */
-export function updateSettings(mutate: (draft: LookoutSettings) => void | boolean): Promise<boolean> {
-  const run = async (): Promise<boolean> => {
-    const draft = structuredClone(getState().settings);
-    if (mutate(draft) === false) {
-      return false;
-    }
+export function updateSettings(edit: Edit): Promise<Saved | false> {
+  const run = async (): Promise<Saved | false> => {
     try {
-      const { warnings } = await bridge().setSettings(draft);
-      if (warnings.length) {
-        pushToast({ tone: 'info', title: 'Setting adjusted', body: warnings.slice(0, 3).join('\n') });
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const { settings, settingsRevision } = getState();
+        const patch = typeof edit === 'function' ? edit(settings) : edit;
+        if (!patch) return false;
+        const reply = await bridge().patchSettings(patch, settingsRevision);
+        await catchUpSettings(reply.revision);
+        if (reply.stale) continue;
+        if (reply.warnings.length) {
+          pushToast({ tone: 'info', title: 'Setting adjusted', body: reply.warnings.slice(0, 3).join('\n') });
+        }
+        return reply;
       }
-      return true;
+      throw new Error('Settings are changing in another window. Please retry your edit.');
     } catch (error) {
       pushToast({ tone: 'error', title: 'Could not save settings', body: error instanceof Error ? error.message : String(error) });
       return false;

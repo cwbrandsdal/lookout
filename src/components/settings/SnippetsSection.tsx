@@ -2,36 +2,44 @@ import { CornerDownLeft, Pencil, Plus, Trash2 } from 'lucide-react';
 import { memo, useState, type FormEvent } from 'react';
 
 import type { Snippet } from '../../shared/settings';
-import { getState, pushToast, useApp } from '../../state/store';
+import { pushToast, useApp } from '../../state/store';
 import { Field, Group, Switch, TextField } from './controls';
 import { cx } from './filter';
 import { slugify, uniqueId } from './helpers';
 import { updateSettings } from './save';
 
-function patchSnippet(id: string, mutate: (snippet: Snippet) => void): Promise<boolean> {
-  return updateSettings((draft) => {
-    const snippet = draft.snippets.find((entry) => entry.id === id);
-    if (!snippet) return false;
-    mutate(snippet);
+function patchSnippet(id: string, mutate: (snippet: Snippet) => void) {
+  return updateSettings(({ snippets }) => {
+    const index = snippets.findIndex((snippet) => snippet.id === id);
+    if (index < 0) return false;
+    const next = snippets.slice();
+    next[index] = { ...snippets[index] };
+    mutate(next[index]);
+    return { snippets: next };
   });
 }
 
-function removeSnippet(snippet: Snippet): void {
-  const index = getState().settings.snippets.findIndex((entry) => entry.id === snippet.id);
-  void updateSettings((draft) => {
-    draft.snippets = draft.snippets.filter((entry) => entry.id !== snippet.id);
+function removeSnippet({ id }: Snippet): void {
+  let index: number;
+  let snippet: Snippet;
+  void updateSettings(({ snippets }) => {
+    index = snippets.findIndex((entry) => entry.id === id);
+    if (index < 0) return false;
+    snippet = snippets[index];
+    return { snippets: snippets.filter((entry) => entry.id !== id) };
   }).then((saved) => {
-    if (!saved) return;
+    if (!saved || !saved.changed) return;
     pushToast({
       tone: 'info',
       title: `Deleted “${snippet.name}”`,
       action: {
         label: 'Undo',
-        run: () =>
-          void updateSettings((draft) => {
-            if (draft.snippets.some((entry) => entry.id === snippet.id)) return false;
-            draft.snippets.splice(Math.max(0, Math.min(index, draft.snippets.length)), 0, snippet);
-          }),
+        run: () => void updateSettings(({ snippets }) => {
+          if (snippets.some((entry) => entry.id.toLowerCase() === id.toLowerCase())) return false;
+          const next = snippets.slice();
+          next.splice(index, 0, snippet);
+          return { snippets: next };
+        }),
       },
     });
   });
@@ -166,13 +174,10 @@ function NewSnippet({ onDone }: { onDone: () => void }) {
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (!valid) return;
-    const snippet: Snippet = {
-      id: uniqueId(slugify(name) || 'snippet', getState().settings.snippets.map((entry) => entry.id)),
-      name: name.trim(),
-      command,
-      run,
-    };
-    void updateSettings((draft) => { draft.snippets.push(snippet); }).then((saved) => saved && onDone());
+    void updateSettings(({ snippets }) => {
+      const id = uniqueId(slugify(name) || 'snippet', snippets.map((entry) => entry.id));
+      return { snippets: [...snippets, { id, name: name.trim(), command, run }] };
+    }).then((saved) => saved && saved.changed && onDone());
   };
 
   return (

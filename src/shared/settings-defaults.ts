@@ -3,6 +3,7 @@
 
 import { findScheme } from './color-schemes';
 import { isCommandId } from './commands';
+import { editProfiles, type ProfileEdit, type SettingsDelta } from './settings-update';
 import { DARK_THEMES, DEFAULT_DARK_THEME } from './themes';
 import type {
   BellSettings,
@@ -560,54 +561,65 @@ function sanitizeNotifications(input: Obj, base: NotificationSettings, reader: R
   };
 }
 
-function sanitizeInto(input: unknown, base: LookoutSettings, reader: Reader): LookoutSettings {
+function sanitizeInto(input: unknown, base: LookoutSettings, reader: Reader, patch = false): LookoutSettings {
   if (input !== undefined && input !== null && !isObj(input)) reader.warn(`settings: expected an object, got ${describe(input)}; using defaults.`);
   const root = isObj(input) ? input : {};
 
   const profileIds = new Set<string>();
-  let profiles = sanitizeList(root.profiles, 'profiles', base.profiles, reader, (value, index) => sanitizeProfile(value, index, profileIds, reader));
+  // Patches operate on an already sanitized, immutable base. Only full loads
+  // and imports accept a replacement profiles array.
+  let profiles = patch ? base.profiles
+    : sanitizeList(root.profiles, 'profiles', base.profiles, reader, (value, index) => sanitizeProfile(value, index, profileIds, reader));
   if (!profiles.length) {
     if (Array.isArray(root.profiles)) reader.warn('profiles: no usable profiles; the built-in fallback profiles were restored.');
     profiles = base.profiles.length ? structuredClone(base.profiles) : createFallbackProfiles();
   }
 
-  const schemesByName = new Map<string, ColorScheme>();
-  for (const scheme of sanitizeList(root.schemes, 'schemes', base.schemes, reader, (value, index) => sanitizeScheme(value, index, reader))) {
-    const key = scheme.name.toLowerCase();
-    if (schemesByName.has(key)) reader.warn(`schemes: "${scheme.name}" is defined more than once; the last definition is used.`);
-    schemesByName.delete(key);
-    schemesByName.set(key, scheme);
+  let schemes = base.schemes;
+  if (!patch || root.schemes !== undefined) {
+    const schemesByName = new Map<string, ColorScheme>();
+    for (const scheme of sanitizeList(root.schemes, 'schemes', base.schemes, reader, (value, index) => sanitizeScheme(value, index, reader))) {
+      const key = scheme.name.toLowerCase();
+      if (schemesByName.has(key)) reader.warn(`schemes: "${scheme.name}" is defined more than once; the last definition is used.`);
+      schemesByName.delete(key);
+      schemesByName.set(key, scheme);
+    }
+    schemes = [...schemesByName.values()];
   }
-  const schemes = [...schemesByName.values()];
 
   let colorScheme = reader.str(root, 'colorScheme', base.colorScheme, 'settings');
-  if (!findScheme(colorScheme, schemes)) {
+  if ((!patch || schemes !== base.schemes || colorScheme !== base.colorScheme) && !findScheme(colorScheme, schemes)) {
     const fallback = findScheme(base.colorScheme, schemes) ? base.colorScheme : DEFAULT_COLOR_SCHEME;
     reader.warn(`colorScheme: "${colorScheme}" is not a known color scheme; using "${fallback}".`);
     colorScheme = fallback;
   }
 
   // Later bindings for the same chord win.
-  const keybindings = new Map<string, KeybindingEntry>();
-  for (const entry of sanitizeList(root.keybindings, 'keybindings', base.keybindings, reader, (value, index) => sanitizeKeybinding(value, index, reader))) {
-    keybindings.delete(entry.keys);
-    keybindings.set(entry.keys, entry);
+  let keybindings = base.keybindings;
+  if (!patch || root.keybindings !== undefined) {
+    const byKey = new Map<string, KeybindingEntry>();
+    for (const entry of sanitizeList(root.keybindings, 'keybindings', base.keybindings, reader, (value, index) => sanitizeKeybinding(value, index, reader))) {
+      byKey.delete(entry.keys);
+      byKey.set(entry.keys, entry);
+    }
+    keybindings = [...byKey.values()];
   }
 
   const snippetIds = new Set<string>();
-  const snippets = sanitizeList(root.snippets, 'snippets', base.snippets, reader, (value, index) => sanitizeSnippet(value, index, snippetIds, reader));
+  const snippets = patch && root.snippets === undefined ? base.snippets
+    : sanitizeList(root.snippets, 'snippets', base.snippets, reader, (value, index) => sanitizeSnippet(value, index, snippetIds, reader));
   const requestedDefault = reader.str(root, 'defaultProfile', base.defaultProfile, 'settings');
 
   return {
     version: 2,
-    defaultProfile: chooseDefaultProfile(requestedDefault, profiles, reader),
+    defaultProfile: patch && requestedDefault === base.defaultProfile ? base.defaultProfile : chooseDefaultProfile(requestedDefault, profiles, reader),
     profiles,
     font: sanitizeFont(root.font, base.font, 'font', reader),
     colorScheme,
     schemes,
     appTheme: reader.oneOf(root, 'appTheme', ['system', 'dark', 'light'] as const, base.appTheme, 'settings'),
     darkTheme: reader.oneOf(root, 'darkTheme', DARK_THEMES, base.darkTheme, 'settings'),
-    keybindings: [...keybindings.values()],
+    keybindings,
     snippets,
     terminal: sanitizeTerminal(reader.obj(root, 'terminal', 'settings'), base.terminal, reader),
     window: sanitizeWindow(reader.obj(root, 'window', 'settings'), base.window, reader),
@@ -634,5 +646,64 @@ export function sanitizeSettings(input: unknown, base: LookoutSettings = createD
     } catch {
       return { settings: createDefaultSettings(), warnings };
     }
+  }
+}
+
+function sanitizeProfileEdit(edit: unknown, profiles: ProfileDefinition[], reader: Reader): ProfileEdit | undefined {
+  if (!isObj(edit)) throw new Error('Invalid profile edit.');
+  const { op, index, to } = edit;
+  if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index >= profiles.length + (op === 'insert' ? 1 : 0)) {
+    throw new Error('Invalid profile index.');
+  }
+  if (op === 'remove') {
+    if (profiles.length === 1) throw new Error('Cannot remove the last profile.');
+    return { op, index };
+  }
+  if (op === 'move') {
+    if (typeof to !== 'number' || !Number.isInteger(to) || to < 0 || to >= profiles.length) throw new Error('Invalid move target.');
+    return to === index ? undefined : { op, index, to };
+  }
+  if ((op !== 'insert' && op !== 'replace') || !isObj(edit.profile)) throw new Error('Invalid profile operation.');
+  const inserting = op === 'insert';
+  const input = inserting ? edit.profile : { ...edit.profile, id: profiles[index].id };
+  const used = new Set(inserting ? profiles.map((entry) => entry.id.toLowerCase()) : []);
+  const profile = sanitizeProfile(input, index, used, reader);
+  if (!profile) throw new Error('The profile needs a name and a command line.');
+  if (!inserting && JSON.stringify(profile) === JSON.stringify(profiles[index])) return;
+  return { op, index, profile };
+}
+
+/** Apply a revision-checked edit. Never copy, scan or validate unrelated collections. */
+export function sanitizeSettingsPatch(input: unknown, current: LookoutSettings) {
+  const warnings: string[] = [];
+  const reader = new Reader(warnings);
+  const delta: SettingsDelta = {};
+  try {
+    if (!isObj(input)) throw new Error('Invalid settings edit.');
+    const base = { ...current };
+    if (input.profileEdit !== undefined) {
+      const edit = sanitizeProfileEdit(input.profileEdit, current.profiles, reader);
+      if (edit) {
+        delta.profileEdit = edit;
+        base.profiles = editProfiles(current.profiles, edit);
+        if (edit.op === 'remove' && current.profiles[edit.index].id === current.defaultProfile) {
+          base.defaultProfile = (base.profiles.find((profile) => !profile.hidden) ?? base.profiles[0]).id;
+        }
+      }
+    }
+    const settings = sanitizeInto(input, base, reader, true);
+    for (const key of Object.keys(settings) as Array<keyof LookoutSettings>) {
+      if (key === 'profiles' || key === 'version' || settings[key] === current[key]) continue;
+      if (JSON.stringify(settings[key]) === JSON.stringify(current[key])) {
+        Object.assign(settings, { [key]: current[key] });
+      } else {
+        Object.assign(delta, { [key]: settings[key] });
+      }
+    }
+    return { settings: Object.keys(delta).length ? settings : current, warnings, delta };
+  } catch (error) {
+    warnings.length = 0;
+    warnings.push(error instanceof Error ? error.message : String(error));
+    return { settings: current, warnings, delta: {} as SettingsDelta };
   }
 }

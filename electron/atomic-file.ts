@@ -27,7 +27,11 @@ export interface WriteFileAtomicOptions {
    * parse (comments allowed).
    */
   isGood?: (current: string) => boolean;
+  /** Reject a stale edit using the contents already read for backup. */
+  isCurrent?: (current: string) => boolean;
 }
+
+export class FileChangedError extends Error {}
 
 function errorCode(error: unknown): string | undefined {
   return error && typeof error === 'object' && 'code' in error ? String((error as { code: unknown }).code) : undefined;
@@ -123,10 +127,18 @@ async function writeTempFile(targetPath: string, data: string | Uint8Array): Pro
 }
 
 /** Prepares an independent fsynced temp backup of the current file if it passes `isGood`. */
-async function prepareBackup(path: string, isGood: (current: string) => boolean): Promise<string | null> {
+async function prepareBackup(path: string, options: WriteFileAtomicOptions): Promise<string | null> {
+  let current: Buffer;
   try {
-    const current = await withRetry(() => readFile(path));
-    if (!isGood(current.toString('utf8'))) return null;
+    current = await withRetry(() => readFile(path));
+  } catch (error) {
+    if (options.isCurrent && errorCode(error) !== 'ENOENT') throw error;
+    return null;
+  }
+  const text = current.toString('utf8');
+  if (options.isCurrent && !options.isCurrent(text)) throw new FileChangedError('The file changed during the save.');
+  try {
+    if (!(options.isGood ?? defaultIsGood(path))(text)) return null;
     return await writeTempFile(`${path}.bak`, current);
   } catch {
     return null; // Best effort: missing, unreadable or failed backup must not block the save.
@@ -134,17 +146,16 @@ async function prepareBackup(path: string, isGood: (current: string) => boolean)
 }
 
 export async function writeFileAtomic(path: string, data: string | Uint8Array, options: WriteFileAtomicOptions = {}): Promise<void> {
-  const backup = options.backup ?? true;
-  const isGood = backup ? (options.isGood ?? defaultIsGood(path)) : undefined;
+  if (options.backup === false && options.isCurrent) throw new Error('Checking current contents requires a backup read.');
   await enqueueForPath(pathKey(path), async () => {
     const tmp = await writeTempFile(path, data);
-    // An editor can replace settings.json while the temp file is syncing.
-    // Back up the version on disk after that potentially long wait.
-    const bakTmp = isGood ? await prepareBackup(path, isGood) : null;
-    if (bakTmp) {
-      await withRetry(() => rename(bakTmp, `${path}.bak`)).catch(() => unlink(bakTmp).catch(() => undefined));
-    }
     try {
+      // An editor can replace settings.json while the temp file is syncing.
+      // Back up the version on disk after that potentially long wait.
+      const bakTmp = options.backup === false ? null : await prepareBackup(path, options);
+      if (bakTmp) {
+        await withRetry(() => rename(bakTmp, `${path}.bak`)).catch(() => unlink(bakTmp).catch(() => undefined));
+      }
       await withRetry(() => rename(tmp, path));
     } catch (error) {
       await unlink(tmp).catch(() => undefined);

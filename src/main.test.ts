@@ -19,7 +19,7 @@ function fixture(resume: Pick<BootstrapPayload, 'resumeGeneration' | 'transferre
     window: {
       tabs: [{ id: 'tab', focusedPaneId: 'pane', panes: { pane: { id: 'pane', profileId: 'cmd' } } }],
     },
-    settings: createDefaultSettings(), settingsWarnings: [], restoredPaneIds: [],
+    settings: createDefaultSettings(), settingsRevision: 0, settingsWarnings: [], restoredPaneIds: [],
     pendingActions: [] as WindowAction[], notices: [], homeDir: 'C:/test', ...resume,
   };
   const bridge = {
@@ -47,6 +47,27 @@ afterEach(() => {
 });
 
 describe('initial render', () => {
+  it('replays only newer settings changes sent during bootstrap before initializing terminals', async () => {
+    const { bridge, payload } = fixture();
+    payload.settingsRevision = 3;
+    bridge.bootstrap.mockImplementationOnce(async () => {
+      const notify = bridge.onSettings.mock.calls[0][0];
+      notify({ revision: 2, delta: { gitStatus: false }, warnings: [] });
+      const edit = { op: 'insert', index: 0, profile: { id: 'new', name: 'New', commandline: 'cmd' } };
+      notify({ revision: 4, delta: { profileEdit: edit }, warnings: [] });
+      notify({ revision: 4, delta: { profileEdit: edit }, warnings: [] });
+      host.onConnected(false);
+      return payload;
+    });
+    await import('./main');
+    const { getState } = await import('./state/store');
+    const { terminals } = await import('./terminal/terminal-manager');
+    expect(getState().settingsRevision).toBe(4);
+    expect(getState().settings.gitStatus).toBe(true);
+    expect(getState().settings.profiles.map((profile) => profile.id)).toEqual(['new', 'pwsh', 'windows-powershell', 'cmd']);
+    expect(terminals.init).toHaveBeenCalledWith(expect.objectContaining({ settings: getState().settings }));
+  });
+
   it('queues the shell before layout and drains boot actions in order while waiting for the port', async () => {
     const { bridge, payload } = fixture();
     payload.pendingActions.push({ type: 'open-settings', section: 'initial' });

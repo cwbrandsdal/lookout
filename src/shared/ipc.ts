@@ -6,6 +6,7 @@
 import type { CommandId } from './commands';
 import type { SessionInfo } from './host-protocol';
 import type { LookoutSettings } from './settings';
+import type { SettingsPatch, SettingsReply, SettingsSnapshot, SettingsUpdate } from './settings-update';
 import type { TabSpec, WindowSpec, WorkspaceTemplate } from './session';
 
 export const HOST_PORT_MESSAGE = 'lookout:host-port';
@@ -70,6 +71,7 @@ export interface BootstrapPayload {
   windowKind: 'normal' | 'quake';
   window: WindowSpec;
   settings: LookoutSettings;
+  settingsRevision: number;
   settingsPath: string;
   settingsWarnings: string[];
   workspaces: WorkspaceTemplate[];
@@ -151,7 +153,9 @@ export interface LookoutBridge {
 
   // Settings
   setSettings(next: LookoutSettings): Promise<{ settings: LookoutSettings; warnings: string[] }>;
-  onSettings(listener: (settings: LookoutSettings, warnings: string[]) => void): Unsubscribe;
+  getSettings(): Promise<SettingsSnapshot>;
+  patchSettings(patch: SettingsPatch, revision: number): Promise<SettingsReply>;
+  onSettings(listener: (update: SettingsUpdate) => void): Unsubscribe;
   openSettingsFile(): void;
   redetectProfiles(): Promise<LookoutSettings>;
   importWindowsTerminal(): Promise<{ settings: LookoutSettings; summary: string[] }>;

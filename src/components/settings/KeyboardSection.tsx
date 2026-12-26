@@ -80,14 +80,14 @@ export function KeyboardSection({ search }: KeyboardSectionProps) {
       setPending({ variant, chord, currentTitle: variants.find((entry) => entry.key === key)?.title ?? current.command });
       return;
     }
-    void updateSettings((draft) => { draft.keybindings = addChord(draft.keybindings, chord, variant.command, variant.args); });
+    void updateSettings(({ keybindings }) => ({ keybindings: addChord(keybindings, chord, variant.command, variant.args) }));
   }, [variants]);
 
   const confirmReplace = () => {
     if (!pending) return;
     const { variant, chord } = pending;
     setPending(null);
-    void updateSettings((draft) => { draft.keybindings = addChord(draft.keybindings, chord, variant.command, variant.args); });
+    void updateSettings(({ keybindings }) => ({ keybindings: addChord(keybindings, chord, variant.command, variant.args) }));
   };
 
   return (
@@ -198,7 +198,7 @@ const ShortcutRow = memo(function ShortcutRow({ variant, notes, isRecording, onR
                 className="settings-chord__remove"
                 aria-label={`Remove ${parts.join('+')} from ${variant.title}`}
                 title="Remove"
-                onClick={() => void updateSettings((draft) => { draft.keybindings = removeChord(draft.keybindings, chord); })}
+                onClick={() => void updateSettings(({ keybindings }) => ({ keybindings: removeChord(keybindings, chord) }))}
               >
                 <X size={11} />
               </button>
@@ -224,7 +224,7 @@ const ShortcutRow = memo(function ShortcutRow({ variant, notes, isRecording, onR
                 className="icon-btn icon-btn--sm"
                 aria-label={`Reset ${variant.title} to its default shortcuts`}
                 title="Reset to default"
-                onClick={() => void updateSettings((draft) => { draft.keybindings = resetVariant(draft.keybindings, variant.command, variant.args); })}
+                onClick={() => void updateSettings(({ keybindings }) => ({ keybindings: resetVariant(keybindings, variant.command, variant.args) }))}
               >
                 <RotateCcw size={12} />
               </button>

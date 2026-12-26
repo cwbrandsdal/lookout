@@ -8,8 +8,9 @@ import { mkdir, readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import type { LookoutSettings } from '../src/shared/settings';
-import { createDefaultSettings, sanitizeSettings } from '../src/shared/settings-defaults';
-import { corruptFileSuffix, jsonObjectFile, readJsonWithBackup, writeFileAtomic } from './atomic-file';
+import { createDefaultSettings, sanitizeSettings, sanitizeSettingsPatch } from '../src/shared/settings-defaults';
+import type { SettingsDelta, SettingsReply } from '../src/shared/settings-update';
+import { corruptFileSuffix, FileChangedError, jsonObjectFile, readJsonWithBackup, writeFileAtomic } from './atomic-file';
 import { parseJsonc } from './profiles/jsonc';
 
 export const SETTINGS_FILE_NAME = 'settings.json';
@@ -17,6 +18,7 @@ export const SETTINGS_FILE_NAME = 'settings.json';
 export interface SettingsChange {
   settings: LookoutSettings;
   previous: LookoutSettings;
+  delta?: SettingsDelta;
   source: 'update' | 'external';
   /** Corrections sanitizeSettings made (invalid values replaced or clamped). */
   warnings: string[];
@@ -58,6 +60,7 @@ export class SettingsStore {
   private readonly dir: string;
   private readonly debounceMs: number;
   private settings: LookoutSettings;
+  private version = 0;
   // Canonical text may differ from the user's commented file on disk.
   private canonical: string | undefined;
   private readonly loadWarnings: string[];
@@ -139,6 +142,10 @@ export class SettingsStore {
     return this.settings;
   }
 
+  get revision(): number {
+    return this.version;
+  }
+
   /** Corrections and recoveries from open() (there were no listeners yet). */
   getLoadWarnings(): string[] {
     return [...this.loadWarnings];
@@ -150,44 +157,76 @@ export class SettingsStore {
    * throws or the file cannot be written.
    */
   update(mutator: (draft: LookoutSettings) => void): Promise<LookoutSettings> {
-    return this.write((current) => {
-      const draft = structuredClone(current);
+    return this.enqueue(async () => {
+      const draft = structuredClone(this.settings);
       mutator(draft);
-      return sanitizeSettings(draft);
-    }).then((result) => result.settings);
+      const { settings, warnings } = sanitizeSettings(draft);
+      await this.persist(settings, warnings);
+      return this.settings;
+    });
   }
 
   /** Full IPC snapshots already arrive as independent objects. Validate once inside the write queue. */
   replace(input: unknown): Promise<ReturnType<typeof sanitizeSettings>> {
-    return this.write((current) => sanitizeSettings(input, current));
+    return this.enqueue(async () => {
+      const { settings, warnings } = sanitizeSettings(input, this.settings);
+      await this.persist(settings, warnings);
+      return { settings: this.settings, warnings };
+    });
   }
 
-  private write(build: (current: LookoutSettings) => ReturnType<typeof sanitizeSettings>): Promise<ReturnType<typeof sanitizeSettings>> {
-    const run = async () => {
-      if (this.disposed) throw new Error('SettingsStore is disposed.');
-      const { settings, warnings } = build(this.settings);
-      const text = serialize(settings);
-      this.canonical ??= serialize(this.settings);
-      if (text === this.canonical && !this.diskBroken) return { settings: this.settings, warnings };
-
-      if (this.diskBroken) await this.preserveBrokenFile();
-      const previousHash = this.diskHash;
-      this.diskHash = hash(text);
+  /** Check the revision inside the same queue as imports, disk reloads and other windows. */
+  patch(input: unknown, revision: number): Promise<SettingsReply> {
+    return this.enqueue<SettingsReply>(async () => {
+      // An editor might already have repaired the file before the watcher fired.
+      if (this.diskBroken) await this.reloadFromDisk();
+      if (revision !== this.version) return { stale: true, revision: this.version };
+      const { settings, warnings, delta } = sanitizeSettingsPatch(input, this.settings);
       try {
-        await writeFileAtomic(this.path, text, settingsFile);
+        await this.persist(settings, warnings, delta);
       } catch (error) {
-        this.diskHash = previousHash;
-        this.emitError({ kind: 'io', message: `Could not save ${this.path}: ${errorMessage(error)}` });
-        throw error;
+        if (!(error instanceof FileChangedError)) throw error;
+        await this.reloadFromDisk();
+        return { stale: true, revision: this.version };
       }
-      this.diskBroken = false;
-      this.apply(settings, 'update', warnings, text);
-      return { settings: this.settings, warnings };
-    };
+      const addedId = delta.profileEdit?.op === 'insert' ? delta.profileEdit.profile.id : undefined;
+      return { stale: false, revision: this.version, warnings, changed: revision !== this.version, addedId };
+    });
+  }
 
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const run = () => {
+      if (this.disposed) throw new Error('SettingsStore is disposed.');
+      return operation();
+    };
     const result = this.queue.then(run, run);
     this.queue = result.catch(() => undefined);
     return result;
+  }
+
+  private async persist(settings: LookoutSettings, warnings: string[], delta?: SettingsDelta): Promise<void> {
+    if (settings === this.settings && !this.diskBroken) return;
+    const text = serialize(settings);
+    this.canonical ??= serialize(this.settings);
+    if (text === this.canonical && !this.diskBroken) return;
+
+    // Reuse validation only for the exact bytes we previously read or wrote.
+    // Editors may replace the file before the watcher gets its turn.
+    const previousHash = this.diskBroken ? null : this.diskHash;
+    if (this.diskBroken) await this.preserveBrokenFile();
+    const isCurrent = (current: string) => previousHash !== null && hash(current) === previousHash;
+    try {
+      await writeFileAtomic(this.path, text, delta
+        ? { isCurrent, isGood: () => true }
+        : { isGood: (current) => isCurrent(current) || settingsFile.isGood(current) });
+    } catch (error) {
+      if (error instanceof FileChangedError) throw error;
+      this.emitError({ kind: 'io', message: `Could not save ${this.path}: ${errorMessage(error)}` });
+      throw error;
+    }
+    this.diskHash = hash(text);
+    this.diskBroken = false;
+    this.apply(settings, 'update', warnings, text, delta);
   }
 
   onChange(listener: (change: SettingsChange) => void): () => void {
@@ -294,15 +333,16 @@ export class SettingsStore {
     }
   }
 
-  private apply(settings: LookoutSettings, source: SettingsChange['source'], warnings: string[], text = serialize(settings)): void {
+  private apply(settings: LookoutSettings, source: SettingsChange['source'], warnings: string[], text = serialize(settings), delta?: SettingsDelta): void {
     this.canonical ??= serialize(this.settings);
     if (text === this.canonical) return;
     this.canonical = text;
     const previous = this.settings;
     this.settings = settings;
+    this.version++;
     for (const listener of [...this.changeListeners]) {
       try {
-        listener({ settings, previous, source, warnings });
+        listener({ settings, previous, source, warnings, delta });
       } catch {
         // Listener failures must not break the store.
       }

@@ -130,6 +130,7 @@ export interface AppState {
   windowsBuild: number;
   settingsPath: string;
   settings: LookoutSettings;
+  settingsRevision: number;
   settingsWarnings: string[];
   tabs: TabRuntime[];
   activeTabId: string | null;
@@ -158,6 +159,7 @@ export const useApp = create<AppState>(() => ({
   windowsBuild: 0,
   settingsPath: '',
   settings: createDefaultSettings(),
+  settingsRevision: -1,
   settingsWarnings: [],
   tabs: [],
   activeTabId: null,

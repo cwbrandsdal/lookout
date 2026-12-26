@@ -42,6 +42,8 @@ const bridge: LookoutBridge = {
   finishResume: (generation) => ipcRenderer.invoke('lookout:finish-resume', generation),
 
   setSettings: (next) => ipcRenderer.invoke('lookout:set-settings', next),
+  getSettings: () => ipcRenderer.invoke('lookout:get-settings'),
+  patchSettings: (patch, revision) => ipcRenderer.invoke('lookout:patch-settings', patch, revision),
   onSettings: (listener) => subscribe('lookout:settings', listener),
   openSettingsFile: () => ipcRenderer.send('lookout:open-settings-file'),
   redetectProfiles: () => ipcRenderer.invoke('lookout:redetect-profiles'),

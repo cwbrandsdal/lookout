@@ -3,9 +3,9 @@ import { useMemo, useRef } from 'react';
 
 import { findScheme } from '../../shared/color-schemes';
 import { DEFAULT_COLOR_SCHEME, SETTINGS_LIMITS } from '../../shared/settings-defaults';
-import type { ColorScheme, FontSettings, LookoutSettings } from '../../shared/settings';
+import type { ColorScheme, FontSettings } from '../../shared/settings';
 import { DARK_THEME_INFO, isLookoutDarkScheme, type DarkTheme } from '../../shared/themes';
-import { getState, pushToast, useApp } from '../../state/store';
+import { pushToast, useApp } from '../../state/store';
 import { allSchemes, resolveAppTheme, resolveScheme } from '../../terminal/theme';
 import { Group, NumberField, Row, Segmented, SelectField, Switch } from './controls';
 import { DarkThemePicker } from './DarkThemePicker';
@@ -16,10 +16,6 @@ import { importSchemesFromFile, mergeSchemes } from './helpers';
 import { updateSettings } from './save';
 import { SchemePicker } from './SchemePicker';
 import { TerminalPreview } from './TerminalPreview';
-
-function save(mutate: (draft: LookoutSettings) => void): void {
-  void updateSettings(mutate);
-}
 
 const FONT_WEIGHT_OPTIONS: ReadonlyArray<{ value: FontSettings['weight']; label: string }> = [
   { value: 'normal', label: 'Normal' },
@@ -55,13 +51,13 @@ async function importSchemeFiles(files: readonly File[]): Promise<void> {
     }
   }
 
-  if (imported.length && (await updateSettings((draft) => { draft.schemes = mergeSchemes(draft.schemes, imported); }))) {
+  if (imported.length && (await updateSettings(({ schemes }) => ({ schemes: mergeSchemes(schemes, imported) })))) {
     const [first] = imported;
     pushToast({
       tone: 'success',
       title: imported.length === 1 ? `Imported “${first.name}”` : `Imported ${imported.length} color schemes`,
       body: imported.length > 1 ? imported.map((scheme) => scheme.name).join(', ') : undefined,
-      action: imported.length === 1 ? { label: 'Use it', run: () => save((draft) => { draft.colorScheme = first.name; }) } : undefined,
+      action: imported.length === 1 ? { label: 'Use it', run: () => void updateSettings({ colorScheme: first.name }) } : undefined,
     });
   }
   if (errors.length) {
@@ -71,39 +67,40 @@ async function importSchemeFiles(files: readonly File[]): Promise<void> {
 
 /** Switches the dark window theme; terminals on a Lookout dark scheme follow along, other schemes stay. */
 function selectDarkTheme(theme: DarkTheme): void {
-  save((draft) => {
-    draft.darkTheme = theme;
-    if (isLookoutDarkScheme(draft.colorScheme)) draft.colorScheme = DARK_THEME_INFO[theme].scheme;
-    if (draft.appTheme === 'light') draft.appTheme = 'dark';
-  });
+  void updateSettings(({ appTheme, colorScheme }) => ({
+    darkTheme: theme,
+    ...(isLookoutDarkScheme(colorScheme) && { colorScheme: DARK_THEME_INFO[theme].scheme }),
+    ...(appTheme === 'light' && { appTheme: 'dark' }),
+  }));
 }
 
 function selectScheme(name: string): void {
-  save((draft) => { draft.colorScheme = name; });
+  void updateSettings({ colorScheme: name });
 }
 
 function deleteScheme(name: string): void {
   const key = name.toLowerCase();
-  const { settings } = getState();
-  const removed = settings.schemes.find((scheme) => scheme.name.toLowerCase() === key);
-  if (!removed) return;
-  const wasCurrent = settings.colorScheme.toLowerCase() === key;
-
-  void updateSettings((draft) => {
-    draft.schemes = draft.schemes.filter((scheme) => scheme.name.toLowerCase() !== key);
-    if (!findScheme(draft.colorScheme, draft.schemes)) draft.colorScheme = DEFAULT_COLOR_SCHEME;
+  let removed: ColorScheme | undefined;
+  let wasCurrent: boolean;
+  void updateSettings((current) => {
+    removed = current.schemes.find((scheme) => scheme.name.toLowerCase() === key);
+    if (!removed) return false;
+    wasCurrent = current.colorScheme.toLowerCase() === key;
+    const schemes = current.schemes.filter((scheme) => scheme !== removed);
+    return { schemes, ...(!findScheme(current.colorScheme, schemes) && { colorScheme: DEFAULT_COLOR_SCHEME }) };
   }).then((saved) => {
-    if (!saved) return;
+    if (!saved || !saved.changed || !removed) return;
+    const scheme = removed;
     pushToast({
       tone: 'info',
-      title: `Deleted “${removed.name}”`,
+      title: `Deleted “${scheme.name}”`,
       action: {
         label: 'Undo',
-        run: () =>
-          save((draft) => {
-            draft.schemes = mergeSchemes(draft.schemes, [removed]);
-            if (wasCurrent) draft.colorScheme = removed.name;
-          }),
+        run: () => void updateSettings(({ schemes, colorScheme }) => {
+          if (schemes.some((entry) => entry.name.toLowerCase() === key)) return false;
+          const restore = wasCurrent && colorScheme === DEFAULT_COLOR_SCHEME;
+          return { schemes: mergeSchemes(schemes, [scheme]), ...(restore && { colorScheme: scheme.name }) };
+        }),
       },
     });
   });
@@ -121,7 +118,7 @@ function FontFaceRow({ face }: { face: string }) {
           <div className="settings-note settings-note--warn">
             {advice.message}
             {suggestion ? (
-              <button type="button" className="settings-link" onClick={() => save((draft) => { draft.font.face = suggestion; })}>
+              <button type="button" className="settings-link" onClick={() => void updateSettings({ font: { face: suggestion } })}>
                 Use {suggestion}
               </button>
             ) : null}
@@ -135,7 +132,7 @@ function FontFaceRow({ face }: { face: string }) {
           fonts={fonts}
           value={face}
           placeholder="Cascadia Mono"
-          onCommit={(face) => updateSettings((draft) => { draft.font.face = face; })}
+          onCommit={(face) => updateSettings({ font: { face } })}
         />
       )}
     </Row>
@@ -172,7 +169,7 @@ export function AppearanceSection() {
                 { value: 'dark', label: 'Dark' },
                 { value: 'light', label: 'Light' },
               ]}
-              onChange={(value) => save((draft) => { draft.appTheme = value; })}
+              onChange={(value) => void updateSettings({ appTheme: value })}
             />
           )}
         </Row>
@@ -198,7 +195,7 @@ export function AppearanceSection() {
               value={font.size}
               min={SETTINGS_LIMITS.fontSize.min}
               max={SETTINGS_LIMITS.fontSize.max}
-              onCommit={(value) => value !== undefined && updateSettings((draft) => { draft.font.size = value; })}
+              onCommit={(value) => value !== undefined && updateSettings({ font: { size: value } })}
             />
           )}
         </Row>
@@ -210,7 +207,7 @@ export function AppearanceSection() {
               value={font.lineHeight}
               min={SETTINGS_LIMITS.lineHeight.min}
               max={SETTINGS_LIMITS.lineHeight.max}
-              onCommit={(value) => value !== undefined && updateSettings((draft) => { draft.font.lineHeight = value; })}
+              onCommit={(value) => value !== undefined && updateSettings({ font: { lineHeight: value } })}
             />
           )}
         </Row>
@@ -223,13 +220,13 @@ export function AppearanceSection() {
               value={font.letterSpacing}
               min={SETTINGS_LIMITS.letterSpacing.min}
               max={SETTINGS_LIMITS.letterSpacing.max}
-              onCommit={(value) => value !== undefined && updateSettings((draft) => { draft.font.letterSpacing = value; })}
+              onCommit={(value) => value !== undefined && updateSettings({ font: { letterSpacing: value } })}
             />
           )}
         </Row>
         <Row id="appearance.fontWeight">
           {(id) => (
-            <SelectField id={id} width={160} value={font.weight} options={FONT_WEIGHT_OPTIONS} onChange={(value) => save((draft) => { draft.font.weight = value; })} />
+            <SelectField id={id} width={160} value={font.weight} options={FONT_WEIGHT_OPTIONS} onChange={(value) => void updateSettings({ font: { weight: value } })} />
           )}
         </Row>
         <Row id="appearance.fontWeightBold">
@@ -239,7 +236,7 @@ export function AppearanceSection() {
               width={160}
               value={font.weightBold}
               options={FONT_WEIGHT_OPTIONS}
-              onChange={(value) => save((draft) => { draft.font.weightBold = value; })}
+              onChange={(value) => void updateSettings({ font: { weightBold: value } })}
             />
           )}
         </Row>
@@ -256,12 +253,12 @@ export function AppearanceSection() {
                 { value: 'block', label: 'Block' },
                 { value: 'underline', label: 'Underline' },
               ]}
-              onChange={(value) => save((draft) => { draft.terminal.cursorStyle = value; })}
+              onChange={(value) => void updateSettings({ terminal: { cursorStyle: value } })}
             />
           )}
         </Row>
         <Row id="appearance.cursorBlink">
-          {(id) => <Switch id={id} checked={terminal.cursorBlink} onChange={(value) => save((draft) => { draft.terminal.cursorBlink = value; })} />}
+          {(id) => <Switch id={id} checked={terminal.cursorBlink} onChange={(value) => void updateSettings({ terminal: { cursorBlink: value } })} />}
         </Row>
       </Group>
 
@@ -309,7 +306,7 @@ export function AppearanceSection() {
               value={terminal.minimumContrastRatio}
               min={SETTINGS_LIMITS.minimumContrastRatio.min}
               max={SETTINGS_LIMITS.minimumContrastRatio.max}
-              onCommit={(value) => value !== undefined && updateSettings((draft) => { draft.terminal.minimumContrastRatio = value; })}
+              onCommit={(value) => value !== undefined && updateSettings({ terminal: { minimumContrastRatio: value } })}
             />
           )}
         </Row>
@@ -318,7 +315,7 @@ export function AppearanceSection() {
             <Switch
               id={id}
               checked={terminal.gpuAcceleration === 'auto'}
-              onChange={(value) => save((draft) => { draft.terminal.gpuAcceleration = value ? 'auto' : 'off'; })}
+              onChange={(value) => void updateSettings({ terminal: { gpuAcceleration: value ? 'auto' : 'off' } })}
             />
           )}
         </Row>
@@ -331,7 +328,7 @@ export function AppearanceSection() {
                 { value: '11', label: 'Unicode 11' },
                 { value: 'graphemes', label: 'Graphemes' },
               ]}
-              onChange={(value) => save((draft) => { draft.terminal.unicodeVersion = value; })}
+              onChange={(value) => void updateSettings({ terminal: { unicodeVersion: value } })}
             />
           )}
         </Row>
