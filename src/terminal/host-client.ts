@@ -34,7 +34,10 @@ export class HostClient {
   }
 
   private connect(port: MessagePort): void {
-    this.port?.close();
+    if (this.port) {
+      this.port.onmessage = null;
+      this.port.close();
+    }
     this.port = port;
     port.onmessage = (event: MessageEvent<HostToRenderer>) => this.handle(event.data);
     port.start();
@@ -42,6 +45,11 @@ export class HostClient {
     const isReconnect = this.connectedOnce;
     this.connectedOnce = true;
     if (isReconnect) {
+      // Old sessions and their flow-control counters belonged to the previous host.
+      this.listeners.clear();
+      this.unacked.clear();
+      if (this.ackTimer !== null) window.clearTimeout(this.ackTimer);
+      this.ackTimer = null;
       // Requests that were in flight on the old port will never be answered.
       for (const [requestId, resolve] of this.pending) {
         resolve({ type: 'create-result', requestId, ok: false, error: 'The terminal host restarted.' });
@@ -49,9 +57,10 @@ export class HostClient {
       this.pending.clear();
     }
 
-    for (const message of this.queue.splice(0)) {
-      port.postMessage(message);
+    for (const message of this.queue) {
+      if (!('requestId' in message) || this.pending.has(message.requestId)) port.postMessage(message);
     }
+    this.queue.length = 0;
     this.connectedWaiters.splice(0).forEach((resolve) => resolve());
     this.onConnected(isReconnect);
   }
@@ -96,8 +105,12 @@ export class HostClient {
           this.ack(message.sessionId, message.data.length);
           return;
         }
-        const length = message.data.length;
-        listener.onData(message.data, () => this.ack(message.sessionId, length));
+        const { sessionId, data } = message;
+        const length = data.length;
+        const port = this.port;
+        listener.onData(data, () => {
+          if (this.port === port) this.ack(sessionId, length);
+        });
         return;
       }
       case 'exit':
@@ -110,6 +123,10 @@ export class HostClient {
         if (resolve) {
           this.pending.delete(message.requestId);
           resolve(message);
+        } else if (message.type === 'create-result' && message.ok && !this.listeners.has(message.session.sessionId)) {
+          // A slow spawn can outlive its request timeout. No view can bind this
+          // new child now. Never do this for an attach (a transferred session).
+          this.kill(message.session.sessionId);
         }
         return;
       }
@@ -164,17 +181,18 @@ export class HostClient {
     paneId: string,
     cols: number,
     rows: number,
-  ): Promise<{ ok: true; session: SessionInfo; snapshot: string } | { ok: false; error: string }> {
+  ): Promise<{ ok: true; session: SessionInfo; snapshot: string } | { ok: false; error: string; unconfirmed?: boolean }> {
     const result = await this.request<HostToRenderer>((requestId) => ({ type: 'attach', requestId, sessionId, paneId, cols, rows }));
     if (result.type === 'attach-result') {
       return result.ok ? { ok: true, session: result.session, snapshot: result.snapshot } : { ok: false, error: result.error };
     }
-    return { ok: false, error: result.type === 'create-result' && !result.ok ? result.error : 'Attach failed.' };
+    return { ok: false, unconfirmed: true, error: result.type === 'create-result' && !result.ok ? result.error : 'Attach failed.' };
   }
 
   async list(): Promise<SessionInfo[]> {
     const result = await this.request<HostToRenderer>((requestId) => ({ type: 'list', requestId }));
-    return result.type === 'list-result' ? result.sessions : [];
+    if (result.type === 'list-result') return result.sessions;
+    throw new Error(result.type === 'create-result' && !result.ok ? result.error : 'Could not list terminal sessions.');
   }
 
   input(sessionId: string, data: string): void {

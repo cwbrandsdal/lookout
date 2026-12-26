@@ -89,7 +89,9 @@ interface PaneTerminal {
   findListeners: Set<(state: FindState) => void>;
   bellListeners: Set<() => void>;
   lastSticky: string;
-  restarting: boolean;
+  // Invalidates pending restores and launches when a pane restarts.
+  generation: number;
+  adopting?: string;
   exited: boolean;
   /** When the current shell was started (its startup banner/prompt is not "activity"). */
   startedAt: number;
@@ -246,7 +248,7 @@ export class TerminalManager {
       findListeners: new Set(),
       bellListeners: new Set(),
       lastSticky: '',
-      restarting: false,
+      generation: 0,
       exited: false,
       startedAt: Date.now(),
     };
@@ -653,10 +655,21 @@ export class TerminalManager {
     return pane.term.cols > 2 && pane.opened ? { cols: pane.term.cols, rows: pane.term.rows } : this.lastKnownSize;
   }
 
-  async start(paneId: string, launch: LaunchSpec, profile?: ProfileDefinition, restoredBuffer?: string | null): Promise<void> {
+  private current(pane: PaneTerminal, generation: number): boolean {
+    return this.panes.get(pane.paneId) === pane && pane.generation === generation;
+  }
+
+  async start(paneId: string, launch: LaunchSpec, profile?: ProfileDefinition, buffer?: Promise<string | null>): Promise<void> {
     const pane = this.ensure(paneId, profile);
+    const generation = ++pane.generation;
     pane.profile = profile;
     pane.exited = false;
+    patchRuntime(paneId, { status: 'starting', error: undefined, exitCode: undefined, commandRunning: false, inputSincePrompt: false });
+
+    // Register the launch before the first await. A close or restart while
+    // reading scrollback must never recreate a removed pane or start two PTYs.
+    const restoredBuffer = buffer ? await buffer.catch(() => null) : null;
+    if (!this.current(pane, generation)) return;
     const size = this.currentSize(pane);
     if (pane.term.cols !== size.cols || pane.term.rows !== size.rows) {
       pane.term.resize(size.cols, size.rows);
@@ -668,15 +681,15 @@ export class TerminalManager {
       // shell continues right below it (like VS Code) instead of clearing it.
       const restoredText = `${restoredBuffer}\x1b[0m\r\n\x1b[2m\x1b[38;5;244m── restored · ${new Date().toLocaleString()} ──\x1b[0m\r\n`;
       await new Promise<void>((resolve) => pane.term.write(restoredText, resolve));
+      if (!this.current(pane, generation)) return;
       // The host mirror gets the identical text, so reattach snapshots match exactly.
       spawnLaunch = { ...launch, inheritCursor: true, restoredBuffer: restoredText };
       patchRuntime(paneId, { restored: true });
     }
 
     pane.startedAt = Date.now();
-    patchRuntime(paneId, { status: 'starting', error: undefined, exitCode: undefined, commandRunning: false, inputSincePrompt: false });
     const result = await this.host.create(paneId, spawnLaunch, size.cols, size.rows);
-    if (!this.panes.has(paneId)) {
+    if (!this.current(pane, generation)) {
       if (result.ok) {
         this.host.kill(result.session.sessionId);
       }
@@ -693,14 +706,22 @@ export class TerminalManager {
   }
 
   /** Attaches an existing host session (renderer reload, moved tab, handoff). */
-  async adopt(paneId: string, sessionId: string, profile?: ProfileDefinition): Promise<boolean> {
+  async adopt(paneId: string, sessionId: string, profile?: ProfileDefinition): Promise<'attached' | 'missing' | 'cancelled'> {
     const pane = this.ensure(paneId, profile);
+    const generation = ++pane.generation;
+    pane.adopting = sessionId;
     pane.profile = profile;
     const size = this.currentSize(pane);
     const result = await this.host.attach(sessionId, paneId, size.cols, size.rows);
-    if (!result.ok) {
-      return false;
+    if (!this.current(pane, generation)) return 'cancelled';
+    if (!result.ok && result.unconfirmed) {
+      // Ownership may have transferred even if the snapshot timed out.
+      // Retain its id for a subsequent close, explicit restart or tear-off.
+      patchRuntime(paneId, { status: 'error', error: result.error });
+      return 'cancelled';
     }
+    pane.adopting = undefined;
+    if (!result.ok) return 'missing';
 
     pane.term.reset();
     pane.term.resize(Math.max(2, result.session.cols), Math.max(2, result.session.rows));
@@ -711,8 +732,7 @@ export class TerminalManager {
     if (result.session.exited) {
       this.handleExit(pane, result.session.exitCode ?? 0);
     }
-    this.layout(paneId);
-    return true;
+    return 'attached';
   }
 
   private bindSession(pane: PaneTerminal, session: SessionInfo): void {
@@ -740,10 +760,6 @@ export class TerminalManager {
     pane.win32 = false;
     pane.encoder.releaseAll();
 
-    if (pane.restarting) {
-      return;
-    }
-
     const runtime = getState().runtime[pane.paneId];
     const policy = pane.profile?.closeOnExit ?? this.settings.terminal.closeOnExit;
     patchRuntime(pane.paneId, { status: 'exited', exitCode, sessionId: undefined, commandRunning: false, progress: undefined });
@@ -758,27 +774,51 @@ export class TerminalManager {
     );
   }
 
-  async restart(paneId: string, launch: LaunchSpec, profile?: ProfileDefinition): Promise<void> {
-    const pane = this.panes.get(paneId);
-    if (!pane) {
-      return;
-    }
-
-    if (pane.sessionId) {
-      pane.restarting = true;
-      const sessionId = pane.sessionId;
+  /** Drop all references to the old host, publishing one runtime update. */
+  hostRestarted(): void {
+    const runtime = { ...getState().runtime };
+    let changed = false;
+    for (const pane of this.panes.values()) {
+      const previous = runtime[pane.paneId];
+      if (!previous || (!pane.sessionId && !pane.adopting && previous.status !== 'starting')) continue;
+      pane.generation++;
       pane.stopListening?.();
       pane.stopListening = undefined;
-      pane.sessionId = undefined;
-      this.host.kill(sessionId);
+      pane.sessionId = pane.adopting = undefined;
+      pane.win32 = false;
+      pane.encoder.releaseAll();
+      pane.exited = true;
+      runtime[pane.paneId] = {
+        ...previous, status: 'exited', exitCode: -1, sessionId: undefined, progress: undefined,
+        commandRunning: false, currentCommand: undefined, commandStartedAt: undefined, inputSincePrompt: false,
+      };
+      changed = true;
     }
+    if (changed) setState({ runtime });
+  }
 
-    pane.restarting = false;
+  async restart(paneId: string, launch: LaunchSpec, profile?: ProfileDefinition): Promise<void> {
+    const pane = this.ensure(paneId, profile);
+    const generation = ++pane.generation;
+    const sessionId = pane.sessionId ?? pane.adopting;
+    pane.stopListening?.();
+    pane.stopListening = undefined;
+    pane.sessionId = pane.adopting = undefined;
+    if (sessionId) this.host.kill(sessionId);
+    patchRuntime(paneId, {
+      status: 'starting', sessionId: undefined, progress: undefined, commandRunning: false, currentCommand: undefined,
+      commandStartedAt: undefined, inputSincePrompt: false, lastCommand: undefined, restored: false,
+    });
+    // xterm reset() is synchronous. Drain previously queued writes first so
+    // old scrollback and OSC sequences cannot bleed into the new session.
+    await new Promise<void>((resolve) => pane.term.write('', resolve));
+    if (!this.current(pane, generation)) return;
     pane.term.reset();
     pane.commands.forEach((record) => record.decoration?.dispose());
     pane.commands = [];
     pane.current = null;
     pane.win32 = false;
+    pane.encoder.releaseAll();
     await this.start(paneId, launch, profile);
   }
 
@@ -789,10 +829,10 @@ export class TerminalManager {
       return;
     }
 
-    if (killSession && pane.sessionId) {
-      pane.restarting = true;
-      this.host.kill(pane.sessionId);
-    }
+    const sessionId = pane.sessionId ?? pane.adopting;
+    if (killSession && sessionId) this.host.kill(sessionId);
+    if (pane.resizeTimer !== null) window.clearTimeout(pane.resizeTimer);
+    if (pane.copyOnSelectTimer !== null) window.clearTimeout(pane.copyOnSelectTimer);
     pane.stopListening?.();
     pane.disposables.forEach((disposable) => {
       try {
@@ -808,7 +848,8 @@ export class TerminalManager {
   }
 
   sessionIdOf(paneId: string): string | undefined {
-    return this.panes.get(paneId)?.sessionId;
+    const pane = this.panes.get(paneId);
+    return pane?.sessionId ?? pane?.adopting;
   }
 
   // ---------------------------------------------------------------------------

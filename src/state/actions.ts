@@ -221,10 +221,7 @@ function startPane(spec: PaneSpec, restored = false): void {
   initRuntime(spec.id, 'shell', { cwd: spec.cwd });
   const { launch, profile } = launchSpecFor(spec);
   const restoreBuffer = restored && getState().settings.window.restoreBuffers && getState().restoredPaneIds.has(spec.id);
-  void (async () => {
-    const buffer = restoreBuffer ? await window.lookout.getRestoredBuffer(spec.id) : null;
-    await terminals.start(spec.id, launch, profile, buffer);
-  })();
+  void terminals.start(spec.id, launch, profile, restoreBuffer ? window.lookout.getRestoredBuffer(spec.id) : undefined);
 }
 
 /** Brings up a restored tab: adopts live sessions (renderer reload) or starts fresh shells. */
@@ -233,8 +230,8 @@ export async function hydrateTab(tab: TabRuntime, liveSessions: Map<string, Sess
     const live = liveSessions.get(spec.id);
     if (live) {
       initRuntime(spec.id, live.kind, { cwd: spec.cwd ?? live.cwd });
-      const ok = await terminals.adopt(spec.id, live.sessionId, findProfile(spec.profileId));
-      if (ok) {
+      const result = await terminals.adopt(spec.id, live.sessionId, findProfile(spec.profileId));
+      if (result !== 'missing') {
         continue;
       }
     }
@@ -536,7 +533,6 @@ export function restartPane(paneId?: string): void {
     return;
   }
   const { launch, profile } = launchSpecFor(spec);
-  patchRuntime(target, { lastCommand: undefined, restored: false });
   void terminals.restart(target, launch, profile);
 }
 
@@ -782,15 +778,14 @@ export function moveTabToNewWindow(tabId?: string, screenPoint?: { x: number; y:
 export async function adoptTab(spec: TabSpec, sessions: Record<string, string>): Promise<void> {
   const tab: TabRuntime = { ...spec, zoomedPaneId: null, broadcast: false };
   setState((state) => ({ tabs: [...state.tabs, tab], activeTabId: tab.id }));
-  for (const pane of Object.values(tab.panes)) {
+  await Promise.all(Object.values(tab.panes).map(async (pane) => {
     const sessionId = sessions[pane.id];
     initRuntime(pane.id, 'shell', { cwd: pane.cwd });
-    const ok = sessionId ? await terminals.adopt(pane.id, sessionId, findProfile(pane.profileId)) : false;
-    if (!ok) {
+    if (!sessionId || await terminals.adopt(pane.id, sessionId, findProfile(pane.profileId)) === 'missing') {
       startPane(pane);
     }
-  }
-  focusPaneSoon(tab.focusedPaneId);
+  }));
+  if (getFocusedPaneId() === tab.focusedPaneId) focusPaneSoon(tab.focusedPaneId);
 }
 
 /** A console Windows handed to Lookout (default terminal). */
@@ -801,12 +796,9 @@ export async function adoptHandoff(session: SessionInfo): Promise<void> {
   const tab: TabRuntime = { id: newId(), layout: paneLeaf(spec.id), panes: { [spec.id]: spec }, focusedPaneId: spec.id, zoomedPaneId: null, broadcast: false };
   initRuntime(spec.id, 'handoff', { title: session.title, cwd });
   setState((state) => ({ tabs: [...state.tabs, tab], activeTabId: tab.id }));
-  const ok = await terminals.adopt(spec.id, session.sessionId);
-  if (!ok) {
-    dropPane(spec.id, false);
-    return;
-  }
-  focusPaneSoon(spec.id);
+  const result = await terminals.adopt(spec.id, session.sessionId);
+  if (result === 'missing') dropPane(spec.id, false);
+  if (result === 'attached' && getFocusedPaneId() === spec.id) focusPaneSoon(spec.id);
 }
 
 export function renameTab(tabId: string, title: string): void {

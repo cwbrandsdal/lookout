@@ -1,0 +1,94 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { FLOW_ACK_BATCH, type HostToRenderer, type RendererToHost, type SessionInfo } from '../shared/host-protocol';
+import { HOST_PORT_MESSAGE } from '../shared/ipc';
+import { HostClient } from './host-client';
+
+const launch = { profileId: 'test', commandline: 'cmd', shellIntegration: true };
+const session = { sessionId: 's' } as SessionInfo;
+let connect: (message: { data: string; ports: unknown[] }) => void;
+let client: HostClient;
+
+function openPort() {
+  const sent: RendererToHost[] = [];
+  const port = {
+    onmessage: null as ((event: { data: HostToRenderer }) => void) | null,
+    start: vi.fn(),
+    close: vi.fn(),
+    postMessage: (message: RendererToHost) => sent.push(message),
+  };
+  connect({ data: HOST_PORT_MESSAGE, ports: [port] });
+  return { sent, closed: port.close, send: (data: HostToRenderer) => port.onmessage?.({ data }) };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.stubGlobal('window', {
+    setTimeout, clearTimeout,
+    addEventListener: (_name: string, listener: typeof connect) => { connect = listener; },
+  });
+  client = new HostClient();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe('HostClient', () => {
+  it('does not submit a timed-out create after the host finally connects', async () => {
+    const stale = client.create('pane', launch, 80, 24);
+    vi.advanceTimersByTime(16_000);
+    expect(await stale).toMatchObject({ ok: false });
+    const valid = client.create('pane', launch, 80, 24);
+    const port = openPort();
+    expect(port.sent).toEqual([expect.objectContaining({ type: 'create', requestId: 'r2' })]);
+    port.send({ type: 'create-result', requestId: 'r2', ok: true, session });
+    expect(await valid).toMatchObject({ ok: true, session });
+  });
+
+  it('does not confuse an unresponsive host with an empty session list', async () => {
+    const port = openPort();
+    const list = client.list();
+    vi.advanceTimersByTime(16_000);
+    await expect(list).rejects.toThrow('did not respond');
+    const retry = client.list();
+    port.send({ type: 'list-result', requestId: 'r2', sessions: [] });
+    expect(await retry).toEqual([]);
+  });
+
+  it('cleans up a late fresh shell without killing a late attach', async () => {
+    const port = openPort();
+    const creating = client.create('pane', launch, 80, 24);
+    const attaching = client.attach('moved', 'other', 80, 24);
+    vi.advanceTimersByTime(16_000);
+    expect(await creating).toMatchObject({ ok: false });
+    expect(await attaching).toMatchObject({ ok: false });
+    port.send({ type: 'create-result', requestId: 'r1', ok: true, session });
+    port.send({ type: 'attach-result', requestId: 'r2', ok: true, session: { ...session, sessionId: 'moved' }, snapshot: '' });
+    expect(port.sent.filter((message) => message.type === 'kill')).toEqual([{ type: 'kill', sessionId: 's' }]);
+  });
+
+  it('acknowledges parsed data in batches and discards old-port callbacks on reconnect', async () => {
+    const first = openPort();
+    const callbacks: Array<() => void> = [];
+    const onExit = vi.fn();
+    client.listen('s', { onData: (_data, done) => callbacks.push(done), onExit });
+    for (const data of ['abc', 'd'.repeat(FLOW_ACK_BATCH), 'pending', 'late']) first.send({ type: 'data', sessionId: 's', data });
+    expect(first.sent).toEqual([]);
+    callbacks[0]();
+    callbacks[1]();
+    expect(first.sent).toEqual([{ type: 'ack', sessionId: 's', chars: FLOW_ACK_BATCH + 3 }]);
+    callbacks[2]();
+    const creating = client.create('a', launch, 80, 24);
+    const second = openPort();
+    expect(first.closed).toHaveBeenCalledOnce();
+    expect(await creating).toMatchObject({ ok: false });
+    callbacks[3]();
+    first.send({ type: 'exit', sessionId: 's', exitCode: 1 });
+    second.send({ type: 'exit', sessionId: 's', exitCode: 1 });
+    vi.runAllTimers();
+    expect(onExit).not.toHaveBeenCalled();
+    expect(second.sent).toEqual([]);
+  });
+});

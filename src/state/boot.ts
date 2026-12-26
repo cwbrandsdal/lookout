@@ -119,12 +119,7 @@ export async function boot(): Promise<void> {
     if (!isReconnect) {
       return;
     }
-    // The pty host restarted: every session is gone.
-    for (const [paneId, runtime] of Object.entries(getState().runtime)) {
-      if (runtime.sessionId) {
-        patchRuntime(paneId, { status: 'exited', sessionId: undefined, exitCode: -1 });
-      }
-    }
+    terminals.hostRestarted();
     pushToast({ tone: 'error', title: 'The terminal host restarted', body: 'Press Enter in a pane to start a new shell.' });
   };
   bridge.requestHostPort();
@@ -132,9 +127,15 @@ export async function boot(): Promise<void> {
 
   // Renderer reload: reattach to sessions that are still alive.
   const live = new Map<string, SessionInfo>();
-  for (const session of await terminals.host.list()) {
-    if (session.paneId) {
-      live.set(session.paneId, session);
+  if (tabs.length) {
+    try {
+      for (const session of await terminals.host.list()) {
+        if (session.paneId) live.set(session.paneId, session);
+      }
+    } catch (error) {
+      // A timeout does not mean the user's original shells have gone away.
+      setState({ bootError: error instanceof Error ? error.message : String(error) });
+      return;
     }
   }
   await Promise.all(tabs.map((tab) => hydrateTab(tab, live)));
