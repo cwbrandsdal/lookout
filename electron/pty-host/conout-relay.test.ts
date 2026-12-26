@@ -128,6 +128,36 @@ describe.skipIf(process.platform !== 'win32')('shared ConPTY output relay', () =
     expect(pty.kills).toBe(0);
   });
 
+  it.each(['ready', 'prompt', 'silent', 'exit'])('allows a deferred kill before draining a console (%s)', async (mode) => {
+    const pool = new ConoutRelay(entry, () => {});
+    pools.push(pool);
+    const mod = fakeModule();
+    const drain = vi.fn();
+    vi.spyOn(pool, 'open').mockReturnValue(Object.assign(new Stock(), { abort() {}, drain }));
+    const terminal = Object.assign(new FakePty(), { _isReady: mode === 'ready' });
+    const wrapped = pool.wrap(() => {
+      new mod.ConoutConnection('fake', true);
+      return terminal;
+    }, mod);
+    const pty = wrapped('cmd', [], { name: 'test', cols: 80, rows: 24, cwd: '.', env: {}, useConpty: true });
+    vi.useFakeTimers();
+    try {
+      const waiting = pty.drainOnClose!();
+      expect(drain).toHaveBeenCalledTimes(mode === 'ready' ? 1 : 0);
+      expect(terminal._isReady).toBe(mode === 'ready');
+      if (mode === 'silent') await vi.advanceTimersByTimeAsync(250);
+      if (mode === 'exit') terminal.emitExit(1);
+      if (mode === 'prompt') terminal.emitData('first prompt');
+      await waiting;
+      expect(vi.getTimerCount()).toBe(0);
+      terminal.emitData('late output');
+      terminal.emitData('more output');
+      expect(drain).toHaveBeenCalledTimes(mode === 'exit' ? 0 : 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('uses the original constructor if the worker cannot open a pipe', () => {
     const log = vi.fn();
     const pool = new ConoutRelay(entry, log);

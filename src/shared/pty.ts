@@ -11,8 +11,8 @@ export interface PtyLike {
   write(data: string): void;
   resize(cols: number, rows: number): void;
   kill(): void;
-  /** Continue draining a paused console while it is being explicitly closed. */
-  drainOnClose?(): void;
+  /** Drain a paused console. An opening relay can request a bounded wait for the deferred kill. */
+  drainOnClose?(): void | Promise<void>;
   pause?(): void;
   resume?(): void;
 }

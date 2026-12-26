@@ -45,6 +45,20 @@ function reference() {
 }
 
 describe('ordered headless mirror', () => {
+  it('starts cleanup immediately but lets the relay deliver a pending kill before acknowledging it', async () => {
+    const { session, pty } = setup();
+    let ready!: () => void;
+    Object.assign(pty, { drainOnClose: () => new Promise<void>((resolve) => { ready = resolve; }) });
+    const done = vi.fn();
+    const closing = session.kill().then(done);
+    await Promise.resolve();
+    expect(pty.kills).toBe(1);
+    expect(done).not.toHaveBeenCalled();
+    ready();
+    await closing;
+    expect(done).toHaveBeenCalledOnce();
+  });
+
   it('expires only the abandoned save and disposes after the last accepted snapshot', async () => {
     const { session, pty } = setup();
     pty.emitData('first');

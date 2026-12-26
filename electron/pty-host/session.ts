@@ -454,8 +454,9 @@ export class Session {
       this.closing = true;
       this.cancelInput();
       this.updatePause();
+      let draining: Promise<void> | void = undefined;
       try {
-        this.pty.drainOnClose?.();
+        draining = this.pty.drainOnClose?.();
       } catch (error) {
         this.log('warn', `Session ${this.id}: draining output failed: ${describeError(error)}`);
       }
@@ -469,6 +470,7 @@ export class Session {
       }
       try {
         this.pty.kill();
+        if (draining) await draining;
       } catch (error) {
         this.log('warn', `Session ${this.id}: pty kill failed: ${describeError(error)}`);
       }

@@ -48,6 +48,29 @@ function releaseInputOnExit(pty: PtyLike): void {
   }));
 }
 
+// WindowsTerminal 1.1.0 defers kill() until the first decoded output.
+// Unpiping earlier can strand its fallback kill if tree cleanup fails.
+function drainOnClose(pty: PtyLike, relay: RelayConnection): void | Promise<void> {
+  if ((pty as { _isReady?: boolean })._isReady !== false) return relay.drain();
+  return new Promise<void>((resolve) => {
+    // Run the tree walk immediately. Bound the extra wait on a completely
+    // silent console, but still drain its pipe if the prompt arrives late.
+    const timer = setTimeout(resolve, 250);
+    timer.unref();
+    const done = () => {
+      clearTimeout(timer);
+      data.dispose();
+      exit.dispose();
+      resolve();
+    };
+    const data = pty.onData(() => {
+      done();
+      relay.drain();
+    });
+    const exit = pty.onExit(done);
+  });
+}
+
 /** @internal A late worker must not open a pipe already given to node-pty. */
 export function awaitConnection(state: Int32Array, timeout = START_TIMEOUT_MS): boolean {
   const deadline = performance.now() + timeout;
@@ -180,8 +203,9 @@ export class ConoutRelay {
       });
       try {
         const pty = spawn(file, args, options);
-        if (current.relay) {
-          pty.drainOnClose = current.relay.drain;
+        const relay = current.relay;
+        if (relay) {
+          pty.drainOnClose = () => drainOnClose(pty, relay);
           releaseInputOnExit(pty);
         }
         return pty;
