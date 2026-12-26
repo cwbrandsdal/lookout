@@ -9,7 +9,7 @@ import { join } from 'node:path';
 
 import type { LookoutSettings } from '../src/shared/settings';
 import { createDefaultSettings, sanitizeSettings } from '../src/shared/settings-defaults';
-import { corruptFileSuffix, readJsonWithBackup, writeFileAtomic } from './atomic-file';
+import { corruptFileSuffix, jsonObjectFile, readJsonWithBackup, writeFileAtomic } from './atomic-file';
 import { parseJsonc } from './profiles/jsonc';
 
 export const SETTINGS_FILE_NAME = 'settings.json';
@@ -51,17 +51,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function isSettingsObject(value: unknown): boolean {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isGoodSettingsText(text: string): boolean {
-  try {
-    return isSettingsObject(parseJsonc(text));
-  } catch {
-    return false;
-  }
-}
+const settingsFile = jsonObjectFile(parseJsonc);
 
 export class SettingsStore {
   readonly path: string;
@@ -96,19 +86,14 @@ export class SettingsStore {
     await mkdir(dir, { recursive: true });
     const path = join(dir, SETTINGS_FILE_NAME);
     const warnings: string[] = [];
-    const read = await readJsonWithBackup(path, { parse: parseJsonc });
+    const read = await readJsonWithBackup(path, settingsFile);
 
     let settings: LookoutSettings;
     let textToWrite: string | null = null;
     let diskText: string | undefined;
-    if (read.source === 'none' || !isSettingsObject(read.value)) {
+    if (read.source === 'none') {
       if (read.error) {
         warnings.push(`${read.error} Settings were rebuilt from detection and imports.`);
-      } else if (read.source !== 'none') {
-        // Valid JSON but not an object: keep the file instead of overwriting it.
-        const target = `${path}${corruptFileSuffix(new Date())}`;
-        const moved = await rename(read.source === 'primary' ? path : `${path}.bak`, target).then(() => true, () => false);
-        warnings.push(`${path} did not contain a settings object${moved ? `; it was moved to ${target}` : ''}. Settings were rebuilt.`);
       }
       let initial: Partial<LookoutSettings> | null = null;
       try {
@@ -137,7 +122,7 @@ export class SettingsStore {
       store.canonical = textToWrite;
       store.diskHash = hash(textToWrite);
       try {
-        await writeFileAtomic(path, textToWrite, { isGood: isGoodSettingsText });
+        await writeFileAtomic(path, textToWrite, settingsFile);
       } catch (error) {
         warnings.push(`Could not write ${path} (${errorMessage(error)}).`);
       }
@@ -189,7 +174,7 @@ export class SettingsStore {
       const previousHash = this.diskHash;
       this.diskHash = hash(text);
       try {
-        await writeFileAtomic(this.path, text, { isGood: isGoodSettingsText });
+        await writeFileAtomic(this.path, text, settingsFile);
       } catch (error) {
         this.diskHash = previousHash;
         this.emitError({ kind: 'io', message: `Could not save ${this.path}: ${errorMessage(error)}` });
@@ -278,8 +263,7 @@ export class SettingsStore {
 
     let parsed: unknown;
     try {
-      parsed = parseJsonc(text);
-      if (!isSettingsObject(parsed)) throw new Error('the file must contain a JSON object');
+      parsed = settingsFile.parse(text);
     } catch (error) {
       this.diskBroken = true;
       this.emitError({

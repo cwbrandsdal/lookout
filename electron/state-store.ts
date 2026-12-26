@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { buildGrid, sanitizeLayout } from '../src/shared/layout';
 import { createEmptyState, isRestorableTab, newId } from '../src/shared/session';
 import type { LayoutNode, PaneSpec, PersistedState, TabSpec, WindowBounds, WindowSpec, WorkspaceTemplate } from '../src/shared/session';
-import { readJsonWithBackup, writeFileAtomic } from './atomic-file';
+import { jsonObjectFile, readJsonWithBackup, writeFileAtomic } from './atomic-file';
 import { directoryKey, migrateV1, type V1Migration } from './migrate-v1';
 
 export const STATE_FILE_NAME = 'state.json';
@@ -20,6 +20,7 @@ export const MAX_RECENT_DIRECTORIES = 20;
 export const MAX_CLOSED_TABS = 10;
 
 const BUFFER_EXTENSION = '.vt';
+const stateFile = jsonObjectFile();
 const SAFE_PANE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** Bounded concurrency for `.vt` saves/prunes (keeps libuv pipelined without NTFS/AV storms). */
 const BUFFER_IO_CONCURRENCY = 8;
@@ -221,7 +222,7 @@ function sanitizeWorkspaces(rawInput: unknown): { workspaces: WorkspaceTemplate[
  */
 export async function readWorkspaces(userDataDir: string): Promise<WorkspaceTemplate[]> {
   try {
-    const read = await readJsonWithBackup(join(userDataDir, STATE_FILE_NAME), { quarantineCorrupt: false });
+    const read = await readJsonWithBackup(join(userDataDir, STATE_FILE_NAME), { ...stateFile, quarantineCorrupt: false });
     if (read.source === 'none' || !isObj(read.value)) return [];
     return sanitizeWorkspaces(read.value.workspaces).workspaces;
   } catch {
@@ -364,7 +365,7 @@ export class StateStore {
     const v1Path = join(userDataDir, V1_STATE_FILE_NAME);
     const migratedPath = join(userDataDir, V1_MIGRATED_FILE_NAME);
 
-    const read = await readJsonWithBackup(statePath);
+    const read = await readJsonWithBackup(statePath, stateFile);
     if (read.source === 'backup') warnings.push(`${read.error ?? `${statePath} was missing.`} The previous session was restored from state.json.bak.`);
     else if (read.error) warnings.push(read.error);
 
@@ -718,7 +719,7 @@ export class StateStore {
       this.dirty = false;
       const snapshot = this.state;
       try {
-        await writeFileAtomic(this.path, `${JSON.stringify(snapshot)}\n`);
+        await writeFileAtomic(this.path, `${JSON.stringify(snapshot)}\n`, stateFile);
         return true;
       } catch (error) {
         this.dirty = true;

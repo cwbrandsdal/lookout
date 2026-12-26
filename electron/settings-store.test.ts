@@ -30,6 +30,18 @@ afterEach(async () => {
 });
 
 describe('SettingsStore.open', () => {
+  it('uses an object backup before running detection when the primary is valid JSON of the wrong shape', async () => {
+    const backup = '\uFEFF{ /* keep */ "font": { "size": 21 } }';
+    await writeFile(join(dir, 'settings.json.bak'), backup);
+    await writeFile(join(dir, 'settings.json'), '[]');
+    const detect = vi.fn(async () => null);
+    const store = await open(detect, false);
+    expect(detect).not.toHaveBeenCalled();
+    expect(store.get().font.size).toBe(21);
+    expect(await readFile(join(dir, 'settings.json.bak'), 'utf8')).toBe(backup);
+    expect(JSON.parse(await readFile(store.path, 'utf8')).font.size).toBe(21);
+  });
+
   it('runs first-run once, sanitizes its result and writes settings.json', async () => {
     const firstRun = vi.fn(async () => ({ defaultProfile: 'cmd', font: { ...createDefaultSettings().font, size: 99 } }));
     const store = await open(firstRun);

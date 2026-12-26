@@ -154,11 +154,12 @@ describe('StateStore', () => {
     expect(reopened.get().recentDirectories).toEqual(['D:\\Work']);
   });
 
-  it.each(['missing', 'corrupt'])('repairs a %s primary on flush even if the layout is unchanged', async (condition) => {
+  it.each(['missing', 'corrupt', 'non-object'])('repairs a %s primary on flush even if the layout is unchanged', async (condition) => {
     const win = windowSpec('w1', [tab('t1', ['p1'])]);
     const saved = JSON.stringify({ version: 2, windows: [win], firstRunComplete: true, workspaces: [], recentDirectories: [], closedTabs: [] });
     await writeFile(join(dir, 'state.json.bak'), saved);
     if (condition === 'corrupt') await writeFile(join(dir, 'state.json'), '{"windows":');
+    if (condition === 'non-object') await writeFile(join(dir, 'state.json'), '[]');
     const store = await open();
     expect(store.getLoadWarnings().some((warning) => warning.includes('state.json.bak'))).toBe(true);
     const recovered = store.get().windows[0];

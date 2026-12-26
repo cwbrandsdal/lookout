@@ -55,6 +55,26 @@ async function withRetry<T>(operation: () => Promise<T>): Promise<T> {
 const pathKey = (filePath: string) => (IS_WIN ? resolve(filePath).toLowerCase() : resolve(filePath));
 const stripBom = (text: string) => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 
+/** Use the same root check when loading a store and when rotating its backup. */
+export function jsonObjectFile(decode: (text: string) => unknown = JSON.parse) {
+  const parse = (text: string) => {
+    const value = decode(stripBom(text));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('the file must contain a JSON object');
+    return value;
+  };
+  return {
+    parse,
+    isGood(text: string) {
+      try {
+        parse(text);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
 function enqueueForPath<T>(key: string, run: () => Promise<T>): Promise<T> {
   const previous = pathQueues.get(key) ?? Promise.resolve();
   const current = previous.then(run, run);
