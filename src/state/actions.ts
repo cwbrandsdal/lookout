@@ -22,7 +22,7 @@ import type { ProfileDefinition } from '../shared/settings';
 import { newId, type LayoutNode, type PaneSpec, type TabSpec, type WindowSpec, type WorkspaceTemplate } from '../shared/session';
 import { resolveKeymap, type ResolvedBinding } from '../terminal/keymap';
 import { formatDuration, initRuntime, terminals, type CommandRecord } from '../terminal/terminal-manager';
-import { getState, patchRuntime, patchUi, pushToast, setState, updateTab, type PaneDropTarget, type PaneRuntime, type TabRuntime } from './store';
+import { findTabOfPane, getState, patchRuntime, patchUi, pushToast, selectActiveTab, setState, updateTab, type PaneDropTarget, type PaneRuntime, type TabRuntime } from './store';
 
 // ---------------------------------------------------------------------------
 // Profiles & launch specs
@@ -34,15 +34,25 @@ export function visibleProfiles(): ProfileDefinition[] {
   return getState().settings.profiles.filter((profile) => !profile.hidden);
 }
 
+let profileIndex: { source: ProfileDefinition[]; ids: Map<string, ProfileDefinition>; names: Map<string, ProfileDefinition> } | undefined;
+
 export function findProfile(profileId?: string): ProfileDefinition {
-  const { settings } = getState();
-  const byId = (id?: string) => (id ? settings.profiles.find((profile) => profile.id === id) : undefined);
-  const byName = (name?: string) => (name ? settings.profiles.find((profile) => profile.name.toLowerCase() === name.toLowerCase()) : undefined);
+  const { profiles, defaultProfile } = getState().settings;
+  if (profileIndex?.source !== profiles) {
+    const ids = new Map<string, ProfileDefinition>();
+    const names = new Map<string, ProfileDefinition>();
+    for (const profile of profiles) {
+      const name = profile.name.toLowerCase();
+      if (!ids.has(profile.id)) ids.set(profile.id, profile);
+      if (!names.has(name)) names.set(name, profile);
+    }
+    profileIndex = { source: profiles, ids, names };
+  }
+  const { ids, names } = profileIndex;
   return (
-    byId(profileId) ??
-    byName(profileId) ??
-    byId(settings.defaultProfile) ??
-    settings.profiles[0] ?? { id: 'pwsh', name: 'PowerShell', commandline: 'powershell.exe -NoLogo', shellKind: 'powershell' }
+    (profileId ? ids.get(profileId) ?? names.get(profileId.toLowerCase()) : undefined) ??
+    ids.get(defaultProfile) ??
+    profiles[0] ?? { id: 'pwsh', name: 'PowerShell', commandline: 'powershell.exe -NoLogo', shellKind: 'powershell' }
   );
 }
 
@@ -80,8 +90,7 @@ export function launchSpecFor(pane: PaneSpec): { launch: LaunchSpec; profile: Pr
 // ---------------------------------------------------------------------------
 
 export function getActiveTab(): TabRuntime | undefined {
-  const state = getState();
-  return state.tabs.find((tab) => tab.id === state.activeTabId) ?? state.tabs[0];
+  return selectActiveTab(getState());
 }
 
 export function getFocusedPaneId(): string | undefined {
@@ -89,7 +98,7 @@ export function getFocusedPaneId(): string | undefined {
 }
 
 export function tabOfPane(paneId: string): TabRuntime | undefined {
-  return getState().tabs.find((tab) => paneId in tab.panes);
+  return findTabOfPane(paneId);
 }
 
 export function runtimeOf(paneId: string): PaneRuntime | undefined {
@@ -135,15 +144,12 @@ function describeBusy(paneIds: string[]): string[] {
 const EXE_TITLE = /^(?:administrator:\s*)?(?:[a-z]:\\|\\\\)?(?:[^\\/:*?"<>|\r\n]+[\\/])*([^\\/:*?"<>|\r\n]+?)(?:\.exe)?(?:\s+-\s+.*)?$/i;
 
 /** Display title of a pane: user title > program title > folder > profile. */
-export function paneTitle(paneId: string): string {
-  const tab = tabOfPane(paneId);
-  const spec = tab?.panes[paneId];
+export function paneTitle(paneId: string, spec: PaneSpec | undefined = tabOfPane(paneId)?.panes[paneId]): string {
   if (spec?.title) {
     return spec.title;
   }
 
   const runtime = runtimeOf(paneId);
-  const profile = findProfile(spec?.profileId);
   const rawTitle = runtime?.title?.trim();
   // Titles without a single letter or digit ("\\", "--") say nothing.
   const programTitle = rawTitle && /[\p{L}\p{N}]/u.test(rawTitle) ? rawTitle : undefined;
@@ -170,7 +176,7 @@ export function paneTitle(paneId: string): string {
     }
   }
 
-  return runtime?.kind === 'handoff' ? 'Console' : profile.name;
+  return runtime?.kind === 'handoff' ? 'Console' : findProfile(spec?.profileId).name;
 }
 
 export function folderName(cwd: string, homeDir: string): string {
@@ -185,7 +191,7 @@ export function folderName(cwd: string, homeDir: string): string {
 }
 
 export function tabTitle(tab: TabRuntime): string {
-  return tab.title || paneTitle(tab.focusedPaneId) || 'Terminal';
+  return tab.title || paneTitle(tab.focusedPaneId, tab.panes[tab.focusedPaneId]) || 'Terminal';
 }
 
 export function shortenPath(cwd: string | undefined, homeDir: string): string {
@@ -331,10 +337,13 @@ export function focusPane(paneId: string): void {
   if (!tab) {
     return;
   }
-  setState((state) => ({
-    activeTabId: tab.id,
-    tabs: state.tabs.map((entry) => (entry.id === tab.id ? { ...entry, focusedPaneId: paneId } : entry)),
-  }));
+  setState((state) => {
+    if (tab.focusedPaneId === paneId) return state.activeTabId === tab.id ? state : { activeTabId: tab.id };
+    return {
+      activeTabId: tab.id,
+      tabs: state.tabs.map((entry) => (entry.id === tab.id ? { ...entry, focusedPaneId: paneId } : entry)),
+    };
+  });
   patchRuntime(paneId, { activity: false, bell: false });
   focusPaneSoon(paneId);
 }
@@ -348,10 +357,17 @@ export function activateTab(tabId: string): void {
   if (!tab) {
     return;
   }
-  setState({ activeTabId: tabId });
-  for (const paneId of Object.keys(tab.panes)) {
-    patchRuntime(paneId, { activity: false, bell: false });
-  }
+  setState((state) => {
+    let runtime = state.runtime;
+    for (const paneId of Object.keys(tab.panes)) {
+      const pane = runtime[paneId];
+      if (pane?.activity || pane?.bell) {
+        if (runtime === state.runtime) runtime = { ...runtime };
+        runtime[paneId] = { ...pane, activity: false, bell: false };
+      }
+    }
+    return state.activeTabId === tabId && state.runtime === runtime ? state : { activeTabId: tabId, runtime };
+  });
   focusPaneSoon(tab.focusedPaneId);
 }
 
@@ -553,11 +569,17 @@ export function resizeFocused(edge: Edge): void {
   if (!tab) {
     return;
   }
-  updateTab(tab.id, (current) => ({ ...current, layout: resizeInLayout(current.layout, current.focusedPaneId, edge, 0.04) }));
+  updateTab(tab.id, (current) => {
+    const layout = resizeInLayout(current.layout, current.focusedPaneId, edge, 0.04);
+    return layout === current.layout ? current : { ...current, layout };
+  });
 }
 
 export function setSplitSizes(tabId: string, path: number[], sizes: number[]): void {
-  updateTab(tabId, (current) => ({ ...current, layout: setSizesAtPath(current.layout, path, sizes) }));
+  updateTab(tabId, (current) => {
+    const layout = setSizesAtPath(current.layout, path, sizes);
+    return layout === current.layout ? current : { ...current, layout };
+  });
 }
 
 export function equalizeTab(tabId?: string): void {
@@ -1070,8 +1092,9 @@ export const pendingPasteResolvers = new Map<string, (value: string | null) => v
 
 export function commandFinished(paneId: string, record: CommandRecord): void {
   const { settings, flags } = getState();
-  const cwd = runtimeOf(paneId)?.cwd;
-  if (cwd && settings.gitStatus) {
+  const pane = runtimeOf(paneId);
+  const cwd = pane?.cwd;
+  if (cwd && settings.gitStatus && pane.shellKind !== 'ssh') {
     window.lookout.gitRefresh(cwd);
   }
 

@@ -1,6 +1,6 @@
 import type { SessionInfo } from '../shared/host-protocol';
-import type { TaskbarProgress } from '../shared/ipc';
-import { DEFAULT_SIDEBAR_WIDTH, getState, gitKey, patchRuntime, pushToast, setState, useApp, type TabRuntime } from './store';
+import { installWindowEffects } from './window-effects';
+import { DEFAULT_SIDEBAR_WIDTH, findTabOfPane, getState, patchRuntime, pushToast, setState, type TabRuntime } from './store';
 import {
   broadcastTargets,
   closePane,
@@ -18,7 +18,6 @@ import {
   restartPane,
   runCommand,
   snapshotWindow,
-  tabTitle,
 } from './actions';
 import { eventChord, isAltGr } from '../terminal/keymap';
 import { terminals } from '../terminal/terminal-manager';
@@ -44,13 +43,12 @@ export async function boot(): Promise<void> {
   bridge.onSettings((settings, warnings) => {
     setState({ settings, settingsWarnings: warnings });
     terminals.applySettings(settings, (paneId) => {
-      const tab = getState().tabs.find((entry) => paneId in entry.panes);
+      const tab = findTabOfPane(paneId);
       return tab ? findProfile(tab.panes[paneId].profileId) : undefined;
     });
   });
   bridge.onWorkspaces((workspaces) => setState({ workspaces }));
   bridge.onRecentDirectories((recentDirectories) => setState({ recentDirectories }));
-  bridge.onGit((cwd, status) => setState((state) => ({ git: { ...state.git, [gitKey(cwd)]: status } })));
   bridge.onWindowFlags((flags) => {
     setState({ flags });
     if (!flags.focused) {
@@ -142,9 +140,8 @@ export async function boot(): Promise<void> {
   await Promise.all(tabs.map((tab) => hydrateTab(tab, live)));
 
   installKeyboard();
-  installPersistence();
-  installTaskbarAndTitle();
-  installGitWatching();
+  installWindowEffects(bridge);
+  window.addEventListener('beforeunload', () => bridge.saveWindow(snapshotWindow()));
 
   // Read-only debug handle for automated UI tests (the renderer is sandboxed).
   Object.assign(window, {
@@ -279,136 +276,4 @@ function installKeyboard(): void {
   );
 
   window.addEventListener('blur', () => terminals.blurAll());
-}
-
-// ---------------------------------------------------------------------------
-// Persistence
-// ---------------------------------------------------------------------------
-
-function installPersistence(): void {
-  let timer: number | null = null;
-  const save = () => {
-    timer = null;
-    window.lookout.saveWindow(snapshotWindow());
-  };
-  const schedule = () => {
-    if (timer !== null) {
-      window.clearTimeout(timer);
-    }
-    timer = window.setTimeout(save, 150);
-  };
-
-  let previousTabs = getState().tabs;
-  let previousActive = getState().activeTabId;
-  let previousSidebar = `${getState().sidebarCollapsed}|${getState().sidebarWidth}`;
-  let previousCwds = cwdSignature();
-  useApp.subscribe((state) => {
-    const sidebar = `${state.sidebarCollapsed}|${state.sidebarWidth}`;
-    const cwds = cwdSignature();
-    if (state.tabs !== previousTabs || state.activeTabId !== previousActive || sidebar !== previousSidebar || cwds !== previousCwds) {
-      previousTabs = state.tabs;
-      previousActive = state.activeTabId;
-      previousSidebar = sidebar;
-      previousCwds = cwds;
-      schedule();
-    }
-  });
-
-  window.addEventListener('beforeunload', save);
-  save();
-}
-
-function cwdSignature(): string {
-  const { runtime } = getState();
-  return Object.keys(runtime)
-    .map((paneId) => `${paneId}=${runtime[paneId].cwd ?? ''}`)
-    .join('|');
-}
-
-// ---------------------------------------------------------------------------
-// Taskbar progress & window title
-// ---------------------------------------------------------------------------
-
-function installTaskbarAndTitle(): void {
-  let lastProgress = '';
-  let lastTitle = '';
-
-  const update = () => {
-    const state = getState();
-    let progress: TaskbarProgress = { mode: 'none', value: 0 };
-    const rank = { none: 0, normal: 1, paused: 2, indeterminate: 3, error: 4 } as const;
-    for (const runtime of Object.values(state.runtime)) {
-      if (!runtime.progress) {
-        continue;
-      }
-      const mode: TaskbarProgress['mode'] =
-        runtime.progress.state === 2 ? 'error' : runtime.progress.state === 3 ? 'indeterminate' : runtime.progress.state === 4 ? 'paused' : 'normal';
-      if (rank[mode] > rank[progress.mode]) {
-        progress = { mode, value: runtime.progress.value / 100 };
-      }
-    }
-
-    const key = `${progress.mode}|${progress.value}`;
-    if (key !== lastProgress) {
-      lastProgress = key;
-      window.lookout.setProgress(progress);
-    }
-
-    const tab = getActiveTab();
-    const title = tab ? tabTitle(tab) : '';
-    if (title !== lastTitle) {
-      lastTitle = title;
-      window.lookout.setTitle(title);
-    }
-  };
-
-  useApp.subscribe(update);
-  update();
-}
-
-// ---------------------------------------------------------------------------
-// Git
-// ---------------------------------------------------------------------------
-
-function installGitWatching(): void {
-  const watched = new Set<string>();
-
-  const sync = () => {
-    const state = getState();
-    const wanted = new Set<string>();
-    if (state.settings.gitStatus) {
-      for (const tab of state.tabs) {
-        for (const paneId of Object.keys(tab.panes)) {
-          const cwd = state.runtime[paneId]?.cwd;
-          if (cwd && state.runtime[paneId]?.shellKind !== 'ssh') {
-            wanted.add(cwd);
-          }
-        }
-      }
-    }
-
-    for (const cwd of wanted) {
-      if (!watched.has(cwd)) {
-        watched.add(cwd);
-        window.lookout.gitWatch(cwd);
-      }
-    }
-    for (const cwd of [...watched]) {
-      if (!wanted.has(cwd)) {
-        watched.delete(cwd);
-        window.lookout.gitUnwatch(cwd);
-      }
-    }
-  };
-
-  let timer: number | null = null;
-  useApp.subscribe(() => {
-    if (timer === null) {
-      timer = window.setTimeout(() => {
-        timer = null;
-        sync();
-      }, 300);
-    }
-  });
-  sync();
 }

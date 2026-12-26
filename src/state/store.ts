@@ -190,7 +190,12 @@ export const getState = useApp.getState;
 export const setState = useApp.setState;
 
 export function patchUi(patch: Partial<UiState>): void {
-  setState((state) => ({ ui: { ...state.ui, ...patch } }));
+  setState((state) => {
+    for (const key of Object.keys(patch) as Array<keyof UiState>) {
+      if (state.ui[key] !== patch[key]) return { ui: { ...state.ui, ...patch } };
+    }
+    return state;
+  });
 }
 
 export function patchRuntime(paneId: string, patch: Partial<PaneRuntime>): void {
@@ -203,6 +208,10 @@ export function patchRuntime(paneId: string, patch: Partial<PaneRuntime>): void 
     let changed = false;
     for (const key of Object.keys(patch) as Array<keyof PaneRuntime>) {
       if (current[key] !== patch[key]) {
+        // Many tools repeat the same OSC progress value on every output chunk.
+        if (key === 'progress' && current.progress?.state === patch.progress?.state && current.progress?.value === patch.progress?.value) {
+          continue;
+        }
         changed = true;
         break;
       }
@@ -226,16 +235,39 @@ export function createRuntime(kind: 'shell' | 'handoff' = 'shell'): PaneRuntime 
 }
 
 export function updateTab(tabId: string, update: (tab: TabRuntime) => TabRuntime): void {
-  setState((state) => ({ tabs: state.tabs.map((tab) => (tab.id === tabId ? update(tab) : tab)) }));
+  setState((state) => {
+    const index = state.tabs.findIndex((tab) => tab.id === tabId);
+    if (index < 0) return state;
+    const tab = update(state.tabs[index]);
+    if (tab === state.tabs[index]) return state;
+    return { tabs: state.tabs.with(index, tab) };
+  });
 }
+
+// The tabs array is immutable. Reuse one index per snapshot instead of scanning
+// every tab on input, title updates, settings changes, and palette construction.
+const paneOwners = new WeakMap<TabRuntime[], Map<string, TabRuntime>>();
 
 export function findTabOfPane(paneId: string): TabRuntime | undefined {
-  return getState().tabs.find((tab) => paneId in tab.panes);
+  const { tabs } = getState();
+  let owners = paneOwners.get(tabs);
+  if (!owners) {
+    owners = new Map();
+    for (const tab of tabs) {
+      for (const id of Object.keys(tab.panes)) owners.set(id, tab);
+    }
+    paneOwners.set(tabs, owners);
+  }
+  return owners.get(paneId);
 }
 
-export function activeTab(): TabRuntime | undefined {
-  const state = getState();
-  return state.tabs.find((tab) => tab.id === state.activeTabId);
+let active: { tabs: TabRuntime[]; id: string | null; tab: TabRuntime | undefined } | undefined;
+
+export function selectActiveTab({ tabs, activeTabId }: Pick<AppState, 'tabs' | 'activeTabId'>): TabRuntime | undefined {
+  if (!active || active.tabs !== tabs || active.id !== activeTabId) {
+    active = { tabs, id: activeTabId, tab: tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] };
+  }
+  return active.tab;
 }
 
 let toastCounter = 0;
