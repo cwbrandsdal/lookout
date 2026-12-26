@@ -65,6 +65,17 @@ export class MirrorQueue {
     if (!this.draining && !this.writing) schedule(this);
   }
 
+  /** Remove an abandoned snapshot without dropping any of its ordered output. */
+  cancel(snapshot: () => void): void {
+    const index = this.operations.lastIndexOf(snapshot);
+    if (index < this.head) return;
+    this.operations.splice(index, 1);
+    if (this.head === this.operations.length) {
+      this.operations.length = this.head = 0;
+      ready.delete(this);
+    }
+  }
+
   dispose(): void {
     ready.delete(this);
     this.disposed = true;

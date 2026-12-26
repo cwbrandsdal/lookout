@@ -11,6 +11,34 @@ function queue(write: Terminal['write'], progress = () => {}) {
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 describe('MirrorQueue', () => {
+  it('removes stopped snapshots while preserving a pending write and later cuts', async () => {
+    let release!: () => void;
+    const events: string[] = [];
+    const { mirror } = queue((data, done) => {
+      events.push(String(data));
+      if (data === 'A') release = done!;
+      else done!();
+    });
+    const abandoned = vi.fn();
+    mirror.enqueue({ data: 'A', delivery: 'detached' });
+    mirror.enqueue(abandoned);
+    await tick();
+    for (let i = 0; i < 64; i++) {
+      mirror.cancel(abandoned);
+      mirror.enqueue(abandoned);
+    }
+    mirror.enqueue({ data: 'B', delivery: 'detached' });
+    mirror.cancel(abandoned);
+    expect(mirror.pending).toBe(2);
+    const saved = new Promise<void>((resolve) => mirror.enqueue(resolve));
+    release();
+    await saved;
+    expect(events).toEqual(['A', 'B']);
+    expect(mirror.pending).toBe(0);
+    expect(abandoned).not.toHaveBeenCalled();
+    mirror.dispose();
+  });
+
   it('runs other terminals while one write stalls, and drops late callbacks after disposal', async () => {
     let release!: () => void;
     const stall = queue((_, done) => { release = done!; });

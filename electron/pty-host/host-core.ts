@@ -442,7 +442,8 @@ export class PtyHost {
       const options = { scrollback, excludeAltBuffer: true, excludeModes: true };
       const results = await Promise.all(sessions.map(async (session) => {
         const { id: sessionId, paneId, ownerWindowId } = session;
-        const data = await Promise.race([session.serialize(options), timeout]).catch(() => null);
+        // Also release the queued snapshot itself if the parser never returns.
+        const data = await Promise.race([session.serialize(options, timeout), timeout]).catch(() => null);
         return data === null ? null : { sessionId, paneId, ownerWindowId, data };
       }));
       this.postToMain({ type: 'serialize-result', requestId, buffers: results.filter((entry) => entry !== null) });

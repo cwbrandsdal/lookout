@@ -45,6 +45,52 @@ function reference() {
 }
 
 describe('ordered headless mirror', () => {
+  it('expires only the abandoned save and disposes after the last accepted snapshot', async () => {
+    const { session, pty } = setup();
+    pty.emitData('first');
+    const abandoned = session.serialize({}, Promise.resolve(null));
+    pty.emitData(' second');
+    const retained = session.serialize({});
+    pty.emitData(' after');
+    session.dispose(true);
+    expect(await abandoned).toBeNull();
+    expect(await retained).toBe('first second');
+    expect(await session.serialize({})).toBeNull();
+  });
+
+  it('disposes a retired mirror as soon as its last wait expires', async () => {
+    const { session, pty } = setup();
+    pty.emitData('pending');
+    const saves = Array.from({ length: 12 }, () => session.serialize({}, Promise.resolve(null)));
+    session.dispose(true);
+    expect(await Promise.all(saves)).toEqual(Array(12).fill(null));
+    expect(session.flowState.mirrorPending).toBe(0);
+    expect(await session.serialize({})).toBeNull();
+  });
+
+  it('preserves intervening saves when a series of reattaches is superseded', async () => {
+    const { session, pty, port } = setup();
+    pty.emitData('first');
+    session.attach(port, 'w', 'pane', 'old', 80, 24);
+    const first = session.serialize({});
+    pty.emitData(' second');
+    const next = new FakePort();
+    session.attach(next, 'w', 'pane', 'next', 80, 24);
+    pty.emitData(' third');
+    const second = session.serialize({});
+    session.detach();
+    const current = new FakePort();
+    session.attach(current, 'w', 'pane', 'current', 80, 24);
+    pty.emitData(' tail');
+    expect(await Promise.all([first, second, session.serialize({})])).toEqual(['first', 'first second third', 'first second third tail']);
+    expect(port.messages).toMatchObject([{ type: 'attach-result', ok: false, requestId: 'old' }]);
+    expect(next.messages).toMatchObject([{ type: 'attach-result', ok: false, requestId: 'next' }]);
+    expect(current.messages).toMatchObject([
+      { type: 'attach-result', ok: true, requestId: 'current', snapshot: 'first second third' },
+      { type: 'data', data: ' tail' },
+    ]);
+  });
+
   it('distinguishes an empty screen from an unavailable or abandoned cut', async () => {
     const { session, pty } = setup();
     const options = { excludeAltBuffer: true, excludeModes: true };

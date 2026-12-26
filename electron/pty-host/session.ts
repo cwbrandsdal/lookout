@@ -136,6 +136,9 @@ export class Session {
   private port: OutputPort | null = null;
   private sixel = false;
   private pendingAttach: PendingAttach | null = null;
+  private readonly finishAttach = () => {
+    if (this.pendingAttach) this.completeAttach(this.pendingAttach);
+  };
   private disposed = false;
   private readonly terminal: HeadlessTerminalType;
   private readonly serializer: SerializeAddonInstance;
@@ -318,7 +321,7 @@ export class Session {
       rows: isValidDimension(rows) ? rows : this.rows,
     };
     this.pendingAttach = token;
-    this.mirror.enqueue(() => this.completeAttach(token));
+    this.mirror.enqueue(this.finishAttach);
     // An ACK from the same port can still arrive for a previous batch.
     if (!samePort || this.exited) this.resetFlow();
     else this.updatePause();
@@ -413,20 +416,27 @@ export class Session {
   }
 
   /** Include batched output at this cut. Null means unavailable, '' is a cleared screen. */
-  serialize(options: ISerializeOptions): Promise<string | null> {
+  serialize(options: ISerializeOptions, timeout?: Promise<null>): Promise<string | null> {
     return new Promise((resolve) => {
       if (this.disposed) {
         resolve(null);
         return;
       }
       this.queueOutput();
-      const waiter = () => resolve(null);
-      this.mirrorWaiters.add(waiter);
-      this.mirror.enqueue(() => {
-        this.mirrorWaiters.delete(waiter);
-        resolve(this.serializeNow(options));
+      const finish = (data: string | null) => {
+        this.mirrorWaiters.delete(cancel);
+        resolve(data);
         if (this.disposeAfterSave && !this.mirrorWaiters.size) this.dispose();
-      });
+      };
+      const save = () => finish(this.serializeNow(options));
+      const cancel = () => {
+        if (!this.mirrorWaiters.has(cancel)) return;
+        this.mirror.cancel(save);
+        finish(null);
+      };
+      this.mirrorWaiters.add(cancel);
+      this.mirror.enqueue(save);
+      void timeout?.then(cancel);
       this.deliver();
     });
   }
@@ -623,6 +633,7 @@ export class Session {
   }
 
   private abandonOutput(): void {
+    if (this.pendingAttach) this.mirror.cancel(this.finishAttach);
     // The bytes are part of the next snapshot. Never post them to a stale
     // port. Leave them marked detached for any terminal queries.
     this.queueOutput();
