@@ -11,6 +11,8 @@ import { _electron as electron } from 'playwright-core';
 const { values } = parseArgs({
   options: {
     root: { type: 'string' },
+    exe: { type: 'string' },
+    switches: { type: 'string', default: '0' },
     tabs: { type: 'string', default: '8' },
     panes: { type: 'string', default: '1' },
     lines: { type: 'string', default: '4000' },
@@ -21,15 +23,16 @@ const { values } = parseArgs({
   },
 });
 const root = path.resolve(values.root ?? path.join(path.dirname(fileURLToPath(import.meta.url)), '..'));
+const switches = Number(values.switches);
 const tabs = Number(values.tabs);
 const panes = Number(values.panes);
 const lines = Number(values.lines);
 const cycles = Number(values.cycles);
 const idle = Number(values.idle);
 const soak = Number(values.soak);
-assert.ok([tabs, panes, lines, cycles, idle, soak].every(Number.isSafeInteger));
+assert.ok([tabs, panes, lines, cycles, idle, soak, switches].every(Number.isSafeInteger));
 assert.ok(tabs > 0 && panes > 0 && panes <= 8 && tabs * panes <= 128);
-assert.ok(lines > 0 && lines <= 200_000 && cycles > 0 && idle >= 0 && soak >= 0);
+assert.ok(lines > 0 && lines <= 200_000 && cycles > 0 && idle >= 0 && soak >= 0 && switches >= 0);
 assert.ok(['auto', 'off'].includes(values.gpu));
 const total = tabs * panes;
 const temp = await realpath(os.tmpdir());
@@ -40,7 +43,7 @@ for (const name of ['ELECTRON_RUN_AS_NODE', 'LOOKOUT_TEST_ELEVATED', 'LOOKOUT_TE
   delete env[name];
 }
 const round = (n) => Math.round(n * 100) / 100;
-const result = { tabs, panes, lines, cycles, gpu: values.gpu, idle, outputMs: [], tabSwitchMs: [], promptMs: [] };
+const result = { tabs, panes, lines, cycles, switches, soak, gpu: values.gpu, idle, outputMs: [], tabSwitchMs: [], tabCommitMs: [], promptMs: [] };
 const issues = [];
 let app;
 let page;
@@ -82,6 +85,7 @@ async function metrics() {
       privateMiB: Math.round(list.reduce((sum, p) => sum + p.memory.privateBytes, 0) / 1024),
       cpuMs: Math.round(list.reduce((sum, p) => sum + p.cpu.cumulativeCPUUsage, 0) * 1000),
       processes: list.length,
+      memory: list.map((p) => ({ type: p.type, name: p.name ?? '', privateMiB: Math.round(p.memory.privateBytes / 1024) })),
     };
   });
 }
@@ -89,8 +93,8 @@ async function metrics() {
 async function launch() {
   const start = performance.now();
   app = await electron.launch({
-    executablePath: path.join(root, 'node_modules', 'electron', 'dist', 'electron.exe'),
-    args: [root], cwd: root, env, timeout: 60_000,
+    executablePath: values.exe ? path.resolve(values.exe) : path.join(root, 'node_modules', 'electron', 'dist', 'electron.exe'),
+    args: values.exe ? [] : [root], cwd: root, env, timeout: 60_000,
   });
   page = await app.firstWindow();
   page.on('pageerror', (error) => issues.push(error.message));
@@ -140,29 +144,57 @@ async function command(input) {
   return { paneId, ms: round(elapsedMs) };
 }
 
-async function cycle(index) {
-  const ms = await page.evaluate(async () => {
+async function switchTab() {
+  const { commit, elapsed } = await page.evaluate(async () => {
     const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
     await frame();
+    const debug = window.__lookoutDebug;
+    const { tabs, activeTabId } = debug.state();
+    const next = tabs[(tabs.findIndex((tab) => tab.id === activeTabId) + 1) % tabs.length];
+    const selector = '[data-pane-id="' + next.focusedPaneId + '"] .xterm';
+    // Record the React DOM commit separately. Two animation frames give xterm
+    // a chance to paint, but can't distinguish two fast commits at 60 Hz.
+    let commit;
+    const observer = new MutationObserver(() => {
+      if (document.querySelector(selector)) {
+        commit = performance.now() - start;
+        observer.disconnect();
+      }
+    });
+    if (tabs.length > 1) observer.observe(document.body, { childList: true, subtree: true });
     const start = performance.now();
-    window.__lookoutDebug.run('nextTab');
+    debug.run('nextTab');
     await frame();
     await frame();
-    return performance.now() - start;
+    const elapsed = performance.now() - start;
+    observer.disconnect();
+    if (debug.state().activeTabId !== next.id || !document.querySelector(selector) || (tabs.length > 1 && commit === undefined)) {
+      throw new Error('Expected terminal did not mount after tab switch');
+    }
+    return { commit, elapsed };
   });
-  result.tabSwitchMs.push(round(ms));
+  if (commit !== undefined) result.tabCommitMs.push(round(commit));
+  return round(elapsed);
+}
+
+async function cycle(index) {
+  result.tabSwitchMs.push(await switchTab());
   const { ms: promptMs } = await command('echo PING-' + index);
   result.promptMs.push(promptMs);
-  const output = await command('type output.txt');
+  const output = await command('type output.txt & echo DONE-' + index);
   result.outputMs.push(output.ms);
-  const verified = await page.evaluate(({ id, lines }) => {
+  const verified = await page.evaluate(({ id, lines, index }) => {
     const debug = window.__lookoutDebug;
-    const text = debug.bufferText(id);
-    if (!text.includes('PERF-END')) return false;
-    if (debug.info(id).cols < 62 || lines > 9500) return true;
-    const last = Array.from(text.matchAll(/job (\d{6})  INFO/g)).slice(-lines);
-    return last.length === lines && last.every((match, i) => Number(match[1]) === i);
-  }, { id: output.paneId, lines });
+    // Normalize row wraps, including narrow splits. Check the full retained
+    // suffix even when the output exceeds the 10k-line scrollback.
+    const text = debug.bufferText(id).replace(/\s/g, '');
+    const start = text.lastIndexOf('PERF-END');
+    if (start < 0 || !text.slice(start).includes('DONE-' + index)) return false;
+    const rowsPerJob = Math.ceil(57 / debug.info(id).cols);
+    const retained = Math.min(lines, Math.floor(9800 / rowsPerJob));
+    const last = Array.from(text.slice(0, start).matchAll(/job(\d{6})INFOprocesseditemwith64bytes,status=OK/g)).slice(-retained);
+    return last.length === retained && last.every((match, i) => Number(match[1]) === lines - retained + i);
+  }, { id: output.paneId, lines, index });
   assert.ok(verified, 'Incomplete or misordered output at next prompt');
   return output.paneId;
 }
@@ -181,7 +213,7 @@ try {
   }
   const written = new Set();
   for (let i = 0; i < cycles; i++) written.add(await cycle(i));
-  if (soak) {
+  if (soak || switches) {
     // Keep the test out of the way during an extended run. Lookout keeps parsing
     // hidden windows. Sample retained memory separately from peak allocations.
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].hide());
@@ -192,22 +224,43 @@ try {
       await cdp.send('HeapProfiler.collectGarbage');
       const { usedSize } = await cdp.send('Runtime.getHeapUsage');
       const { nodes, jsEventListeners } = await cdp.send('Memory.getDOMCounters');
-      const data = { seconds: round((performance.now() - begin) / 1000), heapMiB: round(usedSize / 2 ** 20),
+      const counts = await page.evaluate(() => {
+        const debug = window.__lookoutDebug;
+        const info = Object.keys(debug.state().runtime).map((id) => debug.info(id));
+        return {
+          webgl: info.filter((pane) => pane?.webgl).length,
+          commands: info.reduce((total, pane) => total + (pane?.commands ?? 0), 0),
+        };
+      });
+      const data = { ...counts, seconds: round((performance.now() - begin) / 1000), heapMiB: round(usedSize / 2 ** 20),
         nodes, jsEventListeners, ...await metrics() };
       result.samples.push(data);
       console.error(JSON.stringify(data));
     };
     await sample();
+    // Switch without sending anything to separate view churn from output.
+    if (switches) {
+      result.switchOnlyMs = [];
+      for (let index = 0; index < switches; index++) {
+        result.switchOnlyMs.push(await switchTab());
+        if ((index + 1) % 64 === 0) await sample();
+      }
+    }
+    const soakStart = performance.now();
     let nextSample = 60_000;
-    while (performance.now() - begin < soak * 1000) {
+    while (performance.now() - soakStart < soak * 1000) {
       written.add(await cycle(result.outputMs.length));
       await page.waitForTimeout(5000);
-      if (performance.now() - begin >= nextSample) {
+      if (performance.now() - soakStart >= nextSample) {
         await sample();
         nextSample += 60_000;
       }
     }
     await sample();
+    if (switches && idle) {
+      await page.waitForTimeout(idle * 1000);
+      await sample();
+    }
     await cdp.detach();
   }
   result.afterOutput = await metrics();
