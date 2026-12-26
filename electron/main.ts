@@ -635,6 +635,7 @@ function registerIpc(): void {
       elevated,
       isPackaged: app.isPackaged,
       homeDir: os.homedir(),
+      reconnecting: host.hasWindow(managed.id),
       restoredPaneIds: settings().window.restoreBuffers && managed.spec.tabs.length ? await listRestoredPaneIds() : [],
       pendingActions: windows.takePendingActions(managed),
       notices,

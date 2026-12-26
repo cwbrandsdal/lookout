@@ -10,7 +10,7 @@ import {
   getActiveTab,
   getKeymap,
   handleWindowAction,
-  hydrateTab,
+  hydrateWindow,
   isPaneVisible,
   newTab,
   paneNotification,
@@ -123,11 +123,10 @@ export async function boot(): Promise<void> {
     pushToast({ tone: 'error', title: 'The terminal host restarted', body: 'Press Enter in a pane to start a new shell.' });
   };
   bridge.requestHostPort();
-  await terminals.host.whenConnected();
 
   // Renderer reload: reattach to sessions that are still alive.
   const live = new Map<string, SessionInfo>();
-  if (tabs.length) {
+  if (tabs.length && payload.reconnecting) {
     try {
       for (const session of await terminals.host.list()) {
         if (session.paneId) live.set(session.paneId, session);
@@ -138,7 +137,7 @@ export async function boot(): Promise<void> {
       return;
     }
   }
-  await Promise.all(tabs.map((tab) => hydrateTab(tab, live)));
+  if (tabs.length) await hydrateWindow(tabs, live);
 
   installKeyboard();
   installWindowEffects(bridge);

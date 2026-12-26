@@ -22,7 +22,7 @@ import type { ProfileDefinition } from '../shared/settings';
 import { newId, type LayoutNode, type PaneSpec, type TabSpec, type WindowSpec, type WorkspaceTemplate } from '../shared/session';
 import { resolveKeymap, type ResolvedBinding } from '../terminal/keymap';
 import { formatDuration, initRuntime, terminals, type CommandRecord } from '../terminal/terminal-manager';
-import { findTabOfPane, getState, patchRuntime, patchUi, pushToast, selectActiveTab, setState, updateTab, type PaneDropTarget, type PaneRuntime, type TabRuntime } from './store';
+import { createRuntime, findTabOfPane, getState, patchRuntime, patchUi, pushToast, selectActiveTab, setState, updateTab, type PaneDropTarget, type PaneRuntime, type TabRuntime } from './store';
 
 // ---------------------------------------------------------------------------
 // Profiles & launch specs
@@ -217,26 +217,70 @@ function inheritedCwd(fromPaneId?: string): string | undefined {
   return runtime?.cwd ?? spec?.cwd;
 }
 
-function startPane(spec: PaneSpec, restored = false): void {
-  initRuntime(spec.id, 'shell', { cwd: spec.cwd });
+function startPane(spec: PaneSpec, restored = false): Promise<void> {
+  if (!getState().runtime[spec.id]) initRuntime(spec.id, 'shell', { cwd: spec.cwd });
   const { launch, profile } = launchSpecFor(spec);
   const restoreBuffer = restored && getState().settings.window.restoreBuffers && getState().restoredPaneIds.has(spec.id);
-  void terminals.start(spec.id, launch, profile, restoreBuffer ? window.lookout.getRestoredBuffer(spec.id) : undefined);
+  return terminals.start(spec.id, launch, profile, restoreBuffer ? window.lookout.getRestoredBuffer(spec.id) : undefined);
 }
 
-/** Brings up a restored tab: adopts live sessions (renderer reload) or starts fresh shells. */
-export async function hydrateTab(tab: TabRuntime, liveSessions: Map<string, SessionInfo>): Promise<void> {
-  for (const spec of Object.values(tab.panes)) {
-    const live = liveSessions.get(spec.id);
-    if (live) {
-      initRuntime(spec.id, live.kind, { cwd: spec.cwd ?? live.cwd });
-      const result = await terminals.adopt(spec.id, live.sessionId, findProfile(spec.profileId));
-      if (result !== 'missing') {
-        continue;
-      }
+// Limit concurrent background buffer reads, xterm construction and ConPTY
+// creation. Do not wait for activation: commands in hidden tabs must still run.
+const BACKGROUND_LAUNCHES = 6;
+
+async function launchBackground(pending: Set<string>): Promise<void> {
+  while (pending.size) {
+    const focused = getFocusedPaneId();
+    const id = focused && pending.has(focused) ? focused : pending.values().next().value!;
+    pending.delete(id);
+    // The pane may have moved, closed, or been restarted while waiting.
+    const spec = tabOfPane(id)?.panes[id];
+    if (spec && runtimeOf(id)?.status === 'starting' && !terminals.hasStarted(id)) {
+      await startPane(spec, true);
     }
-    startPane(spec, true);
   }
+}
+
+/** Restore the focused pane first. A renderer reload must also claim live
+ * sessions immediately so they can be moved or closed while snapshots arrive. */
+export async function hydrateWindow(tabs: TabRuntime[], live: Map<string, SessionInfo>): Promise<void> {
+  const active = getActiveTab();
+  const runtime: Record<string, PaneRuntime> = {};
+  for (const tab of tabs) {
+    for (const pane of Object.values(tab.panes)) {
+      const session = live.get(pane.id);
+      runtime[pane.id] = { ...createRuntime(session?.kind), cwd: pane.cwd ?? session?.cwd };
+    }
+  }
+  setState({ runtime });
+
+  const pending = new Set<string>();
+  const visible: Promise<void>[] = [];
+  const restore = (pane: PaneSpec, foreground: boolean) => {
+    const session = live.get(pane.id);
+    if (session) {
+      const adopted = terminals.adopt(pane.id, session.sessionId, findProfile(pane.profileId)).then((result) => {
+        if (result === 'missing') void startPane(pane, true);
+      });
+      if (foreground) visible.push(adopted);
+    } else if (foreground) {
+      void startPane(pane, true);
+    } else {
+      pending.add(pane.id);
+    }
+  };
+  if (active) restore(active.panes[active.focusedPaneId], true);
+  for (const tab of tabs) {
+    for (const pane of Object.values(tab.panes)) {
+      if (pane.id !== active?.focusedPaneId) restore(pane, tab === active);
+    }
+  }
+  if (pending.size) {
+    window.setTimeout(() => {
+      for (let i = 0; i < BACKGROUND_LAUNCHES && pending.size; i++) void launchBackground(pending);
+    }, 0);
+  }
+  if (visible.length) await Promise.all(visible);
 }
 
 export interface NewPaneOptions {

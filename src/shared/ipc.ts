@@ -75,6 +75,8 @@ export interface BootstrapPayload {
   elevated: boolean;
   isPackaged: boolean;
   homeDir: string;
+  /** Only an existing window can have sessions to reclaim after renderer reload. */
+  reconnecting: boolean;
   /** Pane ids that have a serialized buffer from the previous run. */
   restoredPaneIds: string[];
   /** Actions queued for this window when it was created (CLI args, moved tab). */

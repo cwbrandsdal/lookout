@@ -128,6 +128,10 @@ export class PtyHostClient {
     });
   }
 
+  hasWindow(windowId: string): boolean {
+    return this.windows.has(windowId);
+  }
+
   /** Creates a fresh MessageChannel between the host and a window's renderer. */
   connectWindow(windowId: string, webContents: WebContents): void {
     this.windows.set(windowId, webContents);

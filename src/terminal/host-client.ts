@@ -20,7 +20,6 @@ export class HostClient {
   private readonly unacked = new Map<string, number>();
   private ackTimer: number | null = null;
   private counter = 0;
-  private readonly connectedWaiters: Array<() => void> = [];
   /** Fired whenever a (new) port is connected; the first call is the initial connection. */
   onConnected: (isReconnect: boolean) => void = () => {};
   private connectedOnce = false;
@@ -61,12 +60,7 @@ export class HostClient {
       if (!('requestId' in message) || this.pending.has(message.requestId)) port.postMessage(message);
     }
     this.queue.length = 0;
-    this.connectedWaiters.splice(0).forEach((resolve) => resolve());
     this.onConnected(isReconnect);
-  }
-
-  whenConnected(): Promise<void> {
-    return this.port ? Promise.resolve() : new Promise((resolve) => this.connectedWaiters.push(resolve));
   }
 
   private send(message: RendererToHost): void {

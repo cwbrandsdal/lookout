@@ -139,6 +139,10 @@ export class TerminalManager {
     return this.panes.has(paneId);
   }
 
+  hasStarted(paneId: string): boolean {
+    return Boolean(this.panes.get(paneId)?.generation);
+  }
+
   // ---------------------------------------------------------------------------
   // Creation & options
   // ---------------------------------------------------------------------------
