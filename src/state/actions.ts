@@ -217,7 +217,7 @@ function inheritedCwd(fromPaneId?: string): string | undefined {
 
 function hasSavedBuffer(paneId: string): boolean {
   const { settings, restoredPaneIds } = getState();
-  return settings.window.restoreBuffers && restoredPaneIds.has(paneId);
+  return settings.window.restoreBuffers && restoredPaneIds.has(paneId.toLowerCase());
 }
 
 function startPane(spec: PaneSpec, restored = false): Promise<void> {

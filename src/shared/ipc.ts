@@ -84,7 +84,7 @@ export interface BootstrapPayload {
   /** After a transfer, a missing session must not silently rerun its command. */
   movedPaneIds?: string[];
   transferredSessions?: TransferredSessions;
-  /** Pane ids that have a serialized buffer from the previous run. */
+  /** Lowercase pane ids with saved buffers, matching Windows filename comparisons. */
   restoredPaneIds: string[];
   /** Actions queued for this window when it was created (CLI args, moved tab). */
   pendingActions: WindowAction[];

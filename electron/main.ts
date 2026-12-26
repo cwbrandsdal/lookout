@@ -206,7 +206,8 @@ async function bootstrap(): Promise<void> {
           const merged = mergeDetectedProfiles(current, detected);
           if (merged !== current) {
             await settingsStore.update((draft) => {
-              draft.profiles = merged;
+              // An editor save or UI change can finish while this update waits in the queue.
+              draft.profiles = settings().profiles === current ? merged : mergeDetectedProfiles(draft.profiles, detected);
             });
           }
         })
@@ -618,7 +619,12 @@ function broadcast(channel: string, ...args: unknown[]): void {
 async function listRestoredPaneIds(): Promise<string[]> {
   try {
     const entries = await readdir(path.join(app.getPath('userData'), 'buffers'));
-    return entries.filter((entry) => entry.endsWith('.vt')).map((entry) => entry.slice(0, -3));
+    const ids: string[] = [];
+    for (const entry of entries) {
+      const lower = entry.toLowerCase();
+      if (lower.endsWith('.vt')) ids.push(lower.slice(0, -3));
+    }
+    return ids;
   } catch {
     return [];
   }

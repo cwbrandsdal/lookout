@@ -122,6 +122,19 @@ describe('sanitizeState', () => {
 });
 
 describe('StateStore', () => {
+  it('stops admitting changes at disposal and saves the last accepted state', async () => {
+    const store = await open();
+    store.addRecentDirectory('accepted');
+    const listener = vi.fn();
+    store.onChange(listener);
+    const disposing = store.dispose();
+    store.addRecentDirectory('too-late');
+    await disposing;
+    expect(listener).not.toHaveBeenCalled();
+    expect(store.get().recentDirectories).toEqual(['accepted']);
+    expect((await readState()).recentDirectories).toEqual(['accepted']);
+  });
+
   it('starts empty, persists debounced changes and reloads them', async () => {
     const store = await open();
     expect(store.get().windows).toEqual([]);

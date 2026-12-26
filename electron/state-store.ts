@@ -564,14 +564,10 @@ export class StateStore {
     return this.saving;
   }
 
-  /** Flushes and stops the save timer. */
+  /** Stop accepting mutations before flushing the last accepted snapshot. */
   async dispose(): Promise<void> {
-    await this.flush();
     this.disposed = true;
-    if (this.saveTimer) {
-      clearTimeout(this.saveTimer);
-      this.saveTimer = null;
-    }
+    await this.flush();
     await this.lastBufferSave;
     if (this.pendingBufferDeletes.size > 0) {
       await Promise.all([...this.pendingBufferDeletes]);

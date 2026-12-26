@@ -116,6 +116,14 @@ describe('tab transfer', () => {
 });
 
 describe('window restore', () => {
+  it('discovers a history file case-insensitively without changing the pane id', async () => {
+    const tabs = [tab('PaneA')];
+    setState({ tabs, activeTabId: 'PaneA', restoredPaneIds: new Set(['panea']) });
+    await hydrateWindow(tabs, new Map());
+    expect(started()).toEqual(['PaneA']);
+    expect(window.lookout.getRestoredBuffer).toHaveBeenCalledExactlyOnceWith('PaneA');
+  });
+
   it('yields one frame after the focused history, then starts background work once', async () => {
     const tabs = [tab('active'), tab('hidden')];
     setState({ tabs, activeTabId: 'active', restoredPaneIds: new Set(['active', 'hidden']) });
