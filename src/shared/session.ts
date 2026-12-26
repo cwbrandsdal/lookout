@@ -43,6 +43,13 @@ export interface TabSpec {
   workspaceId?: string;
 }
 
+export const HANDOFF_PROFILE_ID = 'handoff';
+
+/** A console handed off by Windows has no launch command we can replay. */
+export function isRestorableTab(tab: TabSpec): boolean {
+  return !Object.values(tab.panes).some((pane) => pane.profileId === HANDOFF_PROFILE_ID);
+}
+
 export interface WindowBounds {
   x: number;
   y: number;

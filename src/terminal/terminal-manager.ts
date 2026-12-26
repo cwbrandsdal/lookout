@@ -77,6 +77,7 @@ interface PaneTerminal {
   // Invalidates pending restores and launches when a pane restarts.
   generation: number;
   adopting?: string;
+  creating?: Promise<unknown>;
   exited: boolean;
   /** When the current shell was started (its startup banner/prompt is not "activity"). */
   startedAt: number;
@@ -132,6 +133,10 @@ export class TerminalManager {
 
   has(paneId: string): boolean {
     return this.panes.has(paneId);
+  }
+
+  pendingCreate(paneId: string): Promise<unknown> | undefined {
+    return this.panes.get(paneId)?.creating;
   }
 
   hasStarted(paneId: string): boolean {
@@ -641,7 +646,10 @@ export class TerminalManager {
     }
 
     pane.startedAt = Date.now();
-    const result = await this.host.create(paneId, spawnLaunch, size.cols, size.rows);
+    const creating = this.host.create(paneId, spawnLaunch, size.cols, size.rows);
+    pane.creating = creating;
+    const result = await creating;
+    if (pane.creating === creating) pane.creating = undefined;
     if (!this.current(pane, generation)) {
       if (result.ok) {
         this.host.kill(result.session.sessionId);
@@ -683,9 +691,8 @@ export class TerminalManager {
       pane.term.write(result.snapshot);
     }
     this.bindSession(pane, result.session);
-    if (result.session.exited) {
-      this.handleExit(pane, result.session.exitCode ?? 0);
-    }
+    // The host still sends buffered data and then exit, even if the shell
+    // exited during the snapshot. Stay subscribed until that ordered exit.
     return 'attached';
   }
 
@@ -694,7 +701,7 @@ export class TerminalManager {
     pane.lastSent = { cols: session.cols, rows: session.rows };
     patchRuntime(pane.paneId, {
       sessionId: session.sessionId,
-      status: session.exited ? 'exited' : 'running',
+      status: 'running',
       shellKind: session.shellKind,
       integrated: session.integrated,
       cwd: getState().runtime[pane.paneId]?.cwd ?? session.cwd,

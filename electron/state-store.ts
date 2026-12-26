@@ -7,7 +7,7 @@ import { join, win32 } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { buildGrid, sanitizeLayout } from '../src/shared/layout';
-import { createEmptyState, newId } from '../src/shared/session';
+import { createEmptyState, isRestorableTab, newId } from '../src/shared/session';
 import type { LayoutNode, PaneSpec, PersistedState, TabSpec, WindowBounds, WindowSpec, WorkspaceTemplate } from '../src/shared/session';
 import { readJsonWithBackup, writeFileAtomic } from './atomic-file';
 import { directoryKey, migrateV1, type V1Migration } from './migrate-v1';
@@ -158,7 +158,7 @@ export function sanitizeWindow(value: unknown, usedPaneIds = new Set<string>()):
   const tabIds = new Set<string>();
   for (const rawTab of Array.isArray(value.tabs) ? value.tabs : []) {
     const tab = sanitizeTab(rawTab);
-    if (!tab) continue;
+    if (!tab || !isRestorableTab(tab)) continue;
     if (tabIds.has(tab.id)) tab.id = newId();
     tabIds.add(tab.id);
     tabs.push(dedupePaneIds(tab, usedPaneIds));

@@ -58,7 +58,6 @@ export type WindowAction =
   | { type: 'open-workspace'; nameOrId: string }
   | { type: 'open-settings'; section?: string }
   | { type: 'adopt-session'; session: SessionInfo }
-  | { type: 'adopt-tab'; tab: TabSpec; sessions: Record<string, string> }
   | { type: 'focus-pane'; tabId: string; paneId: string }
   | { type: 'command'; command: CommandId; args?: Record<string, string | number | boolean> };
 
@@ -76,7 +75,7 @@ export interface BootstrapPayload {
   elevated: boolean;
   isPackaged: boolean;
   homeDir: string;
-  /** Only an existing window can have sessions to reclaim after renderer reload. */
+  /** Reclaim sessions after renderer reload or a move from another window. */
   reconnecting: boolean;
   /** Pane ids that have a serialized buffer from the previous run. */
   restoredPaneIds: string[];

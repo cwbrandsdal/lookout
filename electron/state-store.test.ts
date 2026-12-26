@@ -216,6 +216,14 @@ describe('StateStore', () => {
     expect((await readdir(dir)).some((file) => file.startsWith('state.json.corrupt-'))).toBe(true);
   });
 
+  it('does not persist a handed-off console even before a moved tab has bootstrapped', async () => {
+    const store = await open();
+    const moved = tab('moved', ['p']);
+    moved.panes.p.profileId = 'handoff';
+    store.setWindow(windowSpec('target', [moved, tab('normal', ['n'])]));
+    expect(store.get().windows[0].tabs.map((tab) => tab.id)).toEqual(['normal']);
+  });
+
   it('migrates v1 when state.json is missing, then archives lookout-state.json', async () => {
     await writeFile(join(dir, 'lookout-state.json'), JSON.stringify(V1_FILE));
     const store = await open();

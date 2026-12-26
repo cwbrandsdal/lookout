@@ -253,6 +253,7 @@ describe('PtyHost retirement', () => {
   it('keeps an attached exit until its pending snapshot and buffered output are delivered', async () => {
     const h = harness();
     const session = await h.create(h.connect('a'));
+    h.host.handleMainMessage({ type: 'transfer-sessions', fromWindowId: 'a', windowId: 'b', sessionIds: [session.sessionId] });
     const next = h.connect('b');
     next.send({ type: 'attach', sessionId: session.sessionId, requestId: 'a' });
     h.ptys[0].emitData('tail');
@@ -300,6 +301,7 @@ describe('PtyHost flow control', () => {
     pty.emitData('z'.repeat(FLOW_HIGH_WATERMARK + 1));
     await until(() => pty.pauses === 1);
 
+    h.host.handleMainMessage({ type: 'transfer-sessions', fromWindowId: 'w1', windowId: 'w2', sessionIds: [sessionId] });
     const second = h.connect('w2');
     second.send({ type: 'attach', requestId: 'a1', sessionId, paneId: 'pane-1', cols: 80, rows: 24 });
     expect(pty.resumes).toBe(1);
@@ -317,6 +319,7 @@ describe('PtyHost ownership', () => {
     pty.emitData('hello from A\r\n');
     await until(() => a.data(sessionId).includes('hello from A'));
 
+    h.host.handleMainMessage({ type: 'transfer-sessions', fromWindowId: 'wa', windowId: 'wb', sessionIds: [sessionId] });
     const b = h.connect('wb');
     b.send({ type: 'attach', requestId: 'att', sessionId, paneId: 'pane-moved', cols: 100, rows: 30 });
     // Arrives after the snapshot point: must not be in the snapshot, must follow the result.
@@ -344,6 +347,32 @@ describe('PtyHost ownership', () => {
 
     const list = await h.mainRequest({ type: 'list' }, 'list-result');
     expect(list.sessions[0]).toMatchObject({ sessionId, ownerWindowId: 'wb', cols: 100, rows: 30 });
+  });
+
+  it('protects a transferred shell through source disconnect and a slow destination bootstrap', async () => {
+    const h = harness();
+    const source = h.connect('source');
+    const { sessionId } = await h.create(source);
+    const [pty] = h.ptys;
+    pty.emitData('before');
+    h.host.handleMainMessage({ type: 'transfer-sessions', fromWindowId: 'other', windowId: 'wrong', sessionIds: [sessionId] });
+    expect(h.host.getSession(sessionId)?.ownerWindowId).toBe('source');
+    h.host.handleMainMessage({ type: 'transfer-sessions', fromWindowId: 'source', windowId: 'target', sessionIds: [sessionId] });
+    source.send({ type: 'attach', requestId: 'stale', sessionId });
+    expect(source.ofType('attach-result')[0].ok).toBe(false);
+    source.send({ type: 'kill', sessionId });
+    h.host.handleMainMessage({ type: 'disconnect-window', windowId: 'source', killSessions: true });
+    pty.emitData(' during');
+    expect(h.killedTrees).toEqual([]);
+    const saved = await h.mainRequest({ type: 'serialize', scrollbackLines: 100, windowIds: ['target'] }, 'serialize-result');
+    expect(saved.buffers[0]).toMatchObject({ sessionId, ownerWindowId: 'target', data: expect.stringContaining('before during') });
+    const target = h.connect('target');
+    target.send({ type: 'list', requestId: 'list' });
+    expect(target.ofType('list-result')[0].sessions[0].sessionId).toBe(sessionId);
+    target.send({ type: 'attach', requestId: 'new', sessionId });
+    const attached = await until(() => target.ofType('attach-result')[0]);
+    expect(attached).toMatchObject({ ok: true, snapshot: expect.stringContaining('before during') });
+    expect(pty.kills).toBe(0);
   });
 
   it('replaces the port on connect-window and waits for attach', async () => {
@@ -440,7 +469,7 @@ describe('PtyHost exit', () => {
     expect(h.host.sessionIds).toEqual([]);
   });
 
-  it('keeps an exit that happened while detached until the window lists it', async () => {
+  it('keeps a detached exit through listing until the window actually attaches', async () => {
     const h = harness();
     const first = h.connect('w1');
     const { sessionId } = await h.create(first);
@@ -454,7 +483,11 @@ describe('PtyHost exit', () => {
     second.send({ type: 'list', requestId: 'l1' });
     expect(second.ofType('list-result')[0].sessions).toEqual([expect.objectContaining({ sessionId, exited: true, exitCode: 3 })]);
     second.send({ type: 'list', requestId: 'l2' });
-    expect(second.ofType('list-result')[1].sessions).toEqual([]);
+    expect(second.ofType('list-result')[1].sessions).toEqual(second.ofType('list-result')[0].sessions);
+    second.send({ type: 'attach', requestId: 'attach', sessionId });
+    await until(() => second.ofType('exit')[0]);
+    expect(second.ofType('exit')[0].exitCode).toBe(3);
+    expect(h.host.sessionIds).toEqual([]);
   });
 
   it('reports a detached exit to the window that attaches', async () => {

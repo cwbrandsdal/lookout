@@ -94,6 +94,33 @@ describe('shell launch ownership', () => {
     expect(manager.host.create).not.toHaveBeenCalled();
   });
 
+  it('exposes only outstanding host creations while a tab transfer needs their ids', async () => {
+    const pending = delayed<{ ok: true; session: SessionInfo }>();
+    vi.mocked(manager.host.create).mockReturnValueOnce(pending.promise);
+    const start = manager.start('p', launch);
+    expect(manager.pendingCreate('p')).toBe(pending.promise);
+    pending.resolve({ ok: true, session: session('moved') });
+    await start;
+    expect(manager.pendingCreate('p')).toBeUndefined();
+    expect(manager.sessionIdOf('p')).toBe('moved');
+  });
+
+  it('keeps the ordered tail of a shell that exited while a snapshot was being built', async () => {
+    const listen = vi.spyOn(manager.host, 'listen');
+    vi.spyOn(manager.host, 'attach').mockResolvedValue({
+      ok: true, session: { ...session('done'), exited: true, exitCode: 5 }, snapshot: 'before',
+    });
+    expect(await manager.adopt('p', 'done')).toBe('attached');
+    expect(manager.sessionIdOf('p')).toBe('done');
+    const listener = listen.mock.calls[0][1];
+    const written = new Promise<void>((done) => listener.onData(' and after', done));
+    listener.onExit(5);
+    await written;
+    expect(manager.bufferText('p')).toContain('before and after');
+    expect(getState().runtime.p).toMatchObject({ status: 'exited', exitCode: 5 });
+    expect(manager.sessionIdOf('p')).toBeUndefined();
+  });
+
   it('only requests a replacement on confirmed attach failure', async () => {
     vi.spyOn(manager.host, 'attach')
       .mockResolvedValueOnce({ ok: false, error: 'gone' })

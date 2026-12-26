@@ -16,6 +16,8 @@ export interface ManagedWindow {
   closeConfirmed: boolean;
   lastFocusedAt: number;
   rendererReady: boolean;
+  /** The new window can own live shells before its first port is connected. */
+  hasTransferredSessions?: boolean;
 }
 
 export interface WindowManagerDeps {

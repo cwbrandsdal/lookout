@@ -3,9 +3,9 @@
 // main process talks to it over `process.parentPort`.
 //
 // Ownership: every session belongs to a window id. A session created over a
-// window's port is owned by that window. `attach` over a port transfers the
-// session to that port's window (used after a renderer reload and when a tab
-// moves to another window). Sessions survive renderer reloads; they only die
+// window's port is owned by that window. Main transfers ownership before
+// disconnecting a source window. The destination attaches over its own port.
+// Sessions survive renderer reloads. They only die
 // when killed, when they exit, or when their window is closed for good.
 //
 // Flow control: the host counts characters sent to the owner that the owner
@@ -87,6 +87,7 @@ export type MainToHost =
   | { type: 'connect-window'; windowId: string }
   /** The window is gone. `killSessions: false` keeps its sessions alive (e.g. tab moved / app quitting with serialization done). */
   | { type: 'disconnect-window'; windowId: string; killSessions: boolean }
+  | { type: 'transfer-sessions'; fromWindowId: string; windowId: string; sessionIds: string[] }
   | { type: 'serialize'; requestId: string; scrollbackLines: number; windowIds?: string[]; paneIds?: string[] }
   | { type: 'list'; requestId: string }
   | { type: 'kill-all'; requestId: string }

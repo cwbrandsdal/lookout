@@ -264,6 +264,8 @@ describe.skipIf(!windows)('pty host with real node-pty (cmd.exe /d /q)', () => {
     a.type('echo first-marker');
     await until(() => a.hasLine('first-marker'), 10_000, 'first marker');
 
+    h.host.handleMainMessage({ type: 'transfer-sessions', fromWindowId: 'wa', windowId: 'wb', sessionIds: [sessionId] });
+    h.host.handleMainMessage({ type: 'disconnect-window', windowId: 'wa', killSessions: true });
     const b = h.connect('wb');
     b.send({ type: 'attach', requestId: 'attach-1', sessionId, paneId: 'pane-b', cols: 100, rows: 30 });
     const result = await until(() => b.messages.find((message): message is Extract<HostToRenderer, { type: 'attach-result' }> =>

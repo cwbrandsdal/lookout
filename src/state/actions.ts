@@ -19,7 +19,7 @@ import {
   type Edge,
 } from '../shared/layout';
 import type { ProfileDefinition } from '../shared/settings';
-import { newId, type LayoutNode, type PaneSpec, type TabSpec, type WindowSpec, type WorkspaceTemplate } from '../shared/session';
+import { HANDOFF_PROFILE_ID, isRestorableTab, newId, type LayoutNode, type PaneSpec, type TabSpec, type WindowSpec, type WorkspaceTemplate } from '../shared/session';
 import { resolveKeymap, type ResolvedBinding } from '../terminal/keymap';
 import { formatDuration, initRuntime, terminals, type CommandRecord } from '../terminal/terminal-manager';
 import { createRuntime, findTabOfPane, getState, patchRuntime, patchUi, pushToast, selectActiveTab, setState, updateTab, type PaneDropTarget, type PaneRuntime, type TabRuntime } from './store';
@@ -27,8 +27,6 @@ import { createRuntime, findTabOfPane, getState, patchRuntime, patchUi, pushToas
 // ---------------------------------------------------------------------------
 // Profiles & launch specs
 // ---------------------------------------------------------------------------
-
-export const HANDOFF_PROFILE_ID = 'handoff';
 
 export function visibleProfiles(): ProfileDefinition[] {
   return getState().settings.profiles.filter((profile) => !profile.hidden);
@@ -486,7 +484,7 @@ function nearestPane(layout: LayoutNode, paneId: string, remaining: string[]): s
   return remaining[0];
 }
 
-function removeTab(tabId: string): void {
+function removeTab(tabId: string, transfer?: { tab: TabSpec; sessions: Record<string, string>; at?: { x: number; y: number } }): void {
   setState((state) => {
     const index = state.tabs.findIndex((tab) => tab.id === tabId);
     const tabs = state.tabs.filter((tab) => tab.id !== tabId);
@@ -495,11 +493,14 @@ function removeTab(tabId: string): void {
   });
 
   const state = getState();
+  // Publish the source layout before main creates the destination. A pane
+  // id must never belong to both state-store windows, even for one save.
+  if (transfer || (!state.tabs.length && state.windowKind !== 'quake')) window.lookout.saveWindow(snapshotWindow());
+  if (transfer) window.lookout.moveTabToNewWindow(transfer.tab, transfer.sessions, transfer.at);
   if (!state.tabs.length) {
     if (state.windowKind === 'quake') {
       newTab();
     } else {
-      window.lookout.saveWindow(snapshotWindow());
       window.lookout.closeConfirmed();
     }
     return;
@@ -803,6 +804,15 @@ export function moveTabToNewWindow(tabId?: string, screenPoint?: { x: number; y:
     return;
   }
 
+  // A create already submitted to the host may have executed a startup
+  // command. Collect its actual session id before moving, then re-check that
+  // the tab still exists. Buffer reads alone are safe to cancel and resume.
+  const pending = Object.keys(tab.panes).map((id) => terminals.pendingCreate(id)).filter(Boolean);
+  if (pending.length) {
+    void Promise.all(pending).then(() => moveTabToNewWindow(tab.id, screenPoint));
+    return;
+  }
+
   const sessions: Record<string, string> = {};
   for (const paneId of Object.keys(tab.panes)) {
     const sessionId = terminals.sessionIdOf(paneId);
@@ -819,21 +829,7 @@ export function moveTabToNewWindow(tabId?: string, screenPoint?: { x: number; y:
     Object.keys(tab.panes).forEach((paneId) => delete runtime[paneId]);
     return { runtime };
   });
-  window.lookout.moveTabToNewWindow(spec, sessions, screenPoint);
-  removeTab(tab.id);
-}
-
-export async function adoptTab(spec: TabSpec, sessions: Record<string, string>): Promise<void> {
-  const tab: TabRuntime = { ...spec, zoomedPaneId: null, broadcast: false };
-  setState((state) => ({ tabs: [...state.tabs, tab], activeTabId: tab.id }));
-  await Promise.all(Object.values(tab.panes).map(async (pane) => {
-    const sessionId = sessions[pane.id];
-    initRuntime(pane.id, 'shell', { cwd: pane.cwd });
-    if (!sessionId || await terminals.adopt(pane.id, sessionId, findProfile(pane.profileId)) === 'missing') {
-      startPane(pane);
-    }
-  }));
-  if (getFocusedPaneId() === tab.focusedPaneId) focusPaneSoon(tab.focusedPaneId);
+  removeTab(tab.id, { tab: spec, sessions, at: screenPoint });
 }
 
 /** A console Windows handed to Lookout (default terminal). */
@@ -1045,7 +1041,7 @@ export function snapshotWindow(): WindowSpec {
   return {
     id: state.windowId,
     kind: state.windowKind,
-    tabs: state.tabs.filter((tab) => !Object.values(tab.panes).some((pane) => pane.profileId === HANDOFF_PROFILE_ID)).map(snapshotTab),
+    tabs: state.tabs.filter(isRestorableTab).map(snapshotTab),
     activeTabId: state.activeTabId,
     sidebarCollapsed: state.sidebarCollapsed,
     sidebarWidth: state.sidebarWidth,
@@ -1088,9 +1084,6 @@ export function handleWindowAction(action: WindowAction): void {
       return;
     case 'adopt-session':
       void adoptHandoff(action.session);
-      return;
-    case 'adopt-tab':
-      void adoptTab(action.tab, action.sessions);
       return;
     case 'focus-pane':
       focusPane(action.paneId);

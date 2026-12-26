@@ -2,11 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionInfo } from '../shared/host-protocol';
 import { terminals } from '../terminal/terminal-manager';
-import { hydrateWindow } from './actions';
+import { hydrateWindow, moveTabToNewWindow } from './actions';
 import { getState, setState, useApp, type TabRuntime } from './store';
 
 vi.mock('../terminal/terminal-manager', () => ({
-  terminals: { start: vi.fn(), adopt: vi.fn(), hasStarted: vi.fn() },
+  terminals: {
+    start: vi.fn(), adopt: vi.fn(), hasStarted: vi.fn(),
+    pendingCreate: vi.fn(), sessionIdOf: vi.fn(), destroy: vi.fn(),
+  },
 }));
 
 function tab(id: string, ids = [id]): TabRuntime {
@@ -22,7 +25,11 @@ const started = () => vi.mocked(terminals.start).mock.calls.map(([id]) => id);
 
 beforeEach(() => {
   vi.useFakeTimers();
-  vi.stubGlobal('window', { setTimeout, lookout: { getRestoredBuffer: vi.fn().mockResolvedValue('history') } });
+  vi.stubGlobal('requestAnimationFrame', vi.fn());
+  vi.stubGlobal('window', { setTimeout, lookout: {
+    getRestoredBuffer: vi.fn().mockResolvedValue('history'),
+    saveWindow: vi.fn(), moveTabToNewWindow: vi.fn(), closeConfirmed: vi.fn(),
+  } });
   vi.mocked(terminals.start).mockResolvedValue();
   vi.mocked(terminals.hasStarted).mockReturnValue(false);
   vi.mocked(terminals.adopt).mockResolvedValue('attached');
@@ -33,6 +40,48 @@ afterEach(() => {
   vi.resetAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+describe('tab transfer', () => {
+  it('publishes the empty source and transfers ownership before closing the only tab', () => {
+    setState({ tabs: [tab('moved')], activeTabId: 'moved' });
+    vi.mocked(terminals.sessionIdOf).mockReturnValue('original');
+    const at = { x: 123, y: 234 };
+    moveTabToNewWindow('moved', at);
+    expect(terminals.destroy).toHaveBeenCalledExactlyOnceWith('moved', false);
+    expect(window.lookout.saveWindow).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ tabs: [], activeTabId: null }));
+    expect(window.lookout.moveTabToNewWindow).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: 'moved' }), { moved: 'original' }, at,
+    );
+    expect(window.lookout.saveWindow).toHaveBeenCalledBefore(vi.mocked(window.lookout.moveTabToNewWindow));
+    expect(window.lookout.moveTabToNewWindow).toHaveBeenCalledBefore(vi.mocked(window.lookout.closeConfirmed));
+  });
+
+  it('waits for a submitted create, then checks the current tab before transferring once', async () => {
+    setState({ tabs: [tab('first'), tab('next')], activeTabId: 'first' });
+    let complete!: () => void;
+    vi.mocked(terminals.pendingCreate).mockReturnValueOnce(new Promise<void>((resolve) => { complete = resolve; }));
+    moveTabToNewWindow('next');
+    expect(window.lookout.moveTabToNewWindow).not.toHaveBeenCalled();
+    expect(terminals.destroy).not.toHaveBeenCalled();
+    vi.mocked(terminals.sessionIdOf).mockReturnValue('live');
+    complete();
+    await vi.runAllTimersAsync();
+    expect(window.lookout.moveTabToNewWindow).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: 'next' }), { next: 'live' }, undefined,
+    );
+    expect(getState().tabs.map((t) => t.id)).toEqual(['first']);
+    expect(window.lookout.closeConfirmed).not.toHaveBeenCalled();
+  });
+
+  it('does not move a tab that closed while its create was in flight', async () => {
+    setState({ tabs: [tab('first'), tab('next')], activeTabId: 'first' });
+    vi.mocked(terminals.pendingCreate).mockReturnValueOnce(Promise.resolve());
+    moveTabToNewWindow('next');
+    setState({ tabs: [tab('first')] });
+    await vi.runAllTimersAsync();
+    expect(window.lookout.moveTabToNewWindow).not.toHaveBeenCalled();
+  });
 });
 
 describe('window restore', () => {

@@ -644,7 +644,7 @@ function registerIpc(): void {
       elevated,
       isPackaged: app.isPackaged,
       homeDir: os.homedir(),
-      reconnecting: host.hasWindow(managed.id),
+      reconnecting: host.hasWindow(managed.id) || managed.hasTransferredSessions === true,
       restoredPaneIds: settings().window.restoreBuffers && managed.spec.tabs.length ? await listRestoredPaneIds() : [],
       pendingActions: windows.takePendingActions(managed),
       notices,
@@ -658,6 +658,7 @@ function registerIpc(): void {
     const managed = senderWindow(event);
     if (managed) {
       host.connectWindow(managed.id, event.sender);
+      managed.hasTransferredSessions = false;
     }
   });
 
@@ -729,8 +730,17 @@ function registerIpc(): void {
   ipcMain.on('lookout:new-window', (_event, actions?: WindowAction[]) => {
     openWindow({}, Array.isArray(actions) && actions.length ? actions : [{ type: 'new-tab' }]);
   });
-  ipcMain.on('lookout:move-tab-to-new-window', (_event, tab: TabSpec, sessions: Record<string, string>, at?: { x: number; y: number }) => {
-    openWindow({}, [{ type: 'adopt-tab', tab, sessions }], { at });
+  ipcMain.on('lookout:move-tab-to-new-window', (event, tab: TabSpec, sessions: Record<string, string>, at?: { x: number; y: number }) => {
+    const source = senderWindow(event);
+    if (!source || !tab?.panes || !sessions) return;
+    // Give the destination a complete layout immediately. This also lets a
+    // still-queued pane restore its .vt before its very first shell starts.
+    const target = openWindow({ tabs: [tab], activeTabId: tab.id }, [], { at });
+    const ids = Object.keys(tab.panes).map((id) => sessions[id]).filter((id) => typeof id === 'string');
+    if (ids.length) {
+      target.hasTransferredSessions = true;
+      host.transferSessions(source.id, target.id, ids);
+    }
   });
   ipcMain.on('lookout:open-admin-window', (_event, actions?: WindowAction[]) => void openAdmin(Array.isArray(actions) ? actions : []));
   ipcMain.on('lookout:toggle-quake', () => windows.toggleQuake(openQuakeWindow));

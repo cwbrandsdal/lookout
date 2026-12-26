@@ -252,6 +252,9 @@ export class PtyHost {
       case 'connect-window':
         this.connectWindow(message, ports);
         return;
+      case 'transfer-sessions':
+        this.transferSessions(message);
+        break;
       case 'disconnect-window':
         this.disconnectWindow(message);
         break;
@@ -366,6 +369,19 @@ export class PtyHost {
         this.guard('port close', () => this.closeConnection(connection));
       }
     });
+  }
+
+  private transferSessions(message: Message): void {
+    const { fromWindowId, windowId, sessionIds } = message;
+    if (!isNonEmptyString(fromWindowId) || !isNonEmptyString(windowId) || !Array.isArray(sessionIds)) return;
+    for (const id of sessionIds) {
+      const session = typeof id === 'string' ? this.sessions.get(id) : undefined;
+      if (!session || session.ownerWindowId !== fromWindowId) continue;
+      // Only main can transfer ownership. The old port might still have a
+      // delayed attach, input or kill in flight when the new renderer loads.
+      session.ownerWindowId = windowId;
+      session.detach();
+    }
   }
 
   private disconnectWindow(message: Message): void {
@@ -601,7 +617,7 @@ export class PtyHost {
     }
     const requestId = message.requestId;
     const session = typeof message.sessionId === 'string' ? this.sessions.get(message.sessionId) : undefined;
-    if (!session) {
+    if (!session || (session.ownerWindowId !== null && session.ownerWindowId !== connection.windowId)) {
       this.postToPort(connection.port, { type: 'attach-result', requestId, ok: false, error: 'The session no longer exists' });
       return;
     }
@@ -618,12 +634,8 @@ export class PtyHost {
   private rendererList(connection: WindowConnection, requestId: string): void {
     const owned = [...this.sessions.values()].filter((session) => session.ownerWindowId === connection.windowId);
     this.postToPort(connection.port, { type: 'list-result', requestId, sessions: owned.map((session) => session.info()) });
-    // A pending attach still owes its owner the final data and exit.
-    for (const session of owned) {
-      if (session.exited && !session.attached) {
-        this.removeSession(session);
-      }
-    }
+    // Listing is read-only. An exit during reload or transfer still owes
+    // its owner an attach snapshot and ordered tail, even for a hidden tab.
   }
 
   private attachedSession(connection: WindowConnection, sessionId: unknown): Session | undefined {
@@ -672,7 +684,7 @@ export class PtyHost {
 
   private handleSessionExit(session: Session): void {
     // Reported to an attached owner: done. Otherwise keep it listed as exited
-    // until a window attaches to it or lists it.
+    // until its owner reattaches or definitively closes the window.
     if (session.attached || this.pendingKills.has(session)) {
       this.removeSession(session);
     }

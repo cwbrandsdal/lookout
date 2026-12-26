@@ -144,6 +144,11 @@ export class PtyHostClient {
     webContents.postMessage(HOST_PORT_MESSAGE, null, [port2]);
   }
 
+  transferSessions(fromWindowId: string, windowId: string, sessionIds: string[]): void {
+    // Ordered with disconnect-window on the same main → host port.
+    this.post({ type: 'transfer-sessions', fromWindowId, windowId, sessionIds });
+  }
+
   disconnectWindow(windowId: string, killSessions: boolean): void {
     this.windows.delete(windowId);
     this.post({ type: 'disconnect-window', windowId, killSessions });
