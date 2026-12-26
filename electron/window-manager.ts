@@ -1,4 +1,4 @@
-import { BrowserWindow, nativeTheme, screen, shell, type Rectangle } from 'electron';
+import { app, BrowserWindow, nativeTheme, screen, shell, type Rectangle } from 'electron';
 
 import type { TransferredSessions, WindowAction, WindowFlags } from '../src/shared/ipc';
 import type { LookoutSettings } from '../src/shared/settings';
@@ -328,6 +328,7 @@ export class WindowManager {
     }
 
     const flags: WindowFlags = {
+      accessibilitySupport: app.accessibilitySupportEnabled,
       maximized: managed.win.isMaximized(),
       fullscreen: managed.win.isFullScreen(),
       focused: managed.win.isFocused(),

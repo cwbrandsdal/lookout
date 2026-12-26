@@ -1,10 +1,12 @@
 import { ChevronDown, ChevronUp, Copy, Download, Eye, EyeOff, Plus, RefreshCw, SquareTerminal, Star, Trash2, X } from 'lucide-react';
-import { memo, useState, type FormEvent } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { flushSync } from 'react-dom';
 
 import { SETTINGS_LIMITS } from '../../shared/settings-defaults';
 import type { CloseOnExit, CursorStyle, LookoutSettings, ProfileDefinition } from '../../shared/settings';
 import { getState, pushToast, useApp } from '../../state/store';
 import { allSchemes } from '../../terminal/theme';
+import { buildSegments, planWindow, WINDOW_THRESHOLD, type IndexRange } from '../virtual-window';
 import { bridge } from './bridge';
 import { Field, Group, NumberField, SelectField, Switch, TextField } from './controls';
 import { cx } from './filter';
@@ -64,11 +66,13 @@ interface ProfileRowProps extends Pick<ProfileDefinition, 'id' | 'name' | 'icon'
   first: boolean;
   last: boolean;
   slot?: number;
+  position?: number;
+  count?: number;
   onSelect: (id: string | null) => void;
 }
 
 const ProfileRow = memo(function ProfileRow({
-  id, name, icon, source, hidden, elevate, isDefault, isSelected, first, last, slot, onSelect,
+  id, name, icon, source, hidden, elevate, isDefault, isSelected, first, last, slot, position, count, onSelect,
 }: ProfileRowProps) {
   const kind = profileKind(source);
   const move = (delta: number) =>
@@ -122,7 +126,12 @@ const ProfileRow = memo(function ProfileRow({
   };
 
   return (
-    <li className={cx('settings-item', isSelected && 'is-selected', hidden && 'is-muted')}>
+    <li
+      className={cx('settings-item', isSelected && 'is-selected', hidden && 'is-muted')}
+      data-profile-id={id}
+      aria-posinset={position}
+      aria-setsize={count}
+    >
       <button type="button" className="settings-item__main" aria-current={isSelected || undefined} onClick={() => onSelect(id)}>
         <span className="settings-profile__icon" aria-hidden="true">
           {icon || <SquareTerminal size={13} />}
@@ -194,18 +203,127 @@ const ProfileRow = memo(function ProfileRow({
   );
 });
 
+// The first item has no divider. Keep the pitch in sync with settings.css.
+const ROW_HEIGHT = 35;
+// Chromium can paint the next scroll position before JS sees the event.
+const OVERSCAN = 56;
+
+function rowOffset(index: number): number {
+  return Math.max(0, index * ROW_HEIGHT - 1);
+}
+
+interface ProfileListProps {
+  profiles: ProfileDefinition[];
+  defaultProfile: string;
+  selectedId?: string;
+  onSelect: ProfileRowProps['onSelect'];
+}
+
+const ProfileList = memo(function ProfileList({ profiles, defaultProfile, selectedId, onSelect }: ProfileListProps) {
+  const accessibility = useApp((state) => state.flags.accessibilitySupport);
+  const windowed = profiles.length > WINDOW_THRESHOLD && !accessibility;
+  const list = useRef<HTMLUListElement>(null);
+  const [focusedId, setFocusedId] = useState<string | undefined>();
+  const [range, setRange] = useState<IndexRange>(() => ({
+    start: 0, end: Math.ceil(window.innerHeight / ROW_HEIGHT) + OVERSCAN,
+  }));
+
+  useLayoutEffect(() => {
+    const element = list.current;
+    const scroller = element?.closest<HTMLElement>('.settings-scroll');
+    if (!windowed || !element || !scroller) return;
+
+    let current: IndexRange | undefined;
+    function measure() {
+      if (!element || !scroller || !scroller.clientHeight) return;
+      const y = scroller.getBoundingClientRect().top - element.getBoundingClientRect().top;
+      const first = Math.max(0, Math.floor((y + 1) / ROW_HEIGHT));
+      const last = Math.max(first, Math.ceil((y + scroller.clientHeight + 1) / ROW_HEIGHT));
+      const next = planWindow(first, last, OVERSCAN, current);
+      if (!next) return;
+      current = next.range;
+      if (next.jumped) flushSync(() => setRange(next.range));
+      else setRange(next.range);
+    }
+
+    measure();
+    scroller.addEventListener('scroll', measure, { passive: true });
+    const observer = new ResizeObserver(measure);
+    observer.observe(scroller);
+    // Warning details above the list can move it without a scroll event.
+    const content = element.closest('.settings-content');
+    if (content) observer.observe(content);
+    return () => {
+      scroller.removeEventListener('scroll', measure);
+      observer.disconnect();
+    };
+  }, [windowed]);
+
+  const slots = useMemo(() => {
+    const visible = new Map<string, number>();
+    for (const profile of profiles) {
+      if (!profile.hidden) visible.set(profile.id, visible.size);
+      if (visible.size === 9) break;
+    }
+    return visible;
+  }, [profiles]);
+
+  const row = (profile: ProfileDefinition, index: number) => (
+    <ProfileRow
+      key={profile.id}
+      id={profile.id}
+      name={profile.name}
+      icon={profile.icon}
+      source={profile.source}
+      hidden={profile.hidden}
+      elevate={profile.elevate}
+      isDefault={profile.id === defaultProfile}
+      isSelected={profile.id === selectedId}
+      first={index === 0}
+      last={index === profiles.length - 1}
+      slot={slots.get(profile.id)}
+      position={windowed ? index + 1 : undefined}
+      count={windowed ? profiles.length : undefined}
+      onSelect={onSelect}
+    />
+  );
+
+  // Keep the first/last Tab stops, the focused control and its neighbors
+  // mounted. Track focus below the threshold too, including across Duplicate.
+  const focused = windowed && focusedId ? profiles.findIndex((profile) => profile.id === focusedId) : -1;
+  const selected = windowed && selectedId ? profiles.findIndex((profile) => profile.id === selectedId) : -1;
+  const segments = windowed && buildSegments(profiles.length, [
+    { start: 0, end: 1 },
+    { start: profiles.length - 1, end: profiles.length },
+    range,
+    { start: focused - 1, end: focused + 2 },
+    { start: selected, end: selected + 1 },
+  ], rowOffset);
+  return (
+    <ul
+      ref={list}
+      className={cx('settings-list', windowed && 'settings-list--windowed')}
+      aria-label="Profiles"
+      onFocus={(event) => setFocusedId(event.target.closest<HTMLElement>('[data-profile-id]')?.dataset.profileId)}
+      onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setFocusedId(undefined);
+      }}
+    >
+      {segments
+        ? segments.map((segment) => segment.kind === 'spacer'
+          ? <li key={`\0space-${segment.start}`} className="settings-list__spacer" role="presentation" aria-hidden="true" style={{ height: segment.height }} />
+          : row(profiles[segment.index], segment.index))
+        : profiles.map(row)}
+    </ul>
+  );
+});
+
 export function ProfilesSection() {
   const settings = useApp((state) => state.settings);
   const { profiles, defaultProfile } = settings;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [busy, setBusy] = useState<'detect' | 'import' | null>(null);
   const selected = profiles.find((profile) => profile.id === selectedId) ?? profiles.find((profile) => profile.id === defaultProfile) ?? profiles[0];
-
-  const visibleIndex = new Map<string, number>();
-  for (const profile of profiles) {
-    if (!profile.hidden) visibleIndex.set(profile.id, visibleIndex.size);
-    if (visibleIndex.size === 9) break;
-  }
 
   const detect = async () => {
     setBusy('detect');
@@ -255,25 +373,7 @@ export function ProfilesSection() {
           </>
         }
       >
-        <ul className="settings-list" aria-label="Profiles">
-          {profiles.map((profile, index) => (
-            <ProfileRow
-              key={profile.id}
-              id={profile.id}
-              name={profile.name}
-              icon={profile.icon}
-              source={profile.source}
-              hidden={profile.hidden}
-              elevate={profile.elevate}
-              isDefault={profile.id === defaultProfile}
-              isSelected={profile.id === selected?.id}
-              first={index === 0}
-              last={index === profiles.length - 1}
-              slot={visibleIndex.get(profile.id)}
-              onSelect={setSelectedId}
-            />
-          ))}
-        </ul>
+        <ProfileList profiles={profiles} defaultProfile={defaultProfile} selectedId={selected?.id} onSelect={setSelectedId} />
         <AddProfile onAdded={setSelectedId} />
       </Group>
 

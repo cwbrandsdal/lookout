@@ -12,9 +12,17 @@ import { LinkHint } from './LinkHint';
 import { openPaneMenu } from './menus';
 import { Toasts } from './Toasts';
 
+const menuIds = new WeakMap<ContextMenuState, number>();
+let nextMenuId = 0;
+
 /** Remount (fresh selection / position) whenever a different menu opens. */
-function menuKey(menu: ContextMenuState): string {
-  return `${menu.x}:${menu.y}:${menu.items.map((item) => (item.separator ? '-' : item.label)).join('|')}`;
+function menuKey(menu: ContextMenuState): number {
+  let id = menuIds.get(menu);
+  if (id === undefined) {
+    id = ++nextMenuId;
+    menuIds.set(menu, id);
+  }
+  return id;
 }
 
 /** Remount (fresh input state) whenever a different dialog opens. */

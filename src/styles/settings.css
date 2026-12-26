@@ -881,7 +881,22 @@
   margin: 0;
   padding: 0;
 }
-.settings-list > .settings-item + .settings-item {
+.settings-list--windowed {
+  overflow-anchor: none;
+}
+.settings-list__spacer {
+  pointer-events: none;
+}
+.settings-list--windowed > .settings-item {
+  /* Reserve the full divider height even at fractional Windows scales. */
+  box-sizing: border-box;
+  height: 35px;
+}
+.settings-list--windowed > .settings-item:first-child {
+  height: 34px;
+}
+.settings-list > .settings-item + .settings-item,
+.settings-list--windowed > li + .settings-item {
   border-top: 1px solid var(--line);
 }
 .settings-item {

@@ -195,6 +195,9 @@ async function bootstrap(): Promise<void> {
     lastSettingsWarnings = [message, ...(error.details ?? [])];
     broadcast('lookout:settings', settingsSnapshot());
   });
+  app.on('accessibility-support-changed', () => {
+    for (const managed of windows.all()) windows.sendFlags(managed);
+  });
   nativeTheme.on('updated', () => {
     if (settings().appTheme === 'system') windows.applyTheme(settings());
   });
@@ -654,6 +657,7 @@ function registerIpc(): void {
     const resuming = managed.spec.tabs.length > 0 && (host.hasWindow(managed.id) || managed.transferredSessions !== undefined);
     host.connectWindow(managed.id, event.sender);
     managed.resuming = resuming;
+    if (app.accessibilitySupportEnabled) windows.sendFlags(managed);
     const state = stateStore.get();
     const payload: BootstrapPayload = {
       windowId: managed.id,

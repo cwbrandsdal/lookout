@@ -262,6 +262,15 @@
   visibility: hidden;
 }
 
+/* A long label entering the viewport must not move the scrollbar or
+   expand an already placed panel past the right edge. */
+.ov-menu[data-virtual] {
+  width: min(320px, 100vw - 8px);
+  min-width: 0;
+  overflow-anchor: none;
+  overflow-x: hidden;
+}
+
 .ov-menu__item {
   align-items: center;
   border-radius: var(--radius-sm);
@@ -338,6 +347,14 @@
   background: var(--line);
   height: 1px;
   margin: 4px 6px;
+}
+
+.ov-menu[data-virtual] .ov-menu__sep {
+  background-clip: content-box;
+  box-sizing: border-box;
+  height: 9px;
+  margin-block: 0;
+  padding-block: 4px;
 }
 
 .ov-swatch {

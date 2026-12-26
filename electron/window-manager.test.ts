@@ -4,6 +4,7 @@ import { createDefaultSettings } from '../src/shared/settings-defaults';
 import { WindowManager } from './window-manager';
 
 vi.mock('electron', () => ({
+  app: { accessibilitySupportEnabled: true },
   nativeTheme: { shouldUseDarkColors: true },
   BrowserWindow: class extends EventEmitter {
     webContents = Object.assign(new EventEmitter(), {
@@ -29,6 +30,15 @@ function setup(isQuitting = () => false) {
 }
 
 describe('renderer recovery', () => {
+  it('forwards screen reader support so menu and profile rows remain accessible', () => {
+    const { manager, window, contents } = setup();
+    Object.assign(window.win, { isMaximized: () => false, isFullScreen: () => false, isFocused: () => true });
+    manager.sendFlags(window);
+    expect(contents.send).toHaveBeenCalledWith('lookout:window-flags', {
+      accessibilitySupport: true, maximized: false, fullscreen: false, focused: true,
+    });
+  });
+
   it('does not reveal late windows or create a new quake window after quit starts', () => {
     let quitting = false;
     const { manager, window } = setup(() => quitting);

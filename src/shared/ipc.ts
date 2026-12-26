@@ -102,6 +102,8 @@ export interface BootstrapPayload {
 }
 
 export interface WindowFlags {
+  /** Keep complete lists in the accessibility tree when assistive technology is active. */
+  accessibilitySupport?: boolean;
   maximized: boolean;
   fullscreen: boolean;
   focused: boolean;

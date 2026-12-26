@@ -1,7 +1,9 @@
 import { Check, ChevronRight } from 'lucide-react';
-import { createElement, memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { createElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { flushSync } from 'react-dom';
 
-import { patchUi, type ContextMenuState } from '../../state/store';
+import { patchUi, useApp, type ContextMenuState } from '../../state/store';
+import { buildSegments, indexAtOffset, planWindow, WINDOW_THRESHOLD, type IndexRange } from '../virtual-window';
 import { cx } from './cx';
 import { restoreTerminalFocus } from './focus';
 import { resolveIcon } from './icons';
@@ -10,6 +12,11 @@ import { placeMenu, placeSubmenu } from './position';
 
 /** Delay before hovering a sibling closes an open submenu (lets the pointer travel diagonally). */
 const SUBMENU_GRACE_MS = 160;
+// Matches `.ov-menu__item` (26px), `.ov-menu__sep` (1px + 4px top/bottom margin) and `.ov-menu` (4px padding).
+const MENU_ITEM_HEIGHT = 26;
+const MENU_SEP_HEIGHT = 9;
+const MENU_PADDING = 4;
+const MENU_OVERSCAN = 76;
 
 function closeMenu(): void {
   patchUi({ contextMenu: null });
@@ -36,64 +43,88 @@ function samePath(a: number[], b: number[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
+function rowId(level: number, index: number): string {
+  return `ov-menu-${level}-${index}`;
+}
+
 /**
  * `path[level]` is the active index in each open panel (-1 = none); a panel
  * at level L + 1 is open when `path[L]` points at an item with a submenu.
  */
 export function ContextMenu({ menu }: { menu: ContextMenuState }) {
-  const [path, setPath] = useState<number[]>([-1]);
+  const [nav, setNav] = useState<{ path: number[]; scroll: number }>({ path: [-1], scroll: 0 });
+  const { path } = nav;
+  const accessibility = useApp((state) => state.flags.accessibilitySupport);
   const layerRef = useRef<HTMLDivElement>(null);
   const hoverTimer = useRef<number | null>(null);
+  const pointer = useRef<{ x: number; y: number; level: number; index: number } | null>(null);
 
-  const levels: OverlayMenuItem[][] = [menu.items as OverlayMenuItem[]];
-  for (let level = 1; level < path.length; level += 1) {
-    const submenu = levels[level - 1][path[level - 1]]?.submenu;
-    if (!submenu?.length) {
-      break;
+  const levels = useMemo(() => {
+    const result: OverlayMenuItem[][] = [menu.items as OverlayMenuItem[]];
+    for (let level = 1; level < path.length; level += 1) {
+      const submenu = result[level - 1][path[level - 1]]?.submenu;
+      if (!submenu?.length) {
+        break;
+      }
+      result.push(submenu);
     }
-    levels.push(submenu);
-  }
+    return result;
+  }, [menu.items, path]);
 
-  const cancelHover = () => {
+  const stateRef = useRef({ levels, path });
+  useLayoutEffect(() => {
+    stateRef.current = { levels, path };
+  }, [levels, path]);
+
+  const cancelHover = useCallback(() => {
     if (hoverTimer.current !== null) {
       window.clearTimeout(hoverTimer.current);
       hoverTimer.current = null;
     }
-  };
+  }, []);
 
-  const activate = (level: number, index: number) => {
-    const item = levels[level]?.[index];
-    if (!isSelectable(item)) {
-      return;
-    }
+  const updatePath = useCallback((next: number[], scroll = false) => {
+    setNav((cur) => (!scroll && samePath(cur.path, next) ? cur : { path: next, scroll: scroll ? cur.scroll + 1 : 0 }));
+  }, []);
+
+  const activate = useCallback((level: number, index: number, fromKeyboard = false) => {
+    const { levels: currentLevels, path: currentPath } = stateRef.current;
+    const item = currentLevels[level]?.[index];
+    if (!isSelectable(item)) return;
     if (item.submenu?.length) {
-      setPath([...path.slice(0, level), index, step(item.submenu, -1, 1)]);
+      updatePath([...currentPath.slice(0, level), index, step(item.submenu, -1, 1)], fromKeyboard);
       return;
     }
     closeMenu();
     item.run?.();
-  };
+  }, [updatePath]);
 
-  const hover = (level: number, index: number) => {
+  const hover = useCallback((level: number, index: number, x: number, y: number) => {
+    // Chromium can dispatch hover events when a keyboard scroll replaces
+    // the row under a stationary pointer. Keep the keyboard's selection.
+    const last = pointer.current;
+    if (last?.x === x && last.y === y) return;
+    pointer.current = { x, y, level, index };
+    // Moving within one sibling must not restart the submenu grace period.
+    if (last?.level === level && last.index === index && hoverTimer.current !== null) return;
     cancelHover();
-    const item = levels[level][index];
-    const base = path.slice(0, level);
+    const { levels: currentLevels, path: currentPath } = stateRef.current;
+    const item = currentLevels[level]?.[index];
+    const base = currentPath.slice(0, level);
     const next = !isSelectable(item) ? [...base, -1] : item.submenu?.length ? [...base, index, -1] : [...base, index];
-    if (samePath(next, path) || (path[level] === index && path.length > level + 1)) {
+    if (samePath(next, currentPath) || (currentPath[level] === index && currentPath.length > level + 1)) return;
+    if (currentPath.length > level + 1) {
+      hoverTimer.current = window.setTimeout(() => updatePath(next), SUBMENU_GRACE_MS);
       return;
     }
-    if (path.length > level + 1) {
-      hoverTimer.current = window.setTimeout(() => setPath(next), SUBMENU_GRACE_MS);
-      return;
-    }
-    setPath(next);
-  };
+    updatePath(next);
+  }, [cancelHover, updatePath]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const level = levels.length - 1;
     const items = levels[level];
     const current = path[level] ?? -1;
-    const setActive = (index: number) => setPath([...path.slice(0, level), index]);
+    const setActive = (index: number) => updatePath([...path.slice(0, level), index], true);
     cancelHover();
 
     switch (event.key) {
@@ -110,34 +141,23 @@ export function ContextMenu({ menu }: { menu: ContextMenuState }) {
         setActive(step(items, -1, -1));
         break;
       case 'ArrowRight':
-        if (items[current]?.submenu?.length) {
-          activate(level, current);
-        }
+        if (items[current]?.submenu?.length) activate(level, current, true);
         break;
       case 'ArrowLeft':
-        if (level > 0) {
-          setPath(path.slice(0, level));
-        }
+        if (level > 0) updatePath(path.slice(0, level), true);
         break;
       case 'Escape':
-        if (level > 0) {
-          setPath(path.slice(0, level));
-        } else {
-          closeMenu();
-        }
+        if (level > 0) updatePath(path.slice(0, level), true);
+        else closeMenu();
         break;
       case 'Enter':
       case ' ':
-        if (current >= 0) {
-          activate(level, current);
-        }
+        if (current >= 0) activate(level, current, true);
         break;
       case 'Tab':
         break;
       default: {
-        if (event.key.length !== 1 || event.ctrlKey || event.altKey || event.metaKey) {
-          return;
-        }
+        if (event.key.length !== 1 || event.ctrlKey || event.altKey || event.metaKey) return;
         // Type-ahead: next item whose label starts with the key.
         const key = event.key.toLowerCase();
         for (let offset = 1; offset <= items.length; offset += 1) {
@@ -178,7 +198,7 @@ export function ContextMenu({ menu }: { menu: ContextMenuState }) {
       panel.style.top = `${Math.round(point.y)}px`;
       panel.style.visibility = 'visible';
     });
-  }, [menu, openSubmenus]);
+  }, [menu, openSubmenus, accessibility]);
 
   useEffect(() => {
     const layer = layerRef.current;
@@ -207,60 +227,191 @@ export function ContextMenu({ menu }: { menu: ContextMenuState }) {
       window.removeEventListener('resize', closeMenu);
       restoreTerminalFocus();
     };
-  }, []);
+  }, [cancelHover]);
+
+  const activeLevel = levels.length - 1;
+  const activeIndex = path[activeLevel] ?? -1;
 
   return (
-    <div ref={layerRef} className="ov-menu-layer" tabIndex={-1} onKeyDown={onKeyDown} onContextMenu={(event) => event.preventDefault()}>
+    <div
+      ref={layerRef}
+      className="ov-menu-layer"
+      role="group"
+      aria-label="Context menu"
+      tabIndex={-1}
+      aria-activedescendant={activeIndex >= 0 ? rowId(activeLevel, activeIndex) : undefined}
+      onKeyDown={onKeyDown}
+      onContextMenu={(event) => event.preventDefault()}
+    >
       {levels.map((items, level) => (
-        <div key={level} className="ov-menu" role="menu" data-level={level} onMouseEnter={cancelHover}>
-          {items.map((item, index) =>
-            item.separator ? (
-              <div key={index} className="ov-menu__sep" role="separator" />
-            ) : (
-              <MenuRow
-                key={index}
-                item={item}
-                index={index}
-                active={path[level] === index}
-                expanded={path.length > level + 1 && path[level] === index}
-                onHover={() => hover(level, index)}
-                onActivate={() => activate(level, index)}
-              />
-            ),
-          )}
-        </div>
+        <MenuPanel
+          key={level}
+          items={items}
+          accessibility={accessibility}
+          level={level}
+          active={path[level] ?? -1}
+          expanded={path.length > level + 1 ? (path[level] ?? -1) : -1}
+          scrollTick={level === activeLevel ? nav.scroll : 0}
+          onEnterPanel={cancelHover}
+          onHover={hover}
+          onActivate={activate}
+        />
       ))}
+    </div>
+  );
+}
+
+interface MenuPanelProps {
+  accessibility?: boolean;
+  items: OverlayMenuItem[];
+  level: number;
+  active: number;
+  expanded: number;
+  scrollTick: number;
+  onEnterPanel: () => void;
+  onHover: (level: number, index: number, x: number, y: number) => void;
+  onActivate: (level: number, index: number) => void;
+}
+
+function MenuPanel({ items, accessibility, level, active, expanded, scrollTick, onEnterPanel, onHover, onActivate }: MenuPanelProps) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const layout = useMemo(() => {
+    if (items.length <= WINDOW_THRESHOLD || accessibility) return null;
+    const offsets = new Int32Array(items.length + 1);
+    const positions = new Int32Array(items.length);
+    let pos = 0;
+    for (let i = 0; i < items.length; i += 1) {
+      offsets[i + 1] = offsets[i] + (items[i].separator ? MENU_SEP_HEIGHT : MENU_ITEM_HEIGHT);
+      if (!items[i].separator) {
+        pos += 1;
+        positions[i] = pos;
+      }
+    }
+    return { offsets, positions, setSize: pos };
+  }, [accessibility, items]);
+
+  const [range, setRange] = useState<IndexRange>(() => ({
+    start: 0,
+    end: Math.min(items.length, Math.ceil((typeof window === 'undefined' ? 800 : window.innerHeight - 8) / MENU_ITEM_HEIGHT) + MENU_OVERSCAN + 1),
+  }));
+
+  const updateRange = useCallback((panel: HTMLDivElement, visible?: IndexRange) => {
+    if (!layout) return;
+    const top = Math.max(0, panel.scrollTop - MENU_PADDING);
+    const height = panel.clientHeight || Math.max(320, window.innerHeight - 8);
+    const first = indexAtOffset(layout.offsets, items.length, top);
+    const last = indexAtOffset(layout.offsets, items.length, top + height) + 1;
+    const next = planWindow(first, last, MENU_OVERSCAN, visible);
+    if (!next) return;
+    if (next.jumped) flushSync(() => setRange(next.range));
+    else setRange(next.range);
+  }, [items.length, layout]);
+
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!panel || !layout) return;
+    updateRange(panel);
+  }, [layout, updateRange]);
+
+  useLayoutEffect(() => {
+    if (!scrollTick || active < 0) return;
+    const panel = panelRef.current;
+    if (!panel) return;
+    if (layout) {
+      const top = layout.offsets[active];
+      const bottom = layout.offsets[active + 1] + MENU_PADDING * 2;
+      if (top < panel.scrollTop) {
+        panel.scrollTop = top;
+        updateRange(panel);
+      } else if (bottom > panel.scrollTop + panel.clientHeight) {
+        panel.scrollTop = bottom - panel.clientHeight;
+        updateRange(panel);
+      }
+    } else {
+      panel.querySelector<HTMLElement>(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [active, scrollTick, layout, updateRange]);
+
+  const segments = layout
+    ? buildSegments(
+        items.length,
+        [range, ...(active >= 0 ? [{ start: active, end: active + 1 }] : [])],
+        (index) => layout.offsets[index],
+      )
+    : null;
+
+  const renderEntry = (item: OverlayMenuItem, index: number) =>
+    item.separator ? (
+      <div key={index} className="ov-menu__sep" role="separator" />
+    ) : (
+      <MenuRow
+        key={index}
+        item={item}
+        level={level}
+        index={index}
+        active={active === index}
+        expanded={expanded === index}
+        posInSet={layout ? layout.positions[index] : undefined}
+        setSize={layout ? layout.setSize : undefined}
+        onHover={onHover}
+        onActivate={onActivate}
+      />
+    );
+
+  return (
+    <div
+      ref={panelRef}
+      className="ov-menu"
+      role="menu"
+      data-level={level}
+      data-virtual={layout ? 'true' : undefined}
+      onMouseEnter={onEnterPanel}
+      onScroll={layout ? (event) => updateRange(event.currentTarget, range) : undefined}
+    >
+      {segments
+        ? segments.map((seg) =>
+            seg.kind === 'spacer'
+              ? <div key={`spacer-${seg.start}`} role="presentation" aria-hidden="true" style={{ height: seg.height }} />
+              : renderEntry(items[seg.index], seg.index),
+          )
+        : items.map(renderEntry)}
     </div>
   );
 }
 
 interface MenuRowProps {
   item: OverlayMenuItem;
+  level: number;
   index: number;
   active: boolean;
   expanded: boolean;
-  onHover: () => void;
-  onActivate: () => void;
+  posInSet?: number;
+  setSize?: number;
+  onHover: (level: number, index: number, x: number, y: number) => void;
+  onActivate: (level: number, index: number) => void;
 }
 
-function MenuRow({ item, index, active, expanded, onHover, onActivate }: MenuRowProps) {
+const MenuRow = memo(function MenuRow({ item, level, index, active, expanded, posInSet, setSize, onHover, onActivate }: MenuRowProps) {
   const hasSubmenu = Boolean(item.submenu?.length);
   return (
     <div
+      id={rowId(level, index)}
       role={item.checked !== undefined ? 'menuitemcheckbox' : 'menuitem'}
       aria-checked={item.checked}
       aria-disabled={item.disabled || undefined}
       aria-haspopup={hasSubmenu ? 'menu' : undefined}
       aria-expanded={hasSubmenu ? expanded : undefined}
+      aria-posinset={posInSet}
+      aria-setsize={setSize}
       data-index={index}
       className={cx('ov-menu__item', active && 'is-active', item.disabled && 'is-disabled', item.danger && 'is-danger')}
-      onMouseEnter={onHover}
-      onClick={onActivate}
+      onMouseMove={(event) => onHover(level, index, event.clientX, event.clientY)}
+      onClick={() => onActivate(level, index)}
     >
       <MenuRowContent item={item} />
     </div>
   );
-}
+});
 
 const MenuRowContent = memo(function MenuRowContent({ item }: { item: OverlayMenuItem }) {
   const Icon = resolveIcon(item.icon);
