@@ -105,7 +105,17 @@ describe('tab transfer', () => {
     closePane('p', { force: true });
     expect(getState().tabs).toHaveLength(0);
     expect(window.lookout.closeConfirmed).not.toHaveBeenCalled();
-    expect(window.lookout.saveWindow).not.toHaveBeenCalled();
+    expect(window.lookout.saveWindow).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ tabs: [], activeTabId: null }));
+  });
+
+  it.each(['tab', 'split'])('retires a completed command during resume of a multi-pane %s', (mode) => {
+    const tabs = mode === 'tab' ? [tab('old'), tab('other')] : [tab('pair', ['old', 'other'])];
+    tabs[0].panes.old.startupCommand = 'run-once';
+    setState({ windowId: 'w', ready: false, tabs, activeTabId: tabs[0].id, runtime: { old: createRuntime(), other: createRuntime() } });
+    closePane('old', { force: true });
+    expect(window.lookout.closeConfirmed).not.toHaveBeenCalled();
+    const saved = vi.mocked(window.lookout.saveWindow).mock.calls[0][0];
+    expect(saved.tabs.flatMap((entry) => Object.keys(entry.panes))).toEqual(['other']);
   });
 
   it('publishes the empty source and transfers ownership before closing the only tab', () => {

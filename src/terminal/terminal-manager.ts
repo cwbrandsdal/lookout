@@ -871,10 +871,17 @@ export class TerminalManager {
     return 'retain';
   }
 
-  showStoppedShell(paneId: string, profile: ProfileDefinition): void {
+  async showStoppedShell(paneId: string, profile: ProfileDefinition, buffer?: Promise<string | null>): Promise<void> {
     const pane = this.ensure(paneId, profile);
+    const generation = ++pane.generation;
     pane.exited = true;
     patchRuntime(paneId, { status: 'exited', sessionId: undefined });
+    const history = buffer ? await buffer.catch(() => null) : null;
+    if (!this.current(pane, generation)) return;
+    if (history) {
+      pane.term.write(history);
+      patchRuntime(paneId, { restored: true });
+    }
     pane.term.write('\r\n\x1b[2m[The original shell is no longer available.] Press Enter to restart.\x1b[0m\r\n');
   }
 

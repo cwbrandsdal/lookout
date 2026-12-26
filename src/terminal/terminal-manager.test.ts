@@ -253,6 +253,26 @@ describe('shell launch ownership', () => {
     expect(manager.bufferText('p')).not.toContain('Press Enter');
   });
 
+  it('restores a stopped mirror without a new shell and ignores old history after restart', async () => {
+    const pane = manager.ensure('p');
+    const profile = { name: 'Test', id: 'test', commandline: 'cmd', shellKind: 'cmd' as const };
+    await manager.showStoppedShell('p', profile, Promise.resolve('last output'));
+    await new Promise<void>((done) => pane.term.write('', done));
+    expect(manager.bufferText('p')).toContain('last output');
+    expect(getState().runtime.p).toMatchObject({ status: 'exited', restored: true });
+    expect(manager.host.create).not.toHaveBeenCalled();
+
+    let finish!: (data: string) => void;
+    const stopped = manager.showStoppedShell('p', profile, new Promise((resolve) => { finish = resolve; }));
+    await manager.restart('p', launch);
+    finish('late history');
+    await stopped;
+    await new Promise<void>((done) => pane.term.write('', done));
+    expect(manager.bufferText('p')).not.toContain('late history');
+    expect(manager.bufferText('p')).not.toContain('Press Enter');
+    expect(manager.host.create).toHaveBeenCalledOnce();
+  });
+
   it('preserves the previous dimensions during hidden reattachment', async () => {
     manager.reserve('p', 'existing');
     const listed = { ...session('existing'), cols: 88, rows: 25 };

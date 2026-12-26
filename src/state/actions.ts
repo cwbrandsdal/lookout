@@ -251,7 +251,11 @@ async function restorePane(pane: PaneSpec, session?: SessionInfo, transferred?: 
   // A moved or already exited shell may have run a one-shot startup
   // command. Only an explicit restart may launch it again.
   if (transferred !== undefined || pane.requiresRestart) {
-    terminals.showStoppedShell(pane.id, findProfile(pane.profileId));
+    await terminals.showStoppedShell(
+      pane.id,
+      findProfile(pane.profileId),
+      hasSavedBuffer(pane.id) ? window.lookout.getRestoredBuffer(pane.id) : undefined,
+    );
     return;
   }
   await startPane(pane, true);
@@ -533,7 +537,11 @@ function dropPane(paneId: string, killSession = true): void {
 
   if (!layout) {
     removeTab(tab.id);
-  } else if (getState().activeTabId === tab.id) {
+    return;
+  }
+  const state = getState();
+  if (!state.ready && state.windowId) window.lookout.saveWindow(snapshotWindow());
+  if (state.activeTabId === tab.id) {
     const focused = getState().tabs.find((entry) => entry.id === tab.id)?.focusedPaneId;
     if (focused) {
       focusPaneSoon(focused);
@@ -560,9 +568,13 @@ function removeTab(tabId: string, transfer?: { tab: TabSpec; sessions: Transferr
   });
 
   const state = getState();
-  // During a resume, an ordered exit may arrive before main's pending
-  // launch actions. Boot decides whether the window is empty after delivery.
-  if (!state.tabs.length && !state.ready && state.windowId && !transfer) return;
+  // During resume the normal save subscription isn't installed yet. Retire
+  // completed commands immediately in case another reload or quit interrupts
+  // finishResume. Only defer closing the window until queued actions arrive.
+  if (!state.ready && state.windowId && !transfer) {
+    window.lookout.saveWindow(snapshotWindow());
+    return;
+  }
   // Publish the source layout before main creates the destination. A pane
   // id must never belong to both state-store windows, even for one save.
   if (transfer || (!state.tabs.length && state.windowKind !== 'quake')) window.lookout.saveWindow(snapshotWindow());

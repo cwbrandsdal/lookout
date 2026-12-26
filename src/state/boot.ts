@@ -171,7 +171,8 @@ export async function boot(): Promise<void> {
   }
 
   installKeyboard();
-  installWindowEffects(bridge);
+  const stopEffects = installWindowEffects(bridge);
+  window.addEventListener('pagehide', stopEffects, { once: true });
   window.addEventListener('beforeunload', () => bridge.saveWindow(snapshotWindow()));
 
   // Read-only debug handle for automated UI tests (the renderer is sandboxed).
