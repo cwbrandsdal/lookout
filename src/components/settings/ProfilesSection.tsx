@@ -207,6 +207,7 @@ const ProfileRow = memo(function ProfileRow({
 const ROW_HEIGHT = 35;
 // Chromium can paint the next scroll position before JS sees the event.
 const OVERSCAN = 56;
+const FAST_SCROLL_OVERSCAN = 132;
 
 function rowOffset(index: number): number {
   return Math.max(0, index * ROW_HEIGHT - 1);
@@ -234,12 +235,16 @@ const ProfileList = memo(function ProfileList({ profiles, defaultProfile, select
     if (!windowed || !element || !scroller) return;
 
     let current: IndexRange | undefined;
+    let overscan = OVERSCAN;
     function measure() {
       if (!element || !scroller || !scroller.clientHeight) return;
       const y = scroller.getBoundingClientRect().top - element.getBoundingClientRect().top;
       const first = Math.max(0, Math.floor((y + 1) / ROW_HEIGHT));
       const last = Math.max(first, Math.ceil((y + scroller.clientHeight + 1) / ROW_HEIGHT));
-      const next = planWindow(first, last, OVERSCAN, current);
+      // A thumb drag can traverse several thousand pixels per frame. Only
+      // grow the margin after a jump outruns the original mounted rows.
+      if (current && (first < current.start || last > current.end)) overscan = FAST_SCROLL_OVERSCAN;
+      const next = planWindow(first, last, overscan, current);
       if (!next) return;
       current = next.range;
       if (next.jumped) flushSync(() => setRange(next.range));
