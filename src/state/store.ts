@@ -16,6 +16,7 @@ export interface CommandSummary {
 
 export interface PaneRuntime {
   sessionId?: string;
+  transferred?: boolean;
   status: PaneStatus;
   exitCode?: number;
   error?: string;

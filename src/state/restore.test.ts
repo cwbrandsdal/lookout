@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionInfo } from '../shared/host-protocol';
 import { terminals } from '../terminal/terminal-manager';
-import { activateTab, closePane, hydrateWindow, isPaneBusy, moveTabToNewWindow, newTab, requestWindowClose, restartPane } from './actions';
+import { activateTab, closePane, hydrateWindow, isPaneBusy, moveTabToNewWindow, newTab, requestWindowClose, restartPane, snapshotWindow } from './actions';
 import { createRuntime, getState, setState, useApp, type TabRuntime } from './store';
 
 vi.mock('../terminal/terminal-manager', () => ({
@@ -45,6 +45,25 @@ afterEach(() => {
 });
 
 describe('tab transfer', () => {
+  it('keeps a stopped transfer stopped on cold restore until the user successfully restarts it', async () => {
+    const moved = tab('p');
+    moved.panes.p.startupCommand = 'run-once';
+    setState({ tabs: [moved], activeTabId: 'p' });
+    await hydrateWindow([moved], new Map(), { p: null });
+    const saved = snapshotWindow().tabs[0];
+    expect(saved.panes.p.requiresRestart).toBe(true);
+    const restored = { ...saved, zoomedPaneId: null, broadcast: false };
+    setState({ tabs: [restored], runtime: {} });
+    await hydrateWindow([restored], new Map());
+    expect(terminals.showStoppedShell).toHaveBeenCalledTimes(2);
+    expect(started()).toEqual([]);
+    restartPane('p');
+    expect(terminals.restart).toHaveBeenCalledOnce();
+    setState({ runtime: { p: { ...createRuntime(), status: 'running', sessionId: 'resumed' } } });
+    expect(snapshotWindow().tabs[0].panes.p.requiresRestart).toBeUndefined();
+    expect(saved.panes.p.requiresRestart).toBe(true);
+  });
+
   it('retains an explicit stop when a hidden transfer moves again before restoration', async () => {
     const tabs = [tab('front'), tab('queued', ['stopped', 'never-started'])];
     tabs[1].panes.stopped.startupCommand = 'run-once';

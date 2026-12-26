@@ -250,7 +250,7 @@ async function restorePane(pane: PaneSpec, session?: SessionInfo, transferred?: 
   }
   // A moved or already exited shell may have run a one-shot startup
   // command. Only an explicit restart may launch it again.
-  if (transferred !== undefined) {
+  if (transferred !== undefined || pane.requiresRestart) {
     terminals.showStoppedShell(pane.id, findProfile(pane.profileId));
     return;
   }
@@ -307,6 +307,7 @@ export async function hydrateWindow(tabs: TabRuntime[], live: Map<string, Sessio
       const sessionId = moved.has(pane.id) ? moved.get(pane.id) : listed?.sessionId;
       const session = listed?.sessionId === sessionId ? listed : undefined;
       const initial = createRuntime(session?.kind);
+      if (moved.has(pane.id)) initial.transferred = true;
       initial.cwd = pane.cwd ?? session?.cwd;
       // A close can kill a reserved session before its snapshot arrives.
       // Use the live listing for the same busy checks as an attached pane.
@@ -960,6 +961,8 @@ function openTabFromTemplate(template: { layout: LayoutNode; panes: Record<strin
     const id = newId();
     idMap.set(oldId, id);
     panes[id] = { ...spec, id };
+    // Opening a template (including Duplicate) explicitly requests a new shell.
+    delete panes[id].requiresRestart;
   }
   const remap = (node: LayoutNode): LayoutNode =>
     node.type === 'pane' ? paneLeaf(idMap.get(node.paneId) ?? node.paneId) : { ...node, children: node.children.map(remap) };
@@ -1108,6 +1111,8 @@ export function snapshotTab(tab: TabRuntime): TabSpec {
   for (const [paneId, spec] of Object.entries(tab.panes)) {
     const runtime = runtimeOf(paneId);
     panes[paneId] = { ...spec, cwd: runtime?.cwd ?? spec.cwd };
+    if (runtime?.status === 'running') delete panes[paneId].requiresRestart;
+    else if (runtime?.transferred) panes[paneId].requiresRestart = true;
   }
   return {
     id: tab.id,

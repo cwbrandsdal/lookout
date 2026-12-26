@@ -63,6 +63,7 @@ function sanitizePane(value: unknown, key: string): PaneSpec | null {
   const profileId = text(value.profileId);
   if (!id || !profileId) return null;
   const pane: PaneSpec = { id, profileId };
+  if (value.requiresRestart === true) pane.requiresRestart = true;
   for (const field of ['cwd', 'title', 'startupCommand', 'commandline'] as const) {
     const entry = text(value[field]);
     if (entry) pane[field] = entry;

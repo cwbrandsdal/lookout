@@ -64,6 +64,16 @@ afterEach(async () => {
 });
 
 describe('sanitizeState', () => {
+  it('only persists an explicit restart requirement for a stopped transfer', () => {
+    const moved = tab('m', ['a', 'b']);
+    moved.panes.a.requiresRestart = true;
+    Object.assign(moved.panes.b, { requiresRestart: 'true' });
+    const { state } = sanitizeState({ windows: [windowSpec('w', [moved])] });
+    const { panes } = state.windows[0].tabs[0];
+    expect(panes.a.requiresRestart).toBe(true);
+    expect(panes.b.requiresRestart).toBeUndefined();
+  });
+
   it('drops tabs without valid panes, windows without tabs, and repairs references', () => {
     const { state, warnings } = sanitizeState({
       windows: [

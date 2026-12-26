@@ -765,7 +765,12 @@ function registerIpc(): void {
     const moved: TransferredSessions = {};
     for (const paneId of Object.keys(tab.panes)) {
       const id = sessions[paneId];
-      if (id === null || typeof id === 'string') moved[paneId] = id;
+      if (id === null || typeof id === 'string') {
+        moved[paneId] = id;
+        // A quit can persist the destination before its renderer even
+        // boots. Never replay a command until the move is confirmed live.
+        tab.panes[paneId] = { ...tab.panes[paneId], requiresRestart: true };
+      }
     }
     // A move ordered before the source's final reply must be included in
     // this save. Persist the destination after the source releases the pane

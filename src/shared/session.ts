@@ -27,6 +27,8 @@ export interface PaneSpec {
   title?: string;
   /** Overrides the profile's startup command (used by workspaces and migrated spaces). */
   startupCommand?: string;
+  /** A stopped or unconfirmed transfer must not rerun its command on cold restore. */
+  requiresRestart?: true;
   /** Overrides the profile commandline (CLI `new-tab <commandline>`). */
   commandline?: string;
   env?: Record<string, string>;
