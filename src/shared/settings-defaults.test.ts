@@ -149,6 +149,31 @@ describe('sanitizeSettings', () => {
     expect(warnings.some((warning) => warning.includes('"nested"'))).toBe(true);
   });
 
+  it('resumes suffixes across mixed-case and explicitly suffixed names', () => {
+    const stems = ['DEV-2', 'Dev', 'dev', 'DEV-5', 'DEV', 'dev', 'dev-2', 'Dev-3'];
+    const { settings, warnings } = sanitizeSettings({
+      profiles: stems.map((id) => ({ id, commandline: 'cmd.exe' })),
+      defaultProfile: 'Dev',
+      snippets: stems.map((id) => ({ id, name: id, command: 'dir' })),
+    });
+    const expected = ['DEV-2', 'Dev', 'dev-3', 'DEV-5', 'DEV-4', 'dev-6', 'dev-2-2', 'Dev-3-2'];
+    expect(settings.profiles.map((p) => p.id)).toEqual(expected);
+    expect(settings.snippets.map((s) => s.id)).toEqual(expected);
+    expect(warnings.filter((warning) => warning.includes('duplicate'))).toHaveLength(10);
+  });
+
+  it('assigns fallback profile and snippet stems independently in a large non-Latin import', () => {
+    const names = Array.from({ length: 2500 }, () => '日本語');
+    const { settings } = sanitizeSettings({
+      profiles: names.map((name) => ({ name, commandline: 'cmd.exe' })),
+      snippets: names.map((name) => ({ name, command: 'dir' })),
+    });
+    expect(settings.profiles[0].id).toBe('profile');
+    expect(settings.profiles.at(-1)?.id).toBe('profile-2500');
+    expect(settings.snippets[0].id).toBe('snippet');
+    expect(settings.snippets.at(-1)?.id).toBe('snippet-2500');
+  });
+
   it('validates snippets and generates missing ids', () => {
     const { settings, warnings } = sanitizeSettings({
       snippets: [

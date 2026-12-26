@@ -1,6 +1,7 @@
 // Pure helpers for the settings UI: env text, ids, profile templates, scheme import.
 
 import { parseItermColors, parseWtSchemes } from '../../shared/color-schemes';
+import { createIdAllocator, slugify } from '../../shared/ids';
 import type { ColorScheme, ProfileDefinition, ProfileSource, ShellKind } from '../../shared/settings';
 
 // ---- Environment variables ----------------------------------------------------
@@ -40,24 +41,11 @@ export function formatEnvText(env: Record<string, string> | undefined): string {
 
 // ---- Ids ------------------------------------------------------------------------
 
-export function slugify(value: string): string {
-  return value
-    .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '');
-}
+export { slugify };
 
 /** `base`, or `base-2`, `base-3`… whichever is not taken (case-insensitive). */
 export function uniqueId(base: string, taken: Iterable<string>): string {
-  const used = new Set([...taken].map((id) => id.toLowerCase()));
-  const root = base || 'item';
-  let id = root;
-  for (let index = 2; used.has(id.toLowerCase()); index += 1) {
-    id = `${root}-${index}`;
-  }
-  return id;
+  return createIdAllocator({ reserved: taken })(base || 'item');
 }
 
 export function moveItem<T>(list: readonly T[], index: number, delta: number): T[] {

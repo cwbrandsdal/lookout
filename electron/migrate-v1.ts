@@ -6,6 +6,7 @@
 import { win32 } from 'node:path';
 
 import { joinCommandLine } from '../src/shared/commandline';
+import { createIdAllocator, slugify } from '../src/shared/ids';
 import { buildGrid, sanitizeLayout } from '../src/shared/layout';
 import type { LayoutNode, PaneSpec, TabSpec, WindowSpec, WorkspaceTemplate } from '../src/shared/session';
 import type { FontSettings, ProfileDefinition } from '../src/shared/settings';
@@ -81,11 +82,6 @@ function stringList(value: unknown): string[] {
 function stringRecord(value: unknown): Record<string, string> {
   if (!isObj(value)) return {};
   return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
-}
-
-function slug(value: string): string {
-  return value.normalize('NFKD').replace(/[\u0300-\u036F]/g, '').toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'shell';
 }
 
 /** Case-insensitive, trailing-separator-insensitive key for Windows paths. */
@@ -173,7 +169,7 @@ function migrate(raw: unknown, options: MigrateV1Options): V1Migration | null {
   };
 
   const profilesByCommand = new Map<string, ProfileDefinition>();
-  const profileIds = new Set<string>([V1_DEFAULT_PROFILE_ID]);
+  const allocateId = createIdAllocator({ reserved: [V1_DEFAULT_PROFILE_ID], caseSensitive: true });
   const referenced = new Set<string>();
 
   const profileFor = (executable: string | undefined, args: string[]): string => {
@@ -184,11 +180,9 @@ function migrate(raw: unknown, options: MigrateV1Options): V1Migration | null {
     const existing = profilesByCommand.get(key);
     if (existing) return existing.id;
 
-    const base = `v1-${slug(win32.basename(executable ?? 'pwsh.exe').replace(/\.exe$/i, ''))}`;
-    let id = base;
-    for (let index = 2; profileIds.has(id); index += 1) id = `${base}-${index}`;
-    profileIds.add(id);
-    const profile: ProfileDefinition = { id, name: win32.basename(executable ?? 'pwsh.exe').replace(/\.exe$/i, ''), commandline, source: 'migrated' };
+    const name = win32.basename(executable ?? 'pwsh.exe').replace(/\.exe$/i, '');
+    const id = allocateId(`v1-${slugify(name) || 'shell'}`);
+    const profile: ProfileDefinition = { id, name, commandline, source: 'migrated' };
     profilesByCommand.set(key, profile);
     return id;
   };

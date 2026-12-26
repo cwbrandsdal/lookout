@@ -3,6 +3,7 @@
 
 import { findScheme } from './color-schemes';
 import { isCommandId } from './commands';
+import { createIdAllocator, slugify } from './ids';
 import { editProfiles, type ProfileEdit, type SettingsDelta } from './settings-update';
 import { DARK_THEMES, DEFAULT_DARK_THEME } from './themes';
 import type {
@@ -243,18 +244,6 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
-function slug(value: string): string {
-  return value.normalize('NFKD').replace(/[\u0300-\u036F]/g, '').toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-}
-
-function uniqueId(base: string, used: Set<string>): string {
-  let id = base;
-  for (let index = 2; used.has(id.toLowerCase()); index += 1) id = `${base}-${index}`;
-  used.add(id.toLowerCase());
-  return id;
-}
-
 function stringRecord(value: unknown, path: string, reader: Reader): Record<string, string> | undefined {
   if (value === undefined || value === null) return undefined;
   if (!isObj(value)) {
@@ -310,7 +299,7 @@ function sanitizePartialFont(input: unknown, path: string, reader: Reader): Part
   return Object.keys(result).length ? result : undefined;
 }
 
-function sanitizeProfile(input: unknown, index: number, usedIds: Set<string>, reader: Reader): ProfileDefinition | null {
+function sanitizeProfile(input: unknown, index: number, allocateId: (base: string) => string, reader: Reader): ProfileDefinition | null {
   const label = `profiles[${index}]`;
   if (!isObj(input)) {
     reader.warn(`${label}: expected a profile object; it was removed.`);
@@ -329,8 +318,7 @@ function sanitizeProfile(input: unknown, index: number, usedIds: Set<string>, re
     return null;
   }
 
-  const baseId = rawId ?? (slug(name!) || 'profile');
-  const id = uniqueId(baseId, usedIds);
+  const id = allocateId(rawId ?? (slugify(name!) || 'profile'));
   if (rawId && id !== rawId) reader.warn(`${label}: duplicate profile id "${rawId}" was renamed to "${id}".`);
 
   const path = `profiles.${id}`;
@@ -449,7 +437,7 @@ function sanitizeKeybinding(input: unknown, index: number, reader: Reader): Keyb
   return entry;
 }
 
-function sanitizeSnippet(input: unknown, index: number, usedIds: Set<string>, reader: Reader): Snippet | null {
+function sanitizeSnippet(input: unknown, index: number, allocateId: (base: string) => string, reader: Reader): Snippet | null {
   const label = `snippets[${index}]`;
   if (!isObj(input)) {
     reader.warn(`${label}: expected a snippet object; it was removed.`);
@@ -464,7 +452,7 @@ function sanitizeSnippet(input: unknown, index: number, usedIds: Set<string>, re
   }
 
   const rawId = nonEmptyString(input.id);
-  const id = uniqueId(rawId ?? (slug(name) || 'snippet'), usedIds);
+  const id = allocateId(rawId ?? (slugify(name) || 'snippet'));
   if (rawId && id !== rawId) reader.warn(`${label}: duplicate snippet id "${rawId}" was renamed to "${id}".`);
   const run = typeof input.run === 'boolean' ? input.run : false;
   if (input.run !== undefined && typeof input.run !== 'boolean') reader.warn(`snippets.${id}.run: expected true/false.`);
@@ -565,7 +553,7 @@ function sanitizeInto(input: unknown, base: LookoutSettings, reader: Reader, pat
   if (input !== undefined && input !== null && !isObj(input)) reader.warn(`settings: expected an object, got ${describe(input)}; using defaults.`);
   const root = isObj(input) ? input : {};
 
-  const profileIds = new Set<string>();
+  const profileIds = createIdAllocator();
   // Patches operate on an already sanitized, immutable base. Only full loads
   // and imports accept a replacement profiles array.
   let profiles = patch ? base.profiles
@@ -605,7 +593,7 @@ function sanitizeInto(input: unknown, base: LookoutSettings, reader: Reader, pat
     keybindings = [...byKey.values()];
   }
 
-  const snippetIds = new Set<string>();
+  const snippetIds = createIdAllocator();
   const snippets = patch && root.snippets === undefined ? base.snippets
     : sanitizeList(root.snippets, 'snippets', base.snippets, reader, (value, index) => sanitizeSnippet(value, index, snippetIds, reader));
   const requestedDefault = reader.str(root, 'defaultProfile', base.defaultProfile, 'settings');
@@ -666,8 +654,8 @@ function sanitizeProfileEdit(edit: unknown, profiles: ProfileDefinition[], reade
   if ((op !== 'insert' && op !== 'replace') || !isObj(edit.profile)) throw new Error('Invalid profile operation.');
   const inserting = op === 'insert';
   const input = inserting ? edit.profile : { ...edit.profile, id: profiles[index].id };
-  const used = new Set(inserting ? profiles.map((entry) => entry.id.toLowerCase()) : []);
-  const profile = sanitizeProfile(input, index, used, reader);
+  const allocateId = createIdAllocator({ reserved: inserting ? profiles.map((entry) => entry.id) : [] });
+  const profile = sanitizeProfile(input, index, allocateId, reader);
   if (!profile) throw new Error('The profile needs a name and a command line.');
   if (!inserting && JSON.stringify(profile) === JSON.stringify(profiles[index])) return;
   return { op, index, profile };
