@@ -20,6 +20,7 @@ export const SETTINGS_FILE_NAME = 'settings.json';
 
 export interface SettingsChange {
   settings: LookoutSettings;
+  /** Same object as settings when only a warning was cleared. */
   previous: LookoutSettings;
   delta?: SettingsDelta;
   source: 'update' | 'external';
@@ -90,6 +91,7 @@ export class SettingsStore {
   // Canonical text may differ from the user's commented file on disk.
   private canonical: Buffer | undefined;
   private readonly loadWarnings: string[];
+  private hasWarnings: boolean;
   private readonly changeListeners = new Set<(change: SettingsChange) => void>();
   private readonly errorListeners = new Set<(error: SettingsError) => void>();
   /** Shares the canonical buffer after a save. A hand-edited file can contain comments or a BOM. */
@@ -107,6 +109,7 @@ export class SettingsStore {
     this.path = join(dir, SETTINGS_FILE_NAME);
     this.settings = settings;
     this.loadWarnings = loadWarnings;
+    this.hasWarnings = loadWarnings.length > 0;
     this.debounceMs = debounceMs;
   }
 
@@ -363,11 +366,19 @@ export class SettingsStore {
 
   private apply(settings: LookoutSettings, source: SettingsChange['source'], warnings: string[], bytes = serialize(settings), delta?: SettingsDelta): void {
     this.canonical ??= serialize(this.settings);
-    if (bytes.equals(this.canonical)) return;
-    this.canonical = bytes;
     const previous = this.settings;
-    this.settings = settings;
-    this.version++;
+    if (bytes.equals(this.canonical)) {
+      // A repaired file can sanitize to the same values. Clear the warning
+      // in every window without invalidating edits based on this revision.
+      if (!this.hasWarnings || warnings.length) return;
+      settings = previous;
+      delta = undefined;
+    } else {
+      this.canonical = bytes;
+      this.settings = settings;
+      this.version++;
+    }
+    this.hasWarnings = warnings.length > 0;
     for (const listener of [...this.changeListeners]) {
       try {
         listener({ settings, previous, source, warnings, delta });
@@ -378,6 +389,7 @@ export class SettingsStore {
   }
 
   private emitError(error: SettingsError): void {
+    this.hasWarnings = true;
     for (const listener of [...this.errorListeners]) {
       try {
         listener(error);

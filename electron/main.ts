@@ -192,7 +192,8 @@ async function bootstrap(): Promise<void> {
   settingsStore.onChange((change) => applySettings(change.settings, change.previous, change.warnings, change.delta));
   settingsStore.onError((error) => {
     const message = error.kind === 'parse' ? `settings.json has a syntax error; keeping the last good settings. ${error.message}` : error.message;
-    broadcast('lookout:settings', { ...settingsSnapshot(), warnings: [message, ...(error.details ?? [])] });
+    lastSettingsWarnings = [message, ...(error.details ?? [])];
+    broadcast('lookout:settings', settingsSnapshot());
   });
   nativeTheme.on('updated', () => {
     if (settings().appTheme === 'system') windows.applyTheme(settings());

@@ -39,6 +39,16 @@ function makeDefault(id: string): void {
   void updateSettings(({ profiles }) => profiles.some((profile) => profile.id === id) && { defaultProfile: id });
 }
 
+function toggleHidden(id: string): void {
+  // Honor earlier clicks in this window's queue. A retry after another
+  // window's save must keep the target chosen on the first attempt.
+  let target: boolean | undefined;
+  void patchProfile(id, (entry) => {
+    target ??= !entry.hidden;
+    setOptional(entry, 'hidden', target || undefined);
+  });
+}
+
 function setOptional<K extends keyof ProfileDefinition>(profile: ProfileDefinition, key: K, value: ProfileDefinition[K] | undefined): void {
   if (value === undefined || value === '') delete profile[key];
   else profile[key] = value;
@@ -176,7 +186,7 @@ const ProfileRow = memo(function ProfileRow({
         aria-pressed={Boolean(hidden)}
         aria-label={hidden ? `Show ${name} in menus` : `Hide ${name} from menus`}
         title={hidden ? 'Hidden from menus: click to show' : 'Hide from menus'}
-        onClick={() => void patchProfile(id, (entry) => setOptional(entry, 'hidden', hidden ? undefined : true))}
+        onClick={() => toggleHidden(id)}
       >
         {hidden ? <EyeOff size={13} /> : <Eye size={13} />}
       </button>

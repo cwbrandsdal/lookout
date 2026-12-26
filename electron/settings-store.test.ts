@@ -162,6 +162,28 @@ describe('revisioned Settings edits', () => {
     const saved = (await readdir(dir)).find((file) => file.includes('corrupt'));
     expect(await readFile(join(dir, saved!), 'utf8')).toBe('incomplete');
   });
+
+  it.each(['not yet complete', '{"font":{"size":900}}'])('clears a warning on a same-value repair of %s', async (invalid) => {
+    const original = '{"font":{"size":72}}';
+    await writeFile(join(dir, 'settings.json'), original);
+    const store = await open(undefined, false);
+    const before = store.get();
+    const warnings = vi.fn();
+    const changed = vi.fn();
+    store.onError(warnings);
+    store.onChange(changed);
+    await writeFile(store.path, invalid);
+    expect(await store.patch({ gitStatus: false }, 0)).toEqual({ stale: true, revision: 0 });
+    expect(warnings).toHaveBeenCalledOnce();
+    await writeFile(store.path, original);
+    await store.update(() => undefined);
+    expect(store.get()).toBe(before);
+    expect(store.revision).toBe(0);
+    expect(changed).toHaveBeenCalledExactlyOnceWith({
+      settings: before, previous: before, source: 'external', warnings: [], delta: undefined,
+    });
+    expect(await readFile(store.path, 'utf8')).toBe(original);
+  });
 });
 
 describe('SettingsStore.open', () => {
