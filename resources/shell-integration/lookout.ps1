@@ -15,16 +15,25 @@ try {
     StartupFailed = $false
     StartupNativeCode = $null
     LastHistoryId = -1
+    LastCwd = $null
+    LastCwdOsc = ''
+    RareCtrl = [char[]](0,1,2,3,4,5,6,7,8,11,12,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31)
   }
   $env:LOOKOUT_NONCE = $null
 
   function global:__LookoutEscape([string]$Value) {
     try {
-      [regex]::Replace($Value, '[\x00-\x1f;\\]', {
-        param($Match)
-        if ($Match.Value -eq '\') { return '\\' }
-        return ('\x{0:x2}' -f [int][char]$Match.Value)
-      })
+      if ([string]::IsNullOrEmpty($Value)) { return '' }
+      $v = $Value.Replace('\', '\\').Replace(';', '\x3b').Replace("`n", '\x0a').Replace("`r", '\x0d').Replace("`t", '\x09')
+      $rare = $global:__LookoutState.RareCtrl
+      $idx = $v.IndexOfAny($rare)
+      while ($idx -ge 0) {
+        $c = $v[$idx]
+        $v = $v.Replace([string]$c, ('\x{0:x2}' -f [int]$c))
+        if ($idx + 4 -ge $v.Length) { break }
+        $idx = $v.IndexOfAny($rare, $idx + 4)
+      }
+      return $v
     } catch { return '' }
   }
 
@@ -63,8 +72,15 @@ try {
         }
       }
       $prefix += "$([char]27)]633;A`a"
-      if ($pwd.Provider.Name -eq 'FileSystem') {
-        $prefix += "$([char]27)]633;P;Cwd=$(__LookoutEscape $pwd.ProviderPath)`a"
+      $loc = $pwd
+      if ($loc.Provider.Name -eq 'FileSystem') {
+        $cwd = $loc.ProviderPath
+        # Compare exact code units, including case and Unicode normalization.
+        if (-not [string]::Equals($cwd, $state.LastCwd, [StringComparison]::Ordinal)) {
+          $state.LastCwd = $cwd
+          $state.LastCwdOsc = "$([char]27)]633;P;Cwd=$(__LookoutEscape $cwd)`a"
+        }
+        $prefix += $state.LastCwdOsc
       }
       $state.PromptSeen = $true
       $state.Executing = $false
@@ -81,10 +97,7 @@ try {
     }
   }
 
-  if (-not (Get-Module PSReadLine)) {
-    Import-Module PSReadLine -ErrorAction SilentlyContinue
-  }
-  if (Get-Module PSReadLine) {
+  if ((Get-Module PSReadLine) -or (Import-Module PSReadLine -PassThru -ErrorAction SilentlyContinue)) {
     $global:__LookoutState.OriginalReadLine = $function:PSConsoleHostReadLine
     function global:PSConsoleHostReadLine {
       try {

@@ -23,27 +23,53 @@ unset LOOKOUT_SHELL_LOGIN
 __lookout_nonce=${LOOKOUT_NONCE:-}
 unset LOOKOUT_NONCE
 
+# Use the caller's local variable so each marker avoids a subshell fork.
 __lookout_escape() {
-  local LC_ALL=C value=$1 result='' char token number i
-  for ((i = 0; i < ${#value}; i++)); do
-    char=${value:i:1}
-    printf -v number '%d' "'$char"
-    if ((number < 32)); then
-      printf -v token '\\x%02x' "$number"
-    elif [[ $char == '\' ]]; then
-      token='\\'
-    elif [[ $char == ';' ]]; then
-      token='\x3b'
-    else
-      token=$char
-    fi
-    result+=$token
+  local LC_ALL=C value=${1:-} prefix char token
+  if [[ $value != *[$'\x01'-$'\x1f'\\';']* ]]; then
+    __lookout_escaped=$value
+    return
+  fi
+  if [[ $value == *\\* ]]; then value=${value//\\/\\\\}; fi
+  if [[ $value == *';'* ]]; then value=${value//;/\\x3b}; fi
+  if [[ $value == *$'\n'* ]]; then value=${value//$'\n'/\\x0a}; fi
+  if [[ $value == *$'\r'* ]]; then value=${value//$'\r'/\\x0d}; fi
+  if [[ $value == *$'\t'* ]]; then value=${value//$'\t'/\\x09}; fi
+  while [[ $value == *[$'\x01'-$'\x1f']* ]]; do
+    prefix=${value%%[$'\x01'-$'\x1f']*}
+    char=${value:${#prefix}:1}
+    printf -v token '\\x%02x' "'$char"
+    value=${value//"$char"/"$token"}
   done
-  printf '%s' "$result"
+  __lookout_escaped=$value
 }
 
 __lookout_emit_command() {
-  printf '\e]633;E;%s;%s\a\e]633;C\a' "$(__lookout_escape "$1")" "$__lookout_nonce"
+  local __lookout_escaped
+  __lookout_escape "$1"
+  printf '\e]633;E;%s;%s\a\e]633;C\a' "$__lookout_escaped" "$__lookout_nonce"
+}
+
+__lookout_resolve_cwd() {
+  # Reuse only successful filesystem conversions. A link can be retargeted
+  # under the same PWD, and a prompt hook can change the command or locale.
+  local p=${PWD:-} pa=${PATH:-} la=${LC_ALL:-} lc=${LC_CTYPE:-} lg=${LANG:-} cwd __lookout_escaped
+  local key="${#p}:$p:${#pa}:$pa:${#la}:$la:${#lc}:$lc:${#lg}:$lg:${BASH_CMDS[cygpath]-}"
+  local cache=1
+  if declare -F cygpath >/dev/null 2>&1 || alias cygpath >/dev/null 2>&1; then cache=0; fi
+  if [[ $cache == 1 ]] && builtin test "$key" = "$__lookout_cwd_key" && [[ $p -ef $__lookout_cwd_raw ]]; then
+    return
+  fi
+  __lookout_cwd_key=''
+  cwd=$p
+  if command -v cygpath >/dev/null 2>&1 && cwd=$(cygpath -m "$p"); then
+    if [[ $cache == 1 && -n $cwd && $p -ef $cwd ]]; then
+      __lookout_cwd_key=$key
+      __lookout_cwd_raw=$cwd
+    fi
+  fi
+  __lookout_escape "$cwd"
+  __lookout_cwd_escaped=$__lookout_escaped
 }
 
 __lookout_restore_status() { return "$1"; }
@@ -51,8 +77,12 @@ __lookout_restore_status() { return "$1"; }
 __lookout_in_command=1
 __lookout_prompt_seen=0
 __lookout_command=''
+__lookout_cwd_key=''
+__lookout_cwd_raw=''
+__lookout_cwd_escaped=''
+__lookout_history_id=''
 __lookout_wrapped_ps1=''
-__lookout_original_prompt_command=("${PROMPT_COMMAND[@]}")
+__lookout_original_prompt_command=(${PROMPT_COMMAND[@]+"${PROMPT_COMMAND[@]}"})
 # Parse the shell-quoted trap output, preserving quotes and multiline trap bodies.
 __lookout_trap_parts=()
 eval "__lookout_trap_parts=( $(trap -p DEBUG) )"
@@ -76,7 +106,7 @@ __lookout_debug() {
 }
 
 __lookout_prompt() {
-  local status=$? command cwd history_line
+  local status=$? command history_line
   __lookout_in_command=1
   if [[ $__lookout_prompt_seen == 1 ]]; then
     if [[ -n $__lookout_command ]]; then
@@ -90,10 +120,9 @@ __lookout_prompt() {
   for command in "${__lookout_original_prompt_command[@]}"; do
     eval "$command"
   done
-  cwd=$PWD
-  if command -v cygpath >/dev/null 2>&1; then cwd=$(cygpath -m "$PWD"); fi
-  printf '\e]633;P;Cwd=%s\a' "$(__lookout_escape "$cwd")"
-  if [[ ${PS1:-} != "$__lookout_wrapped_ps1" ]]; then
+  __lookout_resolve_cwd
+  printf '\e]633;P;Cwd=%s\a' "$__lookout_cwd_escaped"
+  if builtin test "${PS1:-}" != "$__lookout_wrapped_ps1"; then
     __lookout_wrapped_ps1='\[\e]633;A\a\]'${PS1:-}'\[\e]633;B\a\]'
     PS1=$__lookout_wrapped_ps1
   fi

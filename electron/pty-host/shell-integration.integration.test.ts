@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, readdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -112,6 +113,73 @@ function records(output: string): string[] {
 function escaped(value: string): string {
   return value.replace(/[\\;\x00-\x1f]/g, (char) => char === '\\' ? '\\\\' : `\\x${char.charCodeAt(0).toString(16).padStart(2, '0')}`);
 }
+
+// Exercise every possible OSC terminator and delimiter without sending
+// control characters through a console or invoking the user's shell profile.
+const testCommand = 'a\\b;&😀;' + Array.from({ length: 31 }, (_, i) => String.fromCharCode(i + 1)).join('') + '中\\;';
+
+describe.skipIf(!windows)('shell marker encoding and directory caching', () => {
+  for (const file of [pwsh, existsSync(powershell) ? powershell : undefined]) {
+    it.skipIf(!file)(`escapes all controls and compares paths ordinally in ${file && path.basename(file)}`, () => {
+      const value = Buffer.from('\0' + testCommand).toString('base64');
+      const command = `
+        $ErrorActionPreference = 'Stop'
+        $env:LOOKOUT_STARTUP_COMMAND = $null
+        . '${path.join(integrationDir, 'lookout.ps1').replace(/'/g, "''")}'
+        $inputText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${value}'))
+        $result = __LookoutEscape $inputText
+        [Console]::WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($result)))
+        $null = prompt
+        $first = $global:__LookoutState.LastCwdOsc
+        $global:__LookoutState.LastCwd = $pwd.ProviderPath + [char]0xad
+        $global:__LookoutState.LastCwdOsc = 'stale'
+        $null = prompt
+        if (-not $first -or $first -cne $global:__LookoutState.LastCwdOsc) { exit 1 }
+      `;
+      const run = spawnSync(file!, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 15_000 });
+      expect(run.status).toBe(0);
+      expect(run.stdout).toContain(Buffer.from(escaped('\0' + testCommand)).toString('base64'));
+    });
+  }
+
+  it.skipIf(!bash)('escapes UTF-8 in Bash and only reuses an equivalent cygpath result', () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'lookout-prompt-'));
+    try {
+      const script = path.join(integrationDir, 'lookout.bash').replace(/\\/g, '/');
+      writeFileSync(path.join(home, 'cygpath'), '#!/usr/bin/bash\nprintf x >> calls\nexec /usr/bin/cygpath "$@"\n');
+      writeFileSync(path.join(home, 'override'), '#!/usr/bin/bash\nprintf changed\n');
+      const source = `
+        set -u
+        . "$1"
+        trap - DEBUG
+        IFS= read -r -d '' text || :
+        for option in -s -u; do
+          shopt "$option" patsub_replacement 2>/dev/null || :
+          __lookout_emit_command "$text"
+        done
+        PATH="$PWD:/usr/bin"
+        __lookout_resolve_cwd
+        __lookout_resolve_cwd
+        [[ $(<calls) == x ]] || exit 1
+        hash -p "$PWD/override" cygpath
+        __lookout_resolve_cwd
+        [[ $__lookout_cwd_escaped == changed ]] || exit 2
+        cygpath() { printf 'shell;function'; }
+        __lookout_resolve_cwd
+        [[ $__lookout_cwd_escaped == 'shell\\x3bfunction' ]] || exit 3
+      `;
+      const run = spawnSync(bash!, ['--noprofile', '--norc', '-c', source, 'lookout-test', script], {
+        cwd: home, input: testCommand, encoding: 'utf8', timeout: 15_000,
+        env: { ...process.env, HOME: home, BASH_ENV: '', ENV: '', LOOKOUT_NONCE: 'test', LOOKOUT_STARTUP_COMMAND: '', LOOKOUT_SHELL_INTEGRATION: '' },
+      });
+      expect(run.status).toBe(0);
+      expect(records(run.stdout)).toEqual([`E;${escaped(testCommand)};test`, 'C', `E;${escaped(testCommand)};test`, 'C']);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
 
 function hasPrompt(output: string): boolean {
   return records(output).includes('B');
