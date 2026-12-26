@@ -153,7 +153,7 @@ export class TerminalManager {
     return this.panes.has(paneId);
   }
 
-  /** Keep hidden live shells movable and closable without constructing xterm. */
+  /** Keep a session movable and closable without a live input listener. */
   reserve(paneId: string, sessionId: string): void {
     this.reserved.set(paneId, sessionId);
   }
@@ -823,11 +823,12 @@ export class TerminalManager {
     this.layout(pane.paneId);
   }
 
-  private handleExit(pane: PaneTerminal, exitCode: number): void {
+  private handleExit(pane: PaneTerminal, exitCode: number): 'retain' | void {
     if (pane.exited) {
       return;
     }
     pane.exited = true;
+    const sessionId = pane.sessionId;
     pane.stopListening?.();
     pane.stopListening = undefined;
     pane.sessionId = undefined;
@@ -836,9 +837,13 @@ export class TerminalManager {
 
     const runtime = getState().runtime[pane.paneId];
     const policy = pane.profile?.closeOnExit ?? this.settings.terminal.closeOnExit;
+    const close = policy === 'always' || (policy === 'graceful' && exitCode === 0) || runtime?.kind === 'handoff';
+    // A pane kept open on exit still owns the mirror. Reuse the regular
+    // attach path for reload and tear-off, without copying VT through main.
+    if (!close && sessionId) this.reserve(pane.paneId, sessionId);
     patchRuntime(pane.paneId, { status: 'exited', exitCode, sessionId: undefined, commandRunning: false, progress: undefined });
 
-    if (policy === 'always' || (policy === 'graceful' && exitCode === 0) || runtime?.kind === 'handoff') {
+    if (close) {
       this.hooks.closePane(pane.paneId);
       return;
     }
@@ -846,6 +851,14 @@ export class TerminalManager {
     pane.term.write(
       `\r\n\x1b[2m\x1b[38;5;244m[process exited with code ${exitCode}${exitCode > 255 ? ` (0x${exitCode.toString(16)})` : ''}]  Press Enter to restart.\x1b[0m\r\n`,
     );
+    return 'retain';
+  }
+
+  showStoppedShell(paneId: string, profile: ProfileDefinition): void {
+    const pane = this.ensure(paneId, profile);
+    pane.exited = true;
+    patchRuntime(paneId, { status: 'exited', sessionId: undefined });
+    pane.term.write('\r\n\x1b[2m[The original shell is no longer available.] Press Enter to restart.\x1b[0m\r\n');
   }
 
   /** Drop all references to the old host, publishing one runtime update. */
@@ -870,7 +883,7 @@ export class TerminalManager {
       changed = true;
     }
     for (const id of this.reserved.keys()) {
-      if (!runtime[id]) continue;
+      if (!runtime[id] || runtime[id].status === 'exited') continue;
       runtime[id] = { ...runtime[id], status: 'exited', exitCode: -1, sessionId: undefined };
       changed = true;
     }

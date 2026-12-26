@@ -124,6 +124,15 @@ describe('HostClient', () => {
     expect(port.sent).toEqual([{ type: 'exit-ack', sessionId: 's', stream: 4 }]);
   });
 
+  it('leaves a retained exit available for a subsequent move or reload', () => {
+    const port = openPort();
+    client.listen('s', { onData: vi.fn(), onExit: () => 'retain' });
+    port.send({ type: 'exit', sessionId: 's', stream: 4, exitCode: 9 });
+    expect(port.sent).toEqual([]);
+    client.kill('s');
+    expect(port.sent).toEqual([{ type: 'kill', sessionId: 's' }]);
+  });
+
   it('never combines pending or late credit from a previous stream on a reused port', () => {
     const port = openPort();
     const callbacks: Array<() => void> = [];

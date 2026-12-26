@@ -38,6 +38,7 @@ import type {
   NotificationRequest,
   PathProbe,
   TaskbarProgress,
+  TransferredSessions,
   WindowAction,
 } from '../src/shared/ipc';
 import type { LookoutSettings } from '../src/shared/settings';
@@ -646,7 +647,8 @@ function registerIpc(): void {
       elevated,
       isPackaged: app.isPackaged,
       homeDir: os.homedir(),
-      reconnecting: host.hasWindow(managed.id) || managed.hasTransferredSessions === true,
+      reconnecting: host.hasWindow(managed.id) || managed.transferredSessions !== undefined,
+      transferredSessions: managed.transferredSessions,
       restoredPaneIds: settings().window.restoreBuffers && managed.spec.tabs.length ? await listRestoredPaneIds() : [],
       pendingActions: windows.takePendingActions(managed),
       notices,
@@ -660,7 +662,7 @@ function registerIpc(): void {
     const managed = senderWindow(event);
     if (managed) {
       host.connectWindow(managed.id, event.sender);
-      managed.hasTransferredSessions = false;
+      managed.transferredSessions = undefined;
     }
   });
 
@@ -732,17 +734,20 @@ function registerIpc(): void {
   ipcMain.on('lookout:new-window', (_event, actions?: WindowAction[]) => {
     openWindow({}, Array.isArray(actions) && actions.length ? actions : [{ type: 'new-tab' }]);
   });
-  ipcMain.on('lookout:move-tab-to-new-window', (event, tab: TabSpec, sessions: Record<string, string>, at?: { x: number; y: number }) => {
+  ipcMain.on('lookout:move-tab-to-new-window', (event, tab: TabSpec, sessions: TransferredSessions, at?: { x: number; y: number }) => {
     const source = senderWindow(event);
     if (!source || !tab?.panes || !sessions) return;
     // Give the destination a complete layout immediately. This also lets a
     // still-queued pane restore its .vt before its very first shell starts.
     const target = openWindow({ tabs: [tab], activeTabId: tab.id }, [], { at });
-    const ids = Object.keys(tab.panes).map((id) => sessions[id]).filter((id) => typeof id === 'string');
-    if (ids.length) {
-      target.hasTransferredSessions = true;
-      host.transferSessions(source.id, target.id, ids);
+    const moved: TransferredSessions = {};
+    for (const paneId of Object.keys(tab.panes)) {
+      const id = sessions[paneId];
+      if (id === null || typeof id === 'string') moved[paneId] = id;
     }
+    if (Object.keys(moved).length) target.transferredSessions = moved;
+    const ids = Object.values(moved).filter((id) => typeof id === 'string');
+    if (ids.length) host.transferSessions(source.id, target.id, ids);
   });
   ipcMain.on('lookout:open-admin-window', (_event, actions?: WindowAction[]) => void openAdmin(Array.isArray(actions) ? actions : []));
   ipcMain.on('lookout:toggle-quake', () => windows.toggleQuake(openQuakeWindow));

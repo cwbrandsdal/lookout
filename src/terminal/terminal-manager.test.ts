@@ -115,10 +115,41 @@ describe('shell launch ownership', () => {
     expect(manager.sessionIdOf('p')).toBe('done');
     const listener = listen.mock.calls[0][1];
     const written = new Promise<void>((done) => listener.onData(' and after', done));
-    listener.onExit(5);
+    expect(listener.onExit(5)).toBe('retain');
     await written;
     expect(manager.bufferText('p')).toContain('before and after');
-    expect(getState().runtime.p).toMatchObject({ status: 'exited', exitCode: 5 });
+    expect(getState().runtime.p).toMatchObject({ status: 'exited', exitCode: 5, sessionId: undefined });
+    expect(manager.sessionIdOf('p')).toBe('done');
+    await manager.restart('p', launch);
+    expect(manager.host.kill).toHaveBeenCalledExactlyOnceWith('done');
+    expect(manager.sessionIdOf('p')).toBe('new');
+  });
+
+  it('releases a stopped mirror on close but hands it off intact on move', async () => {
+    const listen = vi.spyOn(manager.host, 'listen');
+    for (const id of ['p', 'q']) {
+      vi.mocked(manager.host.create).mockResolvedValueOnce({ ok: true, session: session(id + '-shell') });
+      await manager.start(id, launch);
+      expect(listen.mock.calls.at(-1)![1].onExit(2)).toBe('retain');
+      expect(manager.sessionIdOf(id)).toBe(id + '-shell');
+      manager.destroy(id, id === 'p');
+    }
+    expect(manager.host.kill).toHaveBeenCalledExactlyOnceWith('p-shell');
+  });
+
+  it('forgets the mirror after host loss without overwriting a known exit code', async () => {
+    const listen = vi.spyOn(manager.host, 'listen');
+    await manager.start('p', launch);
+    expect(listen.mock.calls[0][1].onExit(27)).toBe('retain');
+    manager.hostRestarted();
+    expect(manager.sessionIdOf('p')).toBeUndefined();
+    expect(getState().runtime.p).toMatchObject({ status: 'exited', exitCode: 27 });
+  });
+
+  it('does not retain a mirror for an auto-closed pane', async () => {
+    const listen = vi.spyOn(manager.host, 'listen');
+    await manager.start('p', launch, { name: 'Test', id: 'test', commandline: 'cmd', shellKind: 'cmd', closeOnExit: 'always' });
+    expect(listen.mock.calls[0][1].onExit(27)).toBeUndefined();
     expect(manager.sessionIdOf('p')).toBeUndefined();
   });
 
@@ -146,6 +177,18 @@ describe('shell launch ownership', () => {
     expect(getState().runtime.q.status).toBe('exited');
     manager.destroy('q');
     expect(manager.host.kill).toHaveBeenCalledOnce();
+  });
+
+  it('shows a restart prompt without launching a missing transferred session', async () => {
+    const pane = manager.ensure('p');
+    manager.showStoppedShell('p', { name: 'Test', id: 'test', commandline: 'cmd', shellKind: 'cmd' });
+    await new Promise<void>((done) => pane.term.write('', done));
+    expect(getState().runtime.p.status).toBe('exited');
+    expect(manager.bufferText('p')).toContain('Press Enter to restart');
+    expect(manager.host.create).not.toHaveBeenCalled();
+    await manager.restart('p', launch);
+    expect(manager.host.create).toHaveBeenCalledOnce();
+    expect(manager.bufferText('p')).not.toContain('Press Enter');
   });
 
   it('preserves the previous dimensions during hidden reattachment', async () => {

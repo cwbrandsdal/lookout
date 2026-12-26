@@ -137,7 +137,7 @@ export async function boot(): Promise<void> {
       return;
     }
   }
-  if (tabs.length) await hydrateWindow(tabs, live);
+  if (tabs.length) await hydrateWindow(tabs, live, payload.transferredSessions);
 
   installKeyboard();
   installWindowEffects(bridge);

@@ -6,7 +6,8 @@
 // window's port is owned by that window. Main transfers ownership before
 // disconnecting a source window. The destination attaches over its own port.
 // Sessions survive renderer reloads. A natural exit remains available for
-// reattachment until an owning listener consumes it or the window closes.
+// reattachment until acknowledged. Panes left open on exit retain their
+// mirror until the pane is closed or restarted.
 //
 // Flow control: the host counts characters sent to the owner that the owner
 // has not yet acknowledged. The renderer acks after xterm has parsed the data

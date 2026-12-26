@@ -1,7 +1,7 @@
 import { COMMANDS, isCommandId, type CommandId } from '../shared/commands';
 import { expandEnvVars } from '../shared/commandline';
 import type { LaunchSpec, SessionInfo } from '../shared/host-protocol';
-import type { WindowAction } from '../shared/ipc';
+import type { TransferredSessions, WindowAction } from '../shared/ipc';
 import {
   autoSplitEdge,
   buildGrid,
@@ -231,19 +231,27 @@ function startPane(spec: PaneSpec, restored = false): Promise<void> {
 // creation. Do not wait for activation: commands in hidden tabs must still run.
 const BACKGROUND_LAUNCHES = 6;
 
-async function restorePane(pane: PaneSpec, session?: SessionInfo): Promise<void> {
-  if (session) {
-    const result = await terminals.adopt(pane.id, session.sessionId, findProfile(pane.profileId), session);
+async function restorePane(pane: PaneSpec, session?: SessionInfo, transferred?: string | null): Promise<void> {
+  const sessionId = transferred === undefined ? session?.sessionId : transferred;
+  if (sessionId) {
+    const previous = session?.sessionId === sessionId ? session : undefined;
+    const result = await terminals.adopt(pane.id, sessionId, findProfile(pane.profileId), previous);
     if (result !== 'missing') return;
   }
   if (pane.profileId === HANDOFF_PROFILE_ID) {
     dropPane(pane.id, false);
     return;
   }
+  // A moved or already exited shell may have run a one-shot startup
+  // command. Only an explicit restart may launch it again.
+  if (transferred !== undefined) {
+    terminals.showStoppedShell(pane.id, findProfile(pane.profileId));
+    return;
+  }
   await startPane(pane, true);
 }
 
-async function launchBackground(pending: Set<string>, live: Map<string, SessionInfo>): Promise<void> {
+async function launchBackground(pending: Set<string>, restore: (pane: PaneSpec) => Promise<void>): Promise<void> {
   while (pending.size) {
     const focused = getFocusedPaneId();
     const id = focused && pending.has(focused) ? focused : pending.values().next().value!;
@@ -251,15 +259,17 @@ async function launchBackground(pending: Set<string>, live: Map<string, SessionI
     // The pane may have moved, closed, or been restarted while waiting.
     const spec = tabOfPane(id)?.panes[id];
     if (spec && runtimeOf(id)?.status === 'starting' && !terminals.hasStarted(id)) {
-      await restorePane(spec, live.get(id));
+      await restore(spec);
     }
   }
 }
 
 /** Restore the focused pane, then its visible siblings. Reserve hidden
  * sessions immediately, but pace their snapshot and xterm work like launches. */
-export async function hydrateWindow(tabs: TabRuntime[], live: Map<string, SessionInfo>): Promise<void> {
+export async function hydrateWindow(tabs: TabRuntime[], live: Map<string, SessionInfo>, transferred?: TransferredSessions): Promise<void> {
   const active = getActiveTab();
+  const moved = new Map(Object.entries(transferred ?? {}));
+  const restore = (pane: PaneSpec) => restorePane(pane, live.get(pane.id), moved.get(pane.id));
   const runtime: Record<string, PaneRuntime> = {};
   const pending = new Set<string>();
   for (const tab of tabs) {
@@ -268,7 +278,8 @@ export async function hydrateWindow(tabs: TabRuntime[], live: Map<string, Sessio
       runtime[pane.id] = { ...createRuntime(session?.kind), cwd: pane.cwd ?? session?.cwd };
       if (tab !== active) {
         pending.add(pane.id);
-        if (session) terminals.reserve(pane.id, session.sessionId);
+        const sessionId = moved.has(pane.id) ? moved.get(pane.id) : session?.sessionId;
+        if (sessionId) terminals.reserve(pane.id, sessionId);
       }
     }
   }
@@ -276,21 +287,20 @@ export async function hydrateWindow(tabs: TabRuntime[], live: Map<string, Sessio
 
   if (active) {
     const visible: Promise<void>[] = [];
-    const restore = (pane: PaneSpec) => {
-      const session = live.get(pane.id);
-      const work = restorePane(pane, session);
-      if (session) visible.push(work);
+    const restoreVisible = (pane: PaneSpec) => {
+      const work = restore(pane);
+      if (live.has(pane.id) || moved.has(pane.id)) visible.push(work);
     };
-    restore(active.panes[active.focusedPaneId]);
+    restoreVisible(active.panes[active.focusedPaneId]);
     for (const pane of Object.values(active.panes)) {
-      if (pane.id !== active.focusedPaneId) restore(pane);
+      if (pane.id !== active.focusedPaneId) restoreVisible(pane);
     }
     if (visible.length) await Promise.all(visible);
   }
 
   if (pending.size) {
     window.setTimeout(() => {
-      for (let i = 0; i < BACKGROUND_LAUNCHES && pending.size; i++) void launchBackground(pending, live);
+      for (let i = 0; i < BACKGROUND_LAUNCHES && pending.size; i++) void launchBackground(pending, restore);
     }, 0);
   }
 }
@@ -498,7 +508,7 @@ function nearestPane(layout: LayoutNode, paneId: string, remaining: string[]): s
   return remaining[0];
 }
 
-function removeTab(tabId: string, transfer?: { tab: TabSpec; sessions: Record<string, string>; at?: { x: number; y: number } }): void {
+function removeTab(tabId: string, transfer?: { tab: TabSpec; sessions: TransferredSessions; at?: { x: number; y: number } }): void {
   setState((state) => {
     const index = state.tabs.findIndex((tab) => tab.id === tabId);
     const tabs = state.tabs.filter((tab) => tab.id !== tabId);
@@ -827,12 +837,12 @@ export function moveTabToNewWindow(tabId?: string, screenPoint?: { x: number; y:
     return;
   }
 
-  const sessions: Record<string, string> = {};
+  const sessions: TransferredSessions = {};
   for (const paneId of Object.keys(tab.panes)) {
     const sessionId = terminals.sessionIdOf(paneId);
-    if (sessionId) {
-      sessions[paneId] = sessionId;
-    }
+    const status = runtimeOf(paneId)?.status;
+    if (sessionId) sessions[paneId] = sessionId;
+    else if (status === 'exited' || status === 'error') sessions[paneId] = null;
   }
   const spec = snapshotTab(tab);
   for (const paneId of Object.keys(tab.panes)) {

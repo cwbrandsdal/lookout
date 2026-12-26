@@ -6,7 +6,8 @@ import { HOST_PORT_MESSAGE } from '../shared/ipc';
 
 export interface SessionListener {
   onData(data: string, done: () => void): void;
-  onExit(exitCode: number): void;
+  /** Keep the stopped session for replay until its pane closes or restarts. */
+  onExit(exitCode: number): 'retain' | void;
   onUnicodeVersion?(version: UnicodeVersion): void;
 }
 
@@ -130,7 +131,7 @@ export class HostClient {
         const listener = this.listeners.get(message.sessionId);
         if (!listener) return; // A moved pane still needs this exit on its new port.
         const port = this.port;
-        listener.onExit(message.exitCode);
+        if (listener.onExit(message.exitCode) === 'retain') return;
         if (this.port === port) this.send({ type: 'exit-ack', sessionId: message.sessionId, stream: message.stream });
         return;
       }

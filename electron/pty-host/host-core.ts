@@ -717,6 +717,10 @@ export class PtyHost {
   }
 
   private retire(session: Session): void {
+    if (session.exited) {
+      this.removeSession(session);
+      return;
+    }
     // A cancelled launch must never win a later list, attach or save while
     // its process tree is shutting down. Still deliver its real exit event.
     this.sessions.delete(session.id);

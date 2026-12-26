@@ -1,6 +1,6 @@
 import { BrowserWindow, nativeTheme, screen, shell, type Rectangle } from 'electron';
 
-import type { WindowAction, WindowFlags } from '../src/shared/ipc';
+import type { TransferredSessions, WindowAction, WindowFlags } from '../src/shared/ipc';
 import type { LookoutSettings } from '../src/shared/settings';
 import { newId, type WindowSpec } from '../src/shared/session';
 import { DARK_THEME_INFO, LIGHT_CHROME } from '../src/shared/themes';
@@ -16,8 +16,8 @@ export interface ManagedWindow {
   closeConfirmed: boolean;
   lastFocusedAt: number;
   rendererReady: boolean;
-  /** The new window can own live shells before its first port is connected. */
-  hasTransferredSessions?: boolean;
+  /** Only for the destination's first connection. Never persist session ids. */
+  transferredSessions?: TransferredSessions;
 }
 
 export interface WindowManagerDeps {

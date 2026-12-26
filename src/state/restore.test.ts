@@ -3,12 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionInfo } from '../shared/host-protocol';
 import { terminals } from '../terminal/terminal-manager';
 import { hydrateWindow, moveTabToNewWindow, newTab, restartPane } from './actions';
-import { getState, setState, useApp, type TabRuntime } from './store';
+import { createRuntime, getState, setState, useApp, type TabRuntime } from './store';
 
 vi.mock('../terminal/terminal-manager', () => ({
   initRuntime: vi.fn(),
   terminals: {
-    start: vi.fn(), restart: vi.fn(), adopt: vi.fn(), hasStarted: vi.fn(),
+    start: vi.fn(), restart: vi.fn(), adopt: vi.fn(), hasStarted: vi.fn(), showStoppedShell: vi.fn(),
     pendingCreate: vi.fn(), sessionIdOf: vi.fn(), destroy: vi.fn(), reserve: vi.fn(),
   },
 }));
@@ -56,6 +56,35 @@ describe('tab transfer', () => {
     );
     expect(window.lookout.saveWindow).toHaveBeenCalledBefore(vi.mocked(window.lookout.moveTabToNewWindow));
     expect(window.lookout.moveTabToNewWindow).toHaveBeenCalledBefore(vi.mocked(window.lookout.closeConfirmed));
+  });
+
+  it('distinguishes stopped shells from panes that have never launched', () => {
+    const moved = tab('moved', ['stopped', 'failed', 'queued']);
+    setState({
+      tabs: [tab('other'), moved], activeTabId: moved.id,
+      runtime: {
+        stopped: { ...createRuntime(), status: 'exited' },
+        failed: { ...createRuntime(), status: 'error' },
+        queued: createRuntime(),
+      },
+    });
+    moveTabToNewWindow();
+    expect(window.lookout.moveTabToNewWindow).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: 'moved' }), { stopped: null, failed: null }, undefined,
+    );
+  });
+
+  it('never launches a missing or stopped transferred shell, even if the live listing is incomplete', async () => {
+    const moved = tab('moved', ['stopped', 'lost', 'queued', 'old']);
+    moved.panes.lost.startupCommand = 'run-once';
+    setState({ tabs: [moved], activeTabId: moved.id });
+    vi.mocked(terminals.adopt).mockImplementation(async (_, sessionId) => sessionId === 'expected' ? 'attached' : 'missing');
+    const live = new Map([['old', { sessionId: 'stale', kind: 'shell', cols: 5, rows: 4 } as SessionInfo]]);
+    await hydrateWindow([moved], live, { stopped: null, lost: 'gone', old: 'expected' });
+    expect(vi.mocked(terminals.adopt).mock.calls.map(([id, sid]) => [id, sid])).toEqual([['old', 'expected'], ['lost', 'gone']]);
+    expect(vi.mocked(terminals.adopt).mock.calls[0][3]).toBeUndefined();
+    expect(vi.mocked(terminals.showStoppedShell).mock.calls.map(([id]) => id)).toEqual(['stopped', 'lost']);
+    expect(started()).toEqual(['queued']);
   });
 
   it('waits for a submitted create, then checks the current tab before transferring once', async () => {

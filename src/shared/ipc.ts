@@ -61,6 +61,10 @@ export type WindowAction =
   | { type: 'focus-pane'; tabId: string; paneId: string }
   | { type: 'command'; command: CommandId; args?: Record<string, string | number | boolean> };
 
+/** Existing sessions by pane, or null for a shell that already stopped.
+ * A missing key is a queued pane that has never started. */
+export type TransferredSessions = Record<string, string | null>;
+
 export interface BootstrapPayload {
   windowId: string;
   windowKind: 'normal' | 'quake';
@@ -77,6 +81,7 @@ export interface BootstrapPayload {
   homeDir: string;
   /** Reclaim sessions after renderer reload or a move from another window. */
   reconnecting: boolean;
+  transferredSessions?: TransferredSessions;
   /** Pane ids that have a serialized buffer from the previous run. */
   restoredPaneIds: string[];
   /** Actions queued for this window when it was created (CLI args, moved tab). */
@@ -133,7 +138,7 @@ export interface LookoutBridge {
   closeConfirmed(): void;
   saveWindow(spec: WindowSpec, final?: boolean): void;
   newWindow(actions?: WindowAction[]): void;
-  moveTabToNewWindow(tab: TabSpec, sessions: Record<string, string>, screenPoint?: { x: number; y: number }): void;
+  moveTabToNewWindow(tab: TabSpec, sessions: TransferredSessions, screenPoint?: { x: number; y: number }): void;
   openAdminWindow(actions?: WindowAction[]): void;
   toggleQuake(): void;
   /** What the physical key left of 1 types on this keyboard layout (for layout-correct global hotkeys). */

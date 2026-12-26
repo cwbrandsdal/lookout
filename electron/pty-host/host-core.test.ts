@@ -447,6 +447,20 @@ describe('PtyHost headless mirror replies', () => {
 });
 
 describe('PtyHost exit', () => {
+  it('releases a retained mirror on explicit close without killing an exited PID', async () => {
+    const h = harness();
+    const port = h.connect('w1');
+    const { sessionId } = await h.create(port);
+    h.ptys[0].emitData('last output');
+    h.ptys[0].emitExit(3);
+    const saved = h.mainRequest({ type: 'serialize', scrollbackLines: 20 }, 'serialize-result');
+    port.send({ type: 'kill', sessionId });
+    expect(h.host.sessionIds).toEqual([]);
+    expect((await saved).buffers[0].data).toContain('last output');
+    expect(h.killedTrees).toEqual([]);
+    expect(h.ptys[0].kills).toBe(0);
+  });
+
   it('drops a session whose exit reached its attached owner', async () => {
     const h = harness();
     const port = h.connect('w1');
