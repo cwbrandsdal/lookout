@@ -1,7 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { FLOW_HIGH_WATERMARK, FLOW_LOW_WATERMARK } from '../../src/shared/host-protocol';
+import { FLOW_HIGH_WATERMARK, FLOW_LOW_WATERMARK, SERIALIZE_TIMEOUT_MS } from '../../src/shared/host-protocol';
 import type { HostToMain, SessionInfo } from '../../src/shared/host-protocol';
 import type { HandoffOffer, ShellLaunchInput } from '../../src/shared/pty';
 import { FakePort, FakePty, until } from './test/pty-fixtures';
@@ -642,6 +642,53 @@ describe('PtyHost robustness', () => {
     expect(h.host.getSession(sessionId)).toBeUndefined();
     const { buffers } = await pending;
     expect(buffers).toEqual([{ paneId: 'pane-1', sessionId, ownerWindowId: 'w', data: 'keep this' }]);
+  });
+
+  it.each(['attached', 'detached', 'retired'])('reaps a %s shell while preserving both cuts before acknowledging quit', async (mode) => {
+    const h = harness();
+    const port = h.connect('w');
+    const { sessionId, pid } = await h.create(port);
+    if (mode === 'detached') port.remoteClose();
+    h.ptys[0].emitData('one');
+    const first = h.mainRequest({ type: 'serialize' }, 'serialize-result');
+    h.ptys[0].emitData(' two');
+    const second = h.mainRequest({ type: 'serialize' }, 'serialize-result');
+    h.ptys[0].emitData(' after');
+    if (mode === 'retired') port.send({ type: 'kill', sessionId });
+    const stopped = h.mainRequest({ type: 'kill-all' }, 'kill-all-result');
+    expect(h.killedTrees).toEqual([pid]);
+    expect(h.main.some((m) => m.type === 'serialize-result')).toBe(false);
+    h.ptys[0].emitExit(5);
+    const [a, b, ack] = await Promise.all([first, second, stopped]);
+    expect(a.buffers[0].data).toBe('one');
+    expect(b.buffers[0].data).toBe('one two');
+    expect(h.main.at(-1)).toBe(ack);
+  });
+
+  it('returns a healthy sibling and bounds the wait from capture, even if quit arrives later', async () => {
+    const h = harness();
+    const port = h.connect('w');
+    const stuck = await h.create(port);
+    const healthy = await h.create(port, { paneId: 'pane-2' });
+    vi.spyOn(h.host.getSession(stuck.sessionId)!, 'serialize').mockReturnValue(new Promise(() => {}));
+    vi.spyOn(h.host.getSession(healthy.sessionId)!, 'serialize').mockResolvedValue('fresh');
+    vi.useFakeTimers();
+    try {
+      h.host.handleMainMessage({ type: 'serialize', requestId: 'capture' });
+      await vi.advanceTimersByTimeAsync(SERIALIZE_TIMEOUT_MS - 1);
+      h.host.handleMainMessage({ type: 'kill-all', requestId: 'quit' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.killedTrees).toEqual([stuck.pid, healthy.pid]);
+      expect(h.main.some((m) => m.type === 'kill-all-result')).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.main.slice(-2)).toMatchObject([
+        { type: 'serialize-result', buffers: [{ paneId: 'pane-1', data: '' }, { paneId: 'pane-2', data: 'fresh' }] },
+        { type: 'kill-all-result' },
+      ]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('serializes persistence buffers without the alt buffer and kills all sessions', async () => {

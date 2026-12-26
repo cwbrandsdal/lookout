@@ -1,6 +1,7 @@
 import { MessageChannelMain, utilityProcess, type UtilityProcess, type WebContents } from 'electron';
 
 import { HOST_PORT_MESSAGE } from '../src/shared/ipc';
+import { SERIALIZE_TIMEOUT_MS } from '../src/shared/host-protocol';
 import type { HostToMain, MainToHost, SerializedBuffer, SessionInfo } from '../src/shared/host-protocol';
 import type { UnicodeVersion } from '../src/shared/settings';
 import { paths } from './paths';
@@ -17,9 +18,9 @@ const REQUEST_TIMEOUT_MS = 5000;
  */
 export class PtyHostClient {
   private child: UtilityProcess | null = null;
-  private disposed = false;
+  private stopping = false;
   private requestCounter = 0;
-  private readonly pending = new Map<string, { resolve: (message: HostToMain) => void; timer: NodeJS.Timeout }>();
+  private readonly pending = new Map<string, { resolve: (message: HostToMain | null) => void; timer: NodeJS.Timeout }>();
   private readonly windows = new Map<string, WebContents>();
   private restartAttempts = 0;
 
@@ -49,13 +50,9 @@ export class PtyHostClient {
       }
 
       this.child = null;
-      for (const [requestId, entry] of this.pending) {
-        clearTimeout(entry.timer);
-        entry.resolve({ type: 'log', level: 'error', message: `pty host exited before answering ${requestId}` });
-      }
-      this.pending.clear();
+      this.cancelRequests();
 
-      if (this.disposed) {
+      if (this.stopping) {
         return;
       }
 
@@ -63,7 +60,7 @@ export class PtyHostClient {
       const delay = Math.min(5000, 250 * 2 ** this.restartAttempts);
       this.restartAttempts += 1;
       setTimeout(() => {
-        if (this.disposed) {
+        if (this.stopping) {
           return;
         }
         this.start();
@@ -113,6 +110,14 @@ export class PtyHostClient {
     this.child?.postMessage(message, transfer);
   }
 
+  private cancelRequests(): void {
+    for (const { timer, resolve } of this.pending.values()) {
+      clearTimeout(timer);
+      resolve(null);
+    }
+    this.pending.clear();
+  }
+
   private request(build: (requestId: string) => MainToHost, timeoutMs = REQUEST_TIMEOUT_MS): Promise<HostToMain | null> {
     if (!this.child) {
       return Promise.resolve(null);
@@ -125,7 +130,14 @@ export class PtyHostClient {
         resolve(null);
       }, timeoutMs);
       this.pending.set(requestId, { resolve, timer });
-      this.post(build(requestId));
+      try {
+        this.post(build(requestId));
+      } catch {
+        // The child can already be gone before its exit event is delivered.
+        clearTimeout(timer);
+        this.pending.delete(requestId);
+        resolve(null);
+      }
     });
   }
 
@@ -156,8 +168,9 @@ export class PtyHostClient {
   }
 
   async serialize(scrollbackLines: number, windowIds: string[], paneIds: string[]): Promise<SerializedBuffer[] | null> {
-    // Leave time inside the five-second quit budget to clean up process trees.
-    const result = await this.request((requestId) => ({ type: 'serialize', requestId, scrollbackLines, windowIds, paneIds }), 3500);
+    // Include transport time for a partial result if one mirror stalls.
+    const result = await this.request((requestId) => ({ type: 'serialize', requestId, scrollbackLines, windowIds, paneIds }),
+      SERIALIZE_TIMEOUT_MS + 150);
     return result?.type === 'serialize-result' ? result.buffers : null;
   }
 
@@ -166,7 +179,13 @@ export class PtyHostClient {
     return result?.type === 'list-result' ? result.sessions : [];
   }
 
+  /** Keep the current host for final replies, but don't restart during quit. */
+  beginShutdown(): void {
+    this.stopping = true;
+  }
+
   async killAll(): Promise<void> {
+    this.beginShutdown();
     await this.request((requestId) => ({ type: 'kill-all', requestId }));
   }
 
@@ -181,7 +200,8 @@ export class PtyHostClient {
   }
 
   dispose(): void {
-    this.disposed = true;
+    this.stopping = true;
+    this.cancelRequests();
     this.child?.kill();
     this.child = null;
   }

@@ -63,7 +63,7 @@ describe('session persistence', () => {
     expect(host.killAll).toHaveBeenCalledOnce();
   });
 
-  it('coalesces duplicate closes, waits on a pending close during quit, and flushes layout in parallel', async () => {
+  it('posts cleanup after a pending tray capture without waiting for its reply, then saves it once', async () => {
     let complete!: (data: SerializedBuffer[]) => void;
     host.serialize.mockReturnValueOnce(new Promise((resolve) => { complete = resolve; }));
     const flush = vi.spyOn(state, 'flush');
@@ -72,8 +72,8 @@ describe('session persistence', () => {
     expect(sessions.pendingClose('a')).toBe(saving);
     expect(flush).toHaveBeenCalled();
     const quit = sessions.shutdown([]);
-    await Promise.resolve();
-    expect(host.killAll).not.toHaveBeenCalled();
+    expect(host.killAll).toHaveBeenCalledOnce();
+    expect(host.serialize).toHaveBeenCalledBefore(host.killAll);
     expect(host.disconnectWindow).not.toHaveBeenCalled();
     complete([first]);
     await quit;
@@ -165,14 +165,18 @@ describe('session persistence', () => {
     expect(host.killAll).toHaveBeenCalledOnce();
   });
 
-  it('starts cleanup as soon as snapshots are available even while layout I/O is stalled', async () => {
+  it('starts cleanup while both layout I/O and the final snapshot are stalled', async () => {
     let release!: (value: boolean) => void;
+    let captured!: (items: SerializedBuffer[]) => void;
+    host.serialize.mockReturnValueOnce(new Promise((resolve) => { captured = resolve; }));
     vi.spyOn(state, 'flush').mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
     const save = vi.spyOn(state, 'saveBuffers');
     const quit = sessions.shutdown([a]);
-    await vi.waitFor(() => expect(host.killAll).toHaveBeenCalledOnce());
+    expect(host.killAll).toHaveBeenCalledOnce();
+    expect(host.serialize).toHaveBeenCalledBefore(host.killAll);
     expect(save).not.toHaveBeenCalled();
     release(true);
+    captured([first]);
     await quit;
     expect(await state.readBuffer('p1')).toBe('first');
   });

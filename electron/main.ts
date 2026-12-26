@@ -150,6 +150,7 @@ async function bootstrap(): Promise<void> {
     }
   }
   host.onHandoff = (session) => {
+    if (quitting) return;
     const target = windows.lastFocusedNormal() ?? openWindow({});
     windows.dispatch(target, { type: 'adopt-session', session });
     windows.reveal(target);
@@ -170,7 +171,11 @@ async function bootstrap(): Promise<void> {
   windows = new WindowManager({
     getSettings: settings,
     isQuitting: () => quitting,
-    onRendererDetached: (managed) => clearGitSubscriptions(managed.id),
+    onRendererDetached: (managed, reason) => {
+      clearGitSubscriptions(managed.id);
+      // During navigation the old renderer can still send its unload save.
+      if (reason === 'gone') finalSnapshots.get(managed)?.();
+    },
     onSpecChanged: (managed) => {
       if (!quitting) {
         stateStore.setWindow(managed.spec);
@@ -302,6 +307,7 @@ function clearGitSubscriptions(windowId: string): void {
 async function handleWindowClosed(managed: ManagedWindow, last: boolean): Promise<void> {
   clearGitSubscriptions(managed.id);
   if (quitting) {
+    finalSnapshots.get(managed)?.();
     return;
   }
 
@@ -660,7 +666,7 @@ function registerIpc(): void {
 
   ipcMain.on('lookout:request-host-port', (event) => {
     const managed = senderWindow(event);
-    if (managed) {
+    if (managed && (!quitting || finalSnapshots.size)) {
       host.connectWindow(managed.id, event.sender);
       managed.transferredSessions = undefined;
     }
@@ -737,17 +743,24 @@ function registerIpc(): void {
   ipcMain.on('lookout:move-tab-to-new-window', (event, tab: TabSpec, sessions: TransferredSessions, at?: { x: number; y: number }) => {
     const source = senderWindow(event);
     if (!source || !tab?.panes || !sessions) return;
-    // Give the destination a complete layout immediately. This also lets a
-    // still-queued pane restore its .vt before its very first shell starts.
-    const target = openWindow({ tabs: [tab], activeTabId: tab.id }, [], { at });
     const moved: TransferredSessions = {};
     for (const paneId of Object.keys(tab.panes)) {
       const id = sessions[paneId];
       if (id === null || typeof id === 'string') moved[paneId] = id;
     }
-    if (Object.keys(moved).length) target.transferredSessions = moved;
+    // A move ordered before the source's final reply must be included in
+    // this save. Persist the destination after the source releases the pane
+    // ids, without booting a new renderer and launching shells during quit.
+    const spec: WindowSpec = { id: newId(), kind: 'normal', tabs: [tab], activeTabId: tab.id };
+    if (quitting) {
+      if (!finalSnapshots.size) return; // The final cut has already been taken.
+      finalMoves.push(spec);
+    } else {
+      const target = openWindow(spec, [], { at });
+      if (Object.keys(moved).length) target.transferredSessions = moved;
+    }
     const ids = Object.values(moved).filter((id) => typeof id === 'string');
-    if (ids.length) host.transferSessions(source.id, target.id, ids);
+    if (ids.length) host.transferSessions(source.id, spec.id, ids);
   });
   ipcMain.on('lookout:open-admin-window', (_event, actions?: WindowAction[]) => void openAdmin(Array.isArray(actions) ? actions : []));
   ipcMain.on('lookout:toggle-quake', () => windows.toggleQuake(openQuakeWindow));
@@ -1029,6 +1042,7 @@ app.on('window-all-closed', () => {
 });
 
 const finalSnapshots = new Map<ManagedWindow, () => void>();
+const finalMoves: WindowSpec[] = [];
 
 async function shutdownWindows(): Promise<void> {
   const open = windows.all();
@@ -1054,7 +1068,7 @@ async function shutdownWindows(): Promise<void> {
     clearTimeout(deadline);
     finalSnapshots.clear();
   }
-  await sessions.shutdown(open.map((managed) => managed.spec));
+  await sessions.shutdown([...open.map((managed) => managed.spec), ...finalMoves]);
 }
 
 app.on('before-quit', (event) => {
@@ -1068,10 +1082,14 @@ app.on('before-quit', (event) => {
   }
 
   quitting = true;
+  host.beginShutdown();
   const shutdown = shutdownWindows();
-  void Promise.race([shutdown, new Promise((resolve) => setTimeout(resolve, 5000))])
+  let deadline: NodeJS.Timeout | undefined;
+  const timeout = new Promise<void>((resolve) => { deadline = setTimeout(resolve, 5000); });
+  void Promise.race([shutdown, timeout])
     .catch((error: unknown) => console.warn('[lookout] shutdown failed', error))
     .finally(() => {
+      clearTimeout(deadline);
       quitReady = true;
       host.dispose();
       gitService.dispose();

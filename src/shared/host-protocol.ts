@@ -20,6 +20,8 @@ import type { ShellKind, UnicodeVersion } from './settings';
 export const FLOW_HIGH_WATERMARK = 3 * 64 * 1024;
 export const FLOW_LOW_WATERMARK = 5_000;
 export const FLOW_ACK_BATCH = 5_000;
+/** Allow healthy panes to finish saving even when a sibling parser stalls. */
+export const SERIALIZE_TIMEOUT_MS = 3_500;
 
 // ConPTY can block on DA1 even while a window is reloading or moving.
 // Only the host responds to primary/secondary device attributes and status

@@ -75,13 +75,12 @@ export class SessionPersistence {
       }
     }
 
-    const pending = [...this.closing.values()].map((close) => close.captured);
+    // capture() posts synchronously on the same FIFO as kill-all. The host
+    // protects accepted cuts, including those from earlier tray closes, so
+    // tree cleanup can run alongside parsing, serialization and disk I/O.
     const captured = this.capture(retained.filter((spec) => !this.closing.has(spec.id)));
     const saved = this.save(captured);
-    // Once all snapshots are in memory, tree cleanup and disk I/O can
-    // share the remaining quit budget. Never let a slow disk strand shells.
-    const cleanup = Promise.allSettled([...pending, captured]).then(() => this.host.killAll());
-    await Promise.all([saved, cleanup]);
+    await Promise.all([saved, this.host.killAll()]);
   }
 
   private save(captured: Promise<Snapshot>, writeBuffers = true): Promise<void> {

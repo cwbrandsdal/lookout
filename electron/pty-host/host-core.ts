@@ -6,6 +6,7 @@ import { stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { detectShellKind, detectShellKindFromCommandLine, expandEnvVars, getEnv } from '../../src/shared/commandline';
+import { SERIALIZE_TIMEOUT_MS } from '../../src/shared/host-protocol';
 import type { HostToMain, HostToRenderer, LaunchSpec, SessionInfo } from '../../src/shared/host-protocol';
 import type { HandoffOffer, HandoffServer, PtyLike, ShellLaunch, ShellLaunchInput } from '../../src/shared/pty';
 import type { UnicodeVersion } from '../../src/shared/settings';
@@ -179,6 +180,7 @@ export class PtyHost {
   private readonly sessions = new Map<string, Session>();
   private readonly windows = new Map<string, WindowConnection>();
   private readonly pendingKills = new Set<Session>();
+  private readonly pendingSerializes = new Set<Promise<void>>();
   private shutdown: Promise<void> | null = null;
   private config: HostConfig = {
     shellIntegrationDir: '',
@@ -218,7 +220,9 @@ export class PtyHost {
     // now, joining any already in flight via Session.kill's shared promise.
     const pending = [...this.pendingKills, ...this.sessions.values()];
     this.sessions.clear();
-    await Promise.allSettled(pending.map((session) => session.kill()));
+    // A serialize request accepted before kill-all already queued its cut.
+    // Reap trees while the mirrors drain and send replies before the final ACK.
+    await Promise.allSettled([...this.pendingSerializes, ...pending.map((session) => session.kill())]);
     for (const session of pending) session.dispose();
     this.pendingKills.clear();
   }
@@ -262,9 +266,12 @@ export class PtyHost {
       case 'disconnect-window':
         this.disconnectWindow(message);
         break;
-      case 'serialize':
-        this.background('serialize', this.serialize(message));
+      case 'serialize': {
+        const work = this.serialize(message);
+        this.pendingSerializes.add(work);
+        this.background('serialize', work.finally(() => this.pendingSerializes.delete(work)));
         break;
+      }
       case 'list':
         if (typeof message.requestId === 'string') {
           this.postToMain({ type: 'list-result', requestId: message.requestId, sessions: this.mainSessionList() });
@@ -424,13 +431,24 @@ export class PtyHost {
     const panes = Array.isArray(message.paneIds) ? new Set(message.paneIds) : null;
     const sessions = [...this.sessions.values()].filter((session) =>
       (!owners || owners.has(session.ownerWindowId)) && (!panes || panes.has(session.paneId)));
-    const buffers = await Promise.all(sessions.map(async (session) => ({
-      sessionId: session.id,
-      paneId: session.paneId,
-      ownerWindowId: session.ownerWindowId,
-      data: await session.serialize({ scrollback, excludeAltBuffer: true, excludeModes: true }).catch(() => ''),
-    })));
-    this.postToMain({ type: 'serialize-result', requestId, buffers });
+    // One deadline per request, starting at admission, including requests
+    // from windows that closed before quit. Empty data keeps the prior file.
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<string>((resolve) => {
+      timer = setTimeout(() => resolve(''), SERIALIZE_TIMEOUT_MS);
+    });
+    try {
+      const options = { scrollback, excludeAltBuffer: true, excludeModes: true };
+      const buffers = await Promise.all(sessions.map(async (session) => ({
+        sessionId: session.id,
+        paneId: session.paneId,
+        ownerWindowId: session.ownerWindowId,
+        data: await Promise.race([session.serialize(options), timeout]).catch(() => ''),
+      })));
+      this.postToMain({ type: 'serialize-result', requestId, buffers });
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async killAll(message: Message): Promise<void> {
