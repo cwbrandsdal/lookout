@@ -412,19 +412,19 @@ export class Session {
     this.deliver();
   }
 
-  /** Serialize at this exact cut, including output still in the batching timer. */
-  serialize(options: ISerializeOptions): Promise<string> {
+  /** Include batched output at this cut. Null means unavailable, '' is a cleared screen. */
+  serialize(options: ISerializeOptions): Promise<string | null> {
     return new Promise((resolve) => {
       if (this.disposed) {
-        resolve('');
+        resolve(null);
         return;
       }
       this.queueOutput();
-      const waiter = () => resolve('');
+      const waiter = () => resolve(null);
       this.mirrorWaiters.add(waiter);
       this.mirror.enqueue(() => {
         this.mirrorWaiters.delete(waiter);
-        resolve(this.serializeNow(options) ?? '');
+        resolve(this.serializeNow(options));
         if (this.disposeAfterSave && !this.mirrorWaiters.size) this.dispose();
       });
       this.deliver();

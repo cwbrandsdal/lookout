@@ -114,7 +114,7 @@ export class SessionPersistence {
 
     const entries = [];
     for (const { ownerWindowId, paneId, data } of buffers) {
-      if (ownerWindowId && paneId && data && owners.get(ownerWindowId)?.has(paneId)) {
+      if (ownerWindowId && paneId && typeof data === 'string' && owners.get(ownerWindowId)?.has(paneId)) {
         entries.push({ paneId, data });
       }
     }

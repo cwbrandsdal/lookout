@@ -432,20 +432,20 @@ export class PtyHost {
     const sessions = [...this.sessions.values()].filter((session) =>
       (!owners || owners.has(session.ownerWindowId)) && (!panes || panes.has(session.paneId)));
     // One deadline per request, starting at admission, including requests
-    // from windows that closed before quit. Empty data keeps the prior file.
+    // from windows that closed before quit. Omit failures so their previous
+    // files stay intact, but keep a successful capture of a cleared screen.
     let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<string>((resolve) => {
-      timer = setTimeout(() => resolve(''), SERIALIZE_TIMEOUT_MS);
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), SERIALIZE_TIMEOUT_MS);
     });
     try {
       const options = { scrollback, excludeAltBuffer: true, excludeModes: true };
-      const buffers = await Promise.all(sessions.map(async (session) => ({
-        sessionId: session.id,
-        paneId: session.paneId,
-        ownerWindowId: session.ownerWindowId,
-        data: await Promise.race([session.serialize(options), timeout]).catch(() => ''),
-      })));
-      this.postToMain({ type: 'serialize-result', requestId, buffers });
+      const results = await Promise.all(sessions.map(async (session) => {
+        const { id: sessionId, paneId, ownerWindowId } = session;
+        const data = await Promise.race([session.serialize(options), timeout]).catch(() => null);
+        return data === null ? null : { sessionId, paneId, ownerWindowId, data };
+      }));
+      this.postToMain({ type: 'serialize-result', requestId, buffers: results.filter((entry) => entry !== null) });
     } finally {
       clearTimeout(timer);
     }

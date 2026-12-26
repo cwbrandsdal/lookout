@@ -100,7 +100,6 @@ describe('session persistence', () => {
   it.each([
     { buffers: null, reason: 'host timeout' },
     { buffers: [], reason: 'no session yet' },
-    { buffers: [{ ...first, data: '' }], reason: 'failed mirror serialization' },
   ])('keeps the prior scrollback on $reason', async ({ buffers }) => {
     await state.saveBuffers([first, { paneId: 'stale', data: 'stale' }]);
     host.serialize.mockResolvedValueOnce(buffers);
@@ -108,6 +107,14 @@ describe('session persistence', () => {
     expect(await state.readBuffer('p1')).toBe('first');
     expect(await state.readBuffer('stale')).toBe(buffers === null ? 'stale' : null);
     expect(host.killAll).toHaveBeenCalledOnce();
+  });
+
+  it('replaces cleared history without discarding an unavailable sibling', async () => {
+    await state.saveBuffers([first, second]);
+    host.serialize.mockResolvedValueOnce([{ ...first, data: '' }]);
+    await sessions.shutdown([a, b]);
+    expect(await state.readBuffer('p1')).toBe('');
+    expect(await state.readBuffer('p2')).toBe('second');
   });
 
   it('retains the previous buffer and still reaps shells when the host rejects capture', async () => {

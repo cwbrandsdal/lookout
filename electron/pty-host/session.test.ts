@@ -45,6 +45,18 @@ function reference() {
 }
 
 describe('ordered headless mirror', () => {
+  it('distinguishes an empty screen from an unavailable or abandoned cut', async () => {
+    const { session, pty } = setup();
+    const options = { excludeAltBuffer: true, excludeModes: true };
+    session.primeMirror('old history');
+    pty.emitData('\x1b[2J\x1b[3J\x1b[H');
+    expect(await session.serialize(options)).toBe('');
+    const pending = session.serialize(options);
+    session.dispose();
+    expect(await pending).toBeNull();
+    expect(await session.serialize(options)).toBeNull();
+  });
+
   it('answers cursor reports with the width configured at each output boundary', async () => {
     const { session, pty } = setup();
     const query = '\x1b[H👩‍💻\x1b[6n';
@@ -267,7 +279,7 @@ describe('session delivery and flow control', () => {
       { type: 'data', data: 'ABCDEFG' },
     ]);
     expect(pty.resizes).toEqual([[5, 3]]);
-    expect((await session.serialize({})).replace(/\r\n/g, '')).toContain('QABCDEFG');
+    expect((await session.serialize({}))?.replace(/\r\n/g, '')).toContain('QABCDEFG');
   });
 
   it('commits each native resize before a delivery callback can issue a newer one', async () => {

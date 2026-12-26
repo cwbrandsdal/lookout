@@ -665,6 +665,18 @@ describe('PtyHost robustness', () => {
     expect(h.main.at(-1)).toBe(ack);
   });
 
+  it('returns cleared screens but omits unavailable mirrors from the same request', async () => {
+    const h = harness();
+    const port = h.connect('w');
+    const cleared = await h.create(port);
+    const failed = await h.create(port, { paneId: 'pane-2' });
+    const lost = await h.create(port, { paneId: 'pane-3' });
+    vi.spyOn(h.host.getSession(failed.sessionId)!, 'serialize').mockResolvedValue(null);
+    vi.spyOn(h.host.getSession(lost.sessionId)!, 'serialize').mockRejectedValue(new Error('mirror unavailable'));
+    const result = await h.mainRequest({ type: 'serialize' }, 'serialize-result');
+    expect(result.buffers).toEqual([{ sessionId: cleared.sessionId, paneId: 'pane-1', ownerWindowId: 'w', data: '' }]);
+  });
+
   it('returns a healthy sibling and bounds the wait from capture, even if quit arrives later', async () => {
     const h = harness();
     const port = h.connect('w');
@@ -682,7 +694,7 @@ describe('PtyHost robustness', () => {
       expect(h.main.some((m) => m.type === 'kill-all-result')).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
       expect(h.main.slice(-2)).toMatchObject([
-        { type: 'serialize-result', buffers: [{ paneId: 'pane-1', data: '' }, { paneId: 'pane-2', data: 'fresh' }] },
+        { type: 'serialize-result', buffers: [{ paneId: 'pane-2', data: 'fresh' }] },
         { type: 'kill-all-result' },
       ]);
       expect(vi.getTimerCount()).toBe(0);
